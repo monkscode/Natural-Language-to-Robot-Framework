@@ -624,9 +624,16 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
 def _entry_found(entry: dict[str, Any] | None) -> bool:
     """The single definition of "this element was found": the service said so
     AND handed over a usable locator. merge_locators and the stage summary
-    both use it, so the SSE counts can never disagree with the merged steps.
+    both use it, so the SSE counts can never disagree with the merged steps (identify_elements
+    also takes off the check_after_choice elements, whose check step merges as a placeholder).
     """
     return bool(entry and entry.get("found") and entry.get("best_locator"))
+
+
+def _read_is_placeholder(entry: dict[str, Any]) -> bool:
+    """bs sent a read_locator key with no usable value: no locator without the old text was
+    proven, so a read after the pick has none. merge_locators and not_found_entries share this."""
+    return "read_locator" in entry and not entry["read_locator"]
 
 
 def merge_locators(
@@ -666,14 +673,13 @@ def merge_locators(
 
         role = roles.get(index)
         if role == "read" and "read_locator" in entry:
-            read_locator = entry["read_locator"]
-            if not read_locator:  # no locator without the old text was proven: placeholder
+            if _read_is_placeholder(entry):
                 merged.append(
                     IdentifiedElement(**plan_fields, found=False).model_dump(exclude_none=True)
                 )
                 continue
             # all_locators would still hold the opener's old-text candidates: drop them.
-            entry = {**entry, "best_locator": read_locator, "all_locators": []}
+            entry = {**entry, "best_locator": entry["read_locator"], "all_locators": []}
         merged.append(_identified_from_entry(plan_fields, entry, carry_option=role == "choose"))
     return merged
 
@@ -1064,7 +1070,7 @@ def not_found_entries(
             cause = "not_checked"
         elif not _entry_found(locator_mapping[element_id]):
             cause = _not_found_cause(locator_mapping[element_id])
-        elif roles.get(index) == "read" and locator_mapping[element_id].get("read_locator") == "":
+        elif roles.get(index) == "read" and _read_is_placeholder(locator_mapping[element_id]):
             cause = "check_after_choice"  # merge_locators made this read a placeholder
         else:
             continue
@@ -1112,10 +1118,18 @@ def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
                 "so nothing was checked and the test has no working locator for them. If the "
                 "elements are on the page, describe them more specifically and generate again.")
     if group := of("option_refused"):
-        lines.append(
-            f"{quoted(group)} — the option you asked for is not in the dropdown, or it is greyed "
-            "out and cannot be picked, so the test has no working step for it and will most "
-            "likely fail there. Check the option in your description and generate again.")
+        if len(group) == 1:
+            lines.append(
+                f"{quoted(group)} — the option you asked for was not shown in the list the "
+                "dropdown opened, or it is greyed out and cannot be picked, so the test has no "
+                "working step for it and will most likely fail there. Check the option in your "
+                "description and generate again.")
+        else:
+            lines.append(
+                f"{quoted(group)} — the options you asked for were not shown in the lists the "
+                "dropdowns opened, or they are greyed out and cannot be picked, so the test has no "
+                "working step for them and will most likely fail there. Check the options in your "
+                "description and generate again.")
     if group := of("check_after_choice"):
         lines.append(
             f"{quoted(group)} — the option was picked, but no locator could be found for reading "
@@ -1207,16 +1221,18 @@ def identify_elements(
             len(elements),
         )
 
-    # Same criterion merge_locators applies (_entry_found) — the reported
-    # counts always match what the Assembler will actually see.
-    found = sum(1 for e in elements if _entry_found(locator_mapping.get(e["id"])))
+    # Kept beside the steps like change_waits: the assembler never sees it. A locator
+    # step that names no element has no element, so it is added to the count here.
+    not_found = not_found_entries(dict_steps, step_element_ids, locator_mapping, url)
+    # Same criterion merge_locators applies (_entry_found) — the reported counts always match
+    # what the Assembler will actually see. An element whose check after the pick became a
+    # placeholder (check_after_choice) is listed as not found, so it is not counted found.
+    found = sum(1 for e in elements if _entry_found(locator_mapping.get(e["id"]))) - sum(
+        1 for e in not_found if e["cause"] == "check_after_choice")
     if elements and url:
         notify(55, f"📍 Found {found} of {len(elements)} elements on the page")
 
     merged = merge_locators(dict_steps, step_element_ids, locator_mapping)
-    # Kept beside the steps like change_waits: the assembler never sees it. A locator
-    # step that names no element has no element, so it is added to the count here.
-    not_found = not_found_entries(dict_steps, step_element_ids, locator_mapping, url)
     no_description = sum(1 for e in not_found if e["cause"] == "no_description")
     # Progress still reaches 60 either way (forward-only ladder) — only the
     # completion text differs on partial/failed identification.

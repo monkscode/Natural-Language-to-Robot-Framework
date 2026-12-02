@@ -1421,14 +1421,34 @@ class TestRecordedDropdown:
     def test_end_to_end_through_identify_elements(self):
         entry = self._entry(option_locator="css=li >> text=Red", option_typed=False,
                             read_locator="")
+        events = []
         result = identify_elements(
             self.PLAN, "q", run_tool=lambda elements, url, user_query: {
-                "status": "success", "locator_mapping": {"elem_1": entry}, "summary": {}})
+                "status": "success", "locator_mapping": {"elem_1": entry}, "summary": {}},
+            on_progress=lambda p, m: events.append((p, m)))
         assert result["not_found"] == [
             {"cause": "check_after_choice", "description": "colour dropdown"}]
         assert result["steps"][1]["option_locator"] == "css=li >> text=Red"
         assert result["steps"][2]["found"] is False
-        assert result["summary"]["found"] == 1
+        # The placeholder check step means the element is not counted found: the summary and
+        # both progress lines agree with the not-found list.
+        assert result["summary"] == {"total_elements": 1, "found": 0, "not_found": 1}
+        assert [m for p, m in events if p == 55] == ["📍 Found 0 of 1 elements on the page"]
+        assert [m for p, m in events if p == 60] == ["⚠️ Identified 0 of 1 elements"]
+
+    def test_a_proven_read_locator_still_counts_found(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        result = identify_elements(
+            self.PLAN, "q", run_tool=lambda elements, url, user_query: {
+                "status": "success", "locator_mapping": {"elem_1": entry}, "summary": {}})
+        assert result["summary"] == {"total_elements": 1, "found": 1, "not_found": 0}
+
+    def test_a_none_read_locator_is_a_placeholder_in_both_places(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator=None)
+        _, _, check = self._merge(self.PLAN, self.IDS, entry)
+        assert check["found"] is False and "locator" not in check
+        assert not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "u") == [
+            {"cause": "check_after_choice", "description": "colour dropdown"}]
 
     def test_copy_names_the_element_only(self):
         lines = not_found_lines([
@@ -1437,10 +1457,26 @@ class TestRecordedDropdown:
         ])
         assert lines[0] == "Delivered — 2 elements were not found while this test was generated"
         assert lines[1].startswith("“colour dropdown” — ")
-        assert "option" in lines[1] and "greyed out" in lines[1]
+        assert lines[1] == (
+            "“colour dropdown” — the option you asked for was not shown in the list the "
+            "dropdown opened, or it is greyed out and cannot be picked, so the test has no "
+            "working step for it and will most likely fail there. Check the option in your "
+            "description and generate again.")
+        assert "not in the dropdown" not in lines[1]
         assert lines[2].startswith("“size dropdown” — ")
         assert lines[-1] == "You can still edit the code or run the test."
         assert len(lines) == 4
+
+    def test_refusal_copy_plural(self):
+        lines = not_found_lines([
+            {"cause": "option_refused", "description": "a"},
+            {"cause": "option_refused", "description": "b"},
+        ])
+        assert lines[1] == (
+            "“a”, “b” — the options you asked for were not shown in the lists the dropdowns "
+            "opened, or they are greyed out and cannot be picked, so the test has no working "
+            "step for them and will most likely fail there. Check the options in your "
+            "description and generate again.")
 
 
 class TestNotFoundCopy:
