@@ -255,6 +255,34 @@ class TestLocatorMappingFoundEntries:
         assert "evidence" not in mapping["elem_1"]
         assert "evidence" not in mapping["elem_2"]
 
+    def test_recorded_dropdown_fields_forwarded(self, tool):
+        """bs record tier: the recorded option and the check locator ride the entry."""
+        mapping = _run_mapping(tool, [_found(
+            "elem_1", "css=#dd", option_locator="css=li >> text=Red", option_typed=True,
+            read_locator='[id="x"]',
+        )])
+        entry = mapping["elem_1"]
+        assert entry["option_locator"] == "css=li >> text=Red"
+        assert entry["option_typed"] is True
+        assert entry["read_locator"] == '[id="x"]'
+
+    def test_empty_read_locator_is_carried(self, tool):
+        """'' means no locator without the old text was proven; it must not be dropped."""
+        mapping = _run_mapping(tool, [_found("elem_1", "css=#dd", read_locator="")])
+        assert mapping["elem_1"]["read_locator"] == ""
+
+    def test_dropdown_keys_absent_without_the_record_tier(self, tool):
+        mapping = _run_mapping(tool, [_found("elem_1", "id=username")])
+        for key in ("option_locator", "option_typed", "read_locator"):
+            assert key not in mapping["elem_1"]
+
+    def test_record_tier_forwarded_on_a_not_found_entry(self, tool):
+        result = _not_found("elem_1")
+        result["record_tier"] = "option_missing"
+        mapping = _run_mapping(tool, [result, _not_found("elem_2")])
+        assert mapping["elem_1"]["record_tier"] == "option_missing"
+        assert "record_tier" not in mapping["elem_2"]
+
     def test_found_entry_includes_all_standard_fields(self, tool):
         """A found entry must carry best_locator, all_locators, validation,
         element_info, and found=True alongside the TomSelect fields."""

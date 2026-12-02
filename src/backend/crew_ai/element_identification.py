@@ -641,6 +641,7 @@ def merge_locators(
     placeholder path. Non-locator steps pass through untouched (no found key).
     """
     merged: list[dict[str, Any]] = []
+    roles = _choice_roles(steps, step_element_ids)
     for index, raw_step in enumerate(steps):
         step = _as_dict(raw_step)
         # Only PlannedStep fields feed the models below. The normal path is
@@ -663,15 +664,47 @@ def merge_locators(
             )
             continue
 
-        merged.append(_identified_from_entry(plan_fields, entry))
+        role = roles.get(index)
+        if role == "read" and "read_locator" in entry:
+            read_locator = entry["read_locator"]
+            if not read_locator:  # no locator without the old text was proven: placeholder
+                merged.append(
+                    IdentifiedElement(**plan_fields, found=False).model_dump(exclude_none=True)
+                )
+                continue
+            # all_locators would still hold the opener's old-text candidates: drop them.
+            entry = {**entry, "best_locator": read_locator, "all_locators": []}
+        merged.append(_identified_from_entry(plan_fields, entry, carry_option=role == "choose"))
     return merged
 
 
+def _choice_roles(steps: list[Any], step_element_ids: dict[int, str]) -> dict[int, str]:
+    """{step index: "choose" | "read"} for the steps the dropdown record tier touches.
+
+    "choose" = the FIRST select-action step of an element (bs recorded that step's value);
+    "read" = a locate-only step of the same element AFTER it. Every other step keeps today's path.
+    """
+    chosen: set[str] = set()
+    roles: dict[int, str] = {}
+    for index, raw_step in enumerate(steps):
+        element_id = step_element_ids.get(index)
+        if element_id is None:
+            continue
+        action = action_for_keyword(_as_dict(raw_step).get("keyword"))
+        if action == "select" and element_id not in chosen:
+            chosen.add(element_id)
+            roles[index] = "choose"
+        elif action == "get_text" and element_id in chosen:
+            roles[index] = "read"
+    return roles
+
+
 def _identified_from_entry(
-    plan_fields: dict[str, Any], entry: dict[str, Any]
+    plan_fields: dict[str, Any], entry: dict[str, Any], carry_option: bool = False
 ) -> dict[str, Any]:
     """Full-contract IdentifiedElement dump for a found mapping entry."""
     info = entry.get("element_info") or {}
+    option_locator = (entry.get("option_locator") or None) if carry_option else None
     identified = IdentifiedElement(
         **plan_fields,
         locator=entry.get("best_locator"),
@@ -694,6 +727,8 @@ def _identified_from_entry(
         visibility_filtered=entry.get("visibility_filtered") or None,
         row_anchored=entry.get("row_anchored") or None,
         row_anchor_ambiguous=entry.get("row_anchor_ambiguous") or None,
+        option_locator=option_locator,
+        option_typed=entry.get("option_typed") if option_locator else None,
     )
     return identified.model_dump(exclude_none=True)
 
@@ -988,7 +1023,10 @@ def _stage_summary_message(found: int, total: int) -> str:
 
 
 def _not_found_cause(entry: dict[str, Any]) -> str:
-    """bs refused the call because it named no element (evidence "none"): nothing was checked."""
+    """Why bs found nothing: it named no element (evidence "none"), the record tier refused the
+    option (missing or disabled), or plainly not found."""
+    if entry.get("record_tier"):
+        return "option_refused"
     return "nothing_checked" if entry.get("evidence") == "none" else "not_found"
 
 
@@ -1007,6 +1045,7 @@ def not_found_entries(
     """
     entries: list[dict[str, Any]] = []
     listed: set[str] = set()
+    roles = _choice_roles(steps, step_element_ids)
     for index, raw_step in enumerate(steps):
         step = _as_dict(raw_step)
         if not step_needs_locator(step):
@@ -1025,6 +1064,8 @@ def not_found_entries(
             cause = "not_checked"
         elif not _entry_found(locator_mapping[element_id]):
             cause = _not_found_cause(locator_mapping[element_id])
+        elif roles.get(index) == "read" and locator_mapping[element_id].get("read_locator") == "":
+            cause = "check_after_choice"  # merge_locators made this read a placeholder
         else:
             continue
         listed.add(element_id)
@@ -1070,6 +1111,17 @@ def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
                 f"{quoted(group)} — not found: the browser AI could not point at them on the page, "
                 "so nothing was checked and the test has no working locator for them. If the "
                 "elements are on the page, describe them more specifically and generate again.")
+    if group := of("option_refused"):
+        lines.append(
+            f"{quoted(group)} — the option you asked for is not in the dropdown, or it is greyed "
+            "out and cannot be picked, so the test has no working step for it and will most "
+            "likely fail there. Check the option in your description and generate again.")
+    if group := of("check_after_choice"):
+        lines.append(
+            f"{quoted(group)} — the option was picked, but no locator could be found for reading "
+            "the value afterwards (the one that finds it also matches the text shown before the "
+            "pick), so that check has no working locator and will most likely fail. Describe "
+            "where the chosen value is shown and generate again.")
     if group := of("not_checked"):
         pronoun = "it" if len(group) == 1 else "them"
         lines.append(

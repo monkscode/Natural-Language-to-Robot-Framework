@@ -40,6 +40,7 @@ from src.backend.crew_ai.element_identification import (
     extract_plan_url,
     identify_elements,
     merge_locators,
+    not_found_entries,
     not_found_lines,
     not_found_notice,
     rewrite_form_description,
@@ -1329,6 +1330,117 @@ class TestNotFound:
         _, ids = build_elements(plan)
         assert ids == {1: "elem_1"}
         assert result["steps"] == merge_locators(plan, ids, {"elem_1": {"found": False}})
+
+
+class TestRecordedDropdown:
+    """bs record tier: the recorded option rides the FIRST choose step; the read after it gets
+    the locator that does not hold the old text, or a placeholder when none was proven."""
+
+    CHOOSE = _step("Select Options By", description="colour dropdown", value="Red")
+    CHECK = _step("Get Text", description="colour dropdown")
+    PLAN = [OPEN, CHOOSE, CHECK]
+    IDS = {1: "elem_1", 2: "elem_1"}
+
+    @staticmethod
+    def _entry(**extra):
+        return _mapping_entry(locator="css=#dd", **extra)
+
+    def _merge(self, plan, ids, entry):
+        return merge_locators(plan, ids, {"elem_1": entry})
+
+    def test_dd03_shape_choose_carries_option_and_check_gets_read_locator(self):
+        entry = self._entry(option_locator="css=li >> text=Red", option_typed=False,
+                            read_locator='[id="x"]')
+        _, choose, check = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["option_locator"] == "css=li >> text=Red"
+        assert choose["option_typed"] is False
+        assert choose["locator"] == "css=#dd"
+        assert check["locator"] == '[id="x"]'
+        assert "option_locator" not in check and "option_typed" not in check
+        assert check["found"] is True
+
+    def test_read_locator_drops_the_old_text_alternatives(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        _, _, check = self._merge(self.PLAN, self.IDS, entry)
+        assert check["all_locators"] == []
+
+    def test_empty_read_locator_makes_the_check_a_placeholder(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
+        _, choose, check = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["found"] is True
+        assert check["found"] is False
+        assert "locator" not in check
+
+    def test_empty_read_locator_gives_a_check_after_choice_entry(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
+        entries = not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com")
+        assert entries == [{"cause": "check_after_choice", "description": "colour dropdown"}]
+
+    def test_a_read_locator_gives_no_entry(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        assert not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com") == []
+
+    def test_refusal_makes_the_choose_step_not_found_with_cause(self):
+        entry = {"found": False, "error": "x", "record_tier": "option_missing"}
+        _, choose, check = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["found"] is False and "locator" not in choose
+        assert check["found"] is False
+        entries = not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com")
+        assert entries == [{"cause": "option_refused", "description": "colour dropdown"}]
+
+    def test_disabled_option_is_refused_too(self):
+        entry = {"found": False, "record_tier": "option_disabled"}
+        entries = not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com")
+        assert entries[0]["cause"] == "option_refused"
+
+    def test_native_select_entry_is_unchanged(self):
+        _, choose, check = self._merge(self.PLAN, self.IDS, self._entry())
+        assert "option_locator" not in choose and "option_typed" not in choose
+        assert check["locator"] == "css=#dd"
+
+    def test_read_before_the_choose_keeps_the_opener_locator(self):
+        plan = [OPEN, self.CHECK, self.CHOOSE]
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
+        _, check, choose = self._merge(plan, {1: "elem_1", 2: "elem_1"}, entry)
+        assert check["locator"] == "css=#dd" and check["found"] is True
+        assert choose["option_locator"] == "css=li >> text=Red"
+        assert not_found_entries(plan, {1: "elem_1", 2: "elem_1"}, {"elem_1": entry}, "u") == []
+
+    def test_second_choose_step_keeps_todays_path(self):
+        second = _step("Select Options By", description="colour dropdown", value="Blue")
+        plan = [OPEN, self.CHOOSE, second, self.CHECK]
+        ids = {1: "elem_1", 2: "elem_1", 3: "elem_1"}
+        entry = self._entry(option_locator="css=li >> text=Red", option_typed=True,
+                            read_locator='[id="x"]')
+        _, first, again, check = self._merge(plan, ids, entry)
+        assert first["option_locator"] == "css=li >> text=Red"
+        assert "option_locator" not in again and "option_typed" not in again
+        assert again["locator"] == "css=#dd"
+        assert check["locator"] == '[id="x"]'
+
+    def test_end_to_end_through_identify_elements(self):
+        entry = self._entry(option_locator="css=li >> text=Red", option_typed=False,
+                            read_locator="")
+        result = identify_elements(
+            self.PLAN, "q", run_tool=lambda elements, url, user_query: {
+                "status": "success", "locator_mapping": {"elem_1": entry}, "summary": {}})
+        assert result["not_found"] == [
+            {"cause": "check_after_choice", "description": "colour dropdown"}]
+        assert result["steps"][1]["option_locator"] == "css=li >> text=Red"
+        assert result["steps"][2]["found"] is False
+        assert result["summary"]["found"] == 1
+
+    def test_copy_names_the_element_only(self):
+        lines = not_found_lines([
+            {"cause": "option_refused", "description": "colour dropdown"},
+            {"cause": "check_after_choice", "description": "size dropdown"},
+        ])
+        assert lines[0] == "Delivered — 2 elements were not found while this test was generated"
+        assert lines[1].startswith("“colour dropdown” — ")
+        assert "option" in lines[1] and "greyed out" in lines[1]
+        assert lines[2].startswith("“size dropdown” — ")
+        assert lines[-1] == "You can still edit the code or run the test."
+        assert len(lines) == 4
 
 
 class TestNotFoundCopy:
