@@ -631,8 +631,8 @@ def _entry_found(entry: dict[str, Any] | None) -> bool:
 
 
 def _read_is_placeholder(entry: dict[str, Any]) -> bool:
-    """bs sent a read_locator key with no usable value: no locator without the old text was
-    proven, so a read after the pick has none. merge_locators and not_found_entries share this."""
+    """bs sent a read_locator key with no usable value: no locator could be proven for reading
+    the value after the pick, so a read after the pick has none. merge_locators and not_found_entries share this."""
     return "read_locator" in entry and not entry["read_locator"]
 
 
@@ -758,6 +758,18 @@ def robot_cell(text: str, typed: bool = False) -> str:
     return text
 
 
+_RF_SELECT_PREFIXES = frozenset({"label", "value", "text", "index"})
+
+
+def _as_typed_by_bs(value: str) -> str:
+    """The value as browser-service typed it: its RF strategy prefix (label/value/text/index) dropped and
+    its spaces collapsed (bs `_strip_rf_select_prefix` + `" ".join(value.split())`; keep the two in step)."""
+    parts = value.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in _RF_SELECT_PREFIXES:
+        value = parts[1]
+    return " ".join(value.split())
+
+
 def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     """Turn each choose step bs recorded an option for into plain clicks, so no dropdown template fires.
 
@@ -776,10 +788,13 @@ def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str,
         option_cells.append(cell)
         shared = {k: v for k, v in step.items() if k in PlannedStep.model_fields and k not in ("keyword", "value")}
         plain = {**shared, "found": True}
-        expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
+        prev = expanded[-1] if expanded else {}
+        # A planned Click on this opener just before: a second one would close a toggling widget again.
+        if not (prev.get("keyword") == "Click" and prev.get("found") and prev.get("locator") == opener):
+            expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
         if step.get("option_typed"):
             expanded.append({**plain, "keyword": "Keyboard Input",
-                             "value": "insertText    " + robot_cell(str(step.get("value") or ""), typed=True)})
+                             "value": "insertText    " + robot_cell(_as_typed_by_bs(str(step.get("value") or "")), typed=True)})
         expanded.append({**plain, "keyword": "Click", "locator": cell})
     return expanded, option_cells
 
@@ -869,6 +884,13 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
 
     swap(out, "best_locator", "locator")
     swap(out, "select_id", "token")
+    # A reference inside the recorded option / read locator would be escaped by robot_cell and break:
+    # drop the key (no expansion / today's read locator) instead of swapping it.
+    for key in ("option_locator", "read_locator"):
+        if isinstance(out.get(key), str) and _swap_text(out[key], "locator", name_of_value) != out[key]:
+            del out[key]
+            if key == "option_locator":
+                out.pop("option_typed", None)
     if isinstance(out.get("element_info"), dict):
         out["element_info"] = dict(out["element_info"])
         swap(out["element_info"], "className", "token")
@@ -1176,11 +1198,16 @@ def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
                 "working step for them and will most likely fail there. Check the options in your "
                 "description and generate again.")
     if group := of("check_after_choice"):
-        lines.append(
-            f"{quoted(group)} — the option was picked, but no locator could be found for reading "
-            "the value afterwards (the one that finds it also matches the text shown before the "
-            "pick), so that check has no working locator and will most likely fail. Describe "
-            "where the chosen value is shown and generate again.")
+        if len(group) == 1:
+            lines.append(
+                f"{quoted(group)} — the option was picked, but no locator could be proven for reading "
+                "the value after the pick, so that check has no working locator and will most likely "
+                "fail. Describe where the chosen value is shown and generate again.")
+        else:
+            lines.append(
+                f"{quoted(group)} — the options were picked, but no locator could be proven for reading "
+                "the values after the picks, so those checks have no working locator and will most "
+                "likely fail. Describe where the chosen values are shown and generate again.")
     if group := of("not_checked"):
         pronoun = "it" if len(group) == 1 else "them"
         lines.append(

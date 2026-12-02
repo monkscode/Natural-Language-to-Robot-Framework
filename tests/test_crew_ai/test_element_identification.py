@@ -1470,6 +1470,24 @@ class TestRecordedDropdown:
         assert lines[-1] == "You can still edit the code or run the test."
         assert len(lines) == 4
 
+    def test_check_after_choice_copy_makes_no_claim_about_the_text_before_the_pick(self):
+        lines = not_found_lines([{"cause": "check_after_choice", "description": "size dropdown"}])
+        assert lines[1] == (
+            "“size dropdown” — the option was picked, but no locator could be proven for reading "
+            "the value after the pick, so that check has no working locator and will most likely "
+            "fail. Describe where the chosen value is shown and generate again.")
+        assert "before the pick" not in lines[1]
+
+    def test_check_after_choice_copy_plural(self):
+        lines = not_found_lines([
+            {"cause": "check_after_choice", "description": "a"},
+            {"cause": "check_after_choice", "description": "b"},
+        ])
+        assert lines[1] == (
+            "“a”, “b” — the options were picked, but no locator could be proven for reading "
+            "the values after the picks, so those checks have no working locator and will most "
+            "likely fail. Describe where the chosen values are shown and generate again.")
+
     def test_refusal_copy_plural(self):
         lines = not_found_lines([
             {"cause": "option_refused", "description": "a"},
@@ -2283,6 +2301,30 @@ def test_a_locator_swaps_the_value_as_a_whole_word_inside_a_quote_or_as_the_whol
     assert _swap(value, entry)["all_locators"] == [{"type": "css", "locator": expected}]
 
 
+# ─── dropdown record tier: a secret value inside option_locator / read_locator drops the key ─────
+
+def test_a_secret_inside_option_locator_drops_it_and_option_typed():
+    entry = _found(option_locator='role=option[name="Germany (alice)"]', option_typed=True, read_locator='[id="x"]')
+    out = _swap("alice", entry)
+    assert "option_locator" not in out and "option_typed" not in out
+    assert out["read_locator"] == '[id="x"]'
+
+
+def test_a_secret_inside_read_locator_drops_it():
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="Signed in as alice"')
+    out = _swap("alice", entry)
+    assert "read_locator" not in out
+    assert out["option_locator"] == 'role=option[name="Germany"]' and out["option_typed"] is False
+
+
+def test_no_secret_in_the_new_keys_keeps_them_unchanged():
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=True, read_locator="")
+    out = _swap("alice", entry)
+    assert (out["option_locator"], out["option_typed"], out["read_locator"]) == (
+        'role=option[name="Germany"]', True, "")
+
+
 def test_a_value_as_whole_word_swaps_in_every_quoted_part_not_the_unquoted_ones():
     out = _swap("a", _found("a:has-text('a') >> text=\"a b\" >> a"))
     assert out["best_locator"] == f"a:has-text('{_REF}') >> text=\"{_REF} b\" >> a"
@@ -2539,6 +2581,39 @@ class TestExpandRecordedChoices:
         read = _step("Get Text", description="ship dropdown", locator='[id="x"]', found=True)
         steps, cells = expand_recorded_choices([self.OPENER, read])
         assert steps[-1] == read and len(steps) == 3 and cells == ['role=option[name="Germany"]']
+
+    @pytest.mark.parametrize("raw,typed_cell", [
+        ("label    Volvo", "insertText    Volvo"),
+        ("Volvo  XC90", "insertText    Volvo XC90"),
+        ("TEXT  Volvo  XC90", "insertText    Volvo XC90"),
+        ("United States", "insertText    United States"),  # first token is not an RF prefix: kept
+        ("label", "insertText    label"),  # single token: kept
+    ])
+    def test_typed_cell_is_what_bs_typed(self, raw, typed_cell):
+        step = {**self.OPENER, "value": raw, "option_typed": True}
+        assert expand_recorded_choices([step])[0][1]["value"] == typed_cell
+
+    PREV_CLICK = _step("Click", description="ship dropdown", locator="css=#ship", found=True)
+
+    def test_opener_click_is_skipped_after_a_click_on_the_same_locator(self):
+        steps, _ = expand_recorded_choices([self.PREV_CLICK, self.OPENER])
+        assert [(s["keyword"], s["locator"]) for s in steps] == [
+            ("Click", "css=#ship"), ("Click", 'role=option[name="Germany"]')]
+
+    def test_typed_opener_click_is_skipped_after_a_click_on_the_same_locator(self):
+        typed = {**self.OPENER, "option_typed": True}
+        steps, _ = expand_recorded_choices([self.PREV_CLICK, typed])
+        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Input", "Click"]
+
+    def test_opener_click_is_kept_after_a_click_on_another_locator(self):
+        other = {**self.PREV_CLICK, "locator": "css=#other"}
+        steps, _ = expand_recorded_choices([other, self.OPENER])
+        assert [s["keyword"] for s in steps] == ["Click", "Click", "Click"]
+
+    def test_opener_click_is_kept_after_a_non_click_or_not_found_click(self):
+        assert len(expand_recorded_choices([OPEN, self.OPENER])[0]) == 3
+        lost = {**self.PREV_CLICK, "found": False}
+        assert len(expand_recorded_choices([lost, self.OPENER])[0]) == 3
 
     def test_input_is_not_mutated(self):
         before = dict(self.OPENER)

@@ -509,7 +509,7 @@ class BatchBrowserUseTool(BaseTool):
                             locator_mapping[element_id]["came_back"] = True
                         # bs record tier: the exact option clicked, whether typing revealed
                         # it, and the locator a later read uses (present only when recorded;
-                        # "" = no locator without the old text was proven, so keep it).
+                        # "" = no locator could be proven for reading the value after the pick).
                         for key in ("option_locator", "option_typed", "read_locator"):
                             if key in elem_result:
                                 locator_mapping[element_id][key] = elem_result[key]
