@@ -37,6 +37,7 @@ from src.backend.crew_ai.element_identification import (
     action_for_keyword,
     build_elements,
     change_waits_from,
+    expand_recorded_choices,
     extract_plan_url,
     identify_elements,
     merge_locators,
@@ -44,6 +45,7 @@ from src.backend.crew_ai.element_identification import (
     not_found_lines,
     not_found_notice,
     rewrite_form_description,
+    robot_cell,
     secret_fields,
     step_needs_locator,
 )
@@ -1428,8 +1430,9 @@ class TestRecordedDropdown:
             on_progress=lambda p, m: events.append((p, m)))
         assert result["not_found"] == [
             {"cause": "check_after_choice", "description": "colour dropdown"}]
-        assert result["steps"][1]["option_locator"] == "css=li >> text=Red"
-        assert result["steps"][2]["found"] is False
+        assert result["steps"][1]["keyword"] == "Click" and result["steps"][1]["locator"] == "css=#dd"
+        assert result["steps"][2]["locator"] == "css=li >> text=Red"
+        assert result["steps"][3]["found"] is False
         # The placeholder check step means the element is not counted found: the summary and
         # both progress lines agree with the not-found list.
         assert result["summary"] == {"total_elements": 1, "found": 0, "not_found": 1}
@@ -2450,3 +2453,126 @@ def test_identify_elements_returns_the_fields_beside_the_steps():
                                   "locator_mapping": {"elem_1": _mapping_entry(locator="id=password")}})
     assert result["secret_fields"] == (("id=password", "PW"),)
     assert result["steps"][1]["value"] == "{{PW}}"  # the steps themselves are unchanged
+
+
+class TestRobotCell:
+    """The four-part Robot escaping rule (design 4.5). `typed=True` rows are the `v2` output of
+    bench/private/dropdown/stress/make_controls.js on its `VALS`; a locator cell is `v1(css(s))`."""
+
+    VALS = [
+        'role=option[name="O\'Brien \\"Q\\""]', 'role=option[name="$5 \\\\ Plan"]', 'text="${price}"',
+        'text="@{a} &{b} %{HOME}"', "#1 Choice", "delay=5", "input=x", "a\\nb", "Price: $5{x}", "naïve – € 5",
+    ]
+    TYPED = [
+        'role\\=option[name="O\'Brien \\\\"Q\\\\""]', 'role\\=option[name="$5 \\\\\\\\ Plan"]', 'text\\="\\${price}"',
+        'text\\="\\@{a} \\&{b} \\%{HOME}"', "\\#1 Choice", "delay\\=5", "input\\=x", "a\\\\nb", "Price: $5{x}", "naïve – € 5",
+    ]
+    LOCATOR = [
+        'role=option[name="O\'Brien \\\\"Q\\\\""]', 'role=option[name="$5 \\\\\\\\ Plan"]', 'text="\\${price}"',
+        'text="\\@{a} \\&{b} \\%{HOME}"', "css=#1 Choice", "delay=5", "input=x", "a\\\\nb", "Price: $5{x}", "naïve – € 5",
+    ]
+
+    @pytest.mark.parametrize("raw,expected", list(zip(VALS, TYPED)))
+    def test_typed_value_equals_the_stress_v2_output(self, raw, expected):
+        assert robot_cell(raw, typed=True) == expected
+
+    @pytest.mark.parametrize("raw,expected", list(zip(VALS, LOCATOR)))
+    def test_locator_gets_parts_1_to_3_only(self, raw, expected):
+        assert robot_cell(raw) == expected
+
+    def test_dot_locator_gets_css_prefix_and_a_typed_dot_does_not(self):
+        assert robot_cell(".opt") == "css=.opt"
+        assert robot_cell(".5 off", typed=True) == ".5 off"
+
+
+class TestExpandRecordedChoices:
+    OPENER = _step("Select Options By", description="ship dropdown", value="Germany",
+                   locator="css=#ship", found=True, element_type="div", dropdown_framework="react-select",
+                   select_id="ship", stability="stable", option_locator='role=option[name="Germany"]',
+                   option_typed=False)
+
+    def test_not_typed_choice_becomes_two_clicks(self):
+        steps, cells = expand_recorded_choices([OPEN, self.OPENER])
+        assert steps[0] == OPEN
+        opener, option = steps[1:]
+        assert (opener["keyword"], opener["locator"], opener["found"]) == ("Click", "css=#ship", True)
+        assert "value" not in opener
+        assert (option["keyword"], option["locator"], option["found"]) == ("Click", 'role=option[name="Germany"]', True)
+        assert "value" not in option
+        assert cells == ['role=option[name="Germany"]']
+
+    def test_typed_choice_becomes_three_steps_with_the_escaped_value(self):
+        typed = {**self.OPENER, "value": "#1 Choice", "option_typed": True, "option_locator": "text=#1 Choice"}
+        steps, cells = expand_recorded_choices([typed])
+        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Input", "Click"]
+        assert steps[1]["value"] == "insertText    \\#1 Choice"
+        assert steps[1]["locator"] == "css=#ship"
+        assert steps[2]["locator"] == "text=#1 Choice"
+        assert cells == ["text=#1 Choice"]
+
+    def test_option_locator_is_escaped_and_prefixed_for_a_dot_start(self):
+        step = {**self.OPENER, "option_locator": ".opt ${x}"}
+        steps, cells = expand_recorded_choices([step])
+        assert steps[1]["locator"] == "css=.opt \\${x}" and cells == ["css=.opt \\${x}"]
+
+    def test_every_step_keeps_its_descriptions_and_drops_the_dropdown_fields(self):
+        typed = {**self.OPENER, "option_typed": True}
+        for step in expand_recorded_choices([typed])[0]:
+            assert step["step_description"] == self.OPENER["step_description"]
+            assert step["element_description"] == "ship dropdown"
+            assert step["found"] is True
+            for key in ("element_type", "dropdown_framework", "select_id", "option_locator", "option_typed"):
+                assert key not in step
+
+    def test_conditions_ride_every_expanded_step(self):
+        step = {**self.OPENER, "condition_type": "IF", "condition_value": "x"}
+        assert all(s["condition_type"] == "IF" for s in expand_recorded_choices([step])[0])
+
+    def test_step_without_option_locator_is_unchanged(self):
+        native = _step("Select Options By", description="d", value="v", locator="css=#s", found=True, element_type="select")
+        assert expand_recorded_choices([native]) == ([native], [])
+
+    def test_a_read_step_is_unchanged(self):
+        read = _step("Get Text", description="ship dropdown", locator='[id="x"]', found=True)
+        steps, cells = expand_recorded_choices([self.OPENER, read])
+        assert steps[-1] == read and len(steps) == 3 and cells == ['role=option[name="Germany"]']
+
+    def test_input_is_not_mutated(self):
+        before = dict(self.OPENER)
+        expand_recorded_choices([self.OPENER])
+        assert self.OPENER == before
+
+    def test_expanded_steps_route_no_dropdown_template(self):
+        from src.backend.crew_ai.tasks import select_conditional_blocks
+        typed = {**self.OPENER, "option_typed": True}
+        steps, _ = expand_recorded_choices([typed])
+        assert "DROPDOWN_HANDLING" in select_conditional_blocks([typed])
+        assert "DROPDOWN_HANDLING" not in select_conditional_blocks(steps)
+
+
+class TestIdentifyElementsExpandsRecordedChoices:
+    CHOOSE = _step("Select Options By", description="ship dropdown", value="Germany")
+    CHECK = _step("Get Text", description="ship dropdown")
+
+    def _run(self, entry):
+        return identify_elements([OPEN, self.CHOOSE, self.CHECK], "q", run_tool=lambda *a, **k: {
+            "success": True, "locator_mapping": {"elem_1": entry}})
+
+    def test_steps_are_expanded_and_option_cells_returned(self):
+        entry = _mapping_entry(locator="css=#ship", option_locator='role=option[name="Germany"]',
+                               option_typed=False, read_locator='[id="x"]')
+        result = self._run(entry)
+        assert [s["keyword"] for s in result["steps"]] == ["Open Browser", "Click", "Click", "Get Text"]
+        assert result["option_cells"] == ['role=option[name="Germany"]']
+        assert result["steps"][3]["locator"] == '[id="x"]'
+
+    def test_counts_and_not_found_still_see_the_planners_steps(self):
+        entry = _mapping_entry(locator="css=#ship", option_locator="text=Germany", read_locator='[id="x"]')
+        result = self._run(entry)
+        assert result["summary"] == {"total_elements": 1, "found": 1, "not_found": 0}
+        assert result["not_found"] == []
+
+    def test_native_select_has_no_option_cells(self):
+        result = self._run(_mapping_entry(locator="css=#ship"))
+        assert result["option_cells"] == []
+        assert [s["keyword"] for s in result["steps"]] == ["Open Browser", "Select Options By", "Get Text"]

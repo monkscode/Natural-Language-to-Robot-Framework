@@ -739,6 +739,51 @@ def _identified_from_entry(
     return identified.model_dump(exclude_none=True)
 
 
+_ROBOT_VARIABLE_OPENER = re.compile(r"([$@&%])\{")
+_NOT_EXPANDED = ("element_type", "dropdown_framework", "select_id", "option_locator", "option_typed")
+
+
+def robot_cell(text: str, typed: bool = False) -> str:
+    """`text` as one Robot cell, so the assembler copies it and Robot reads it back unchanged (design 4.5).
+
+    Every `\\` is doubled and `${ @{ &{ %{` get a backslash. A locator (typed=False) starting `#` or `.` gets
+    `css=` (else Robot reads a comment). A typed value (typed=True) gets, instead, a leading `#` -> `\\#` and its
+    first `=` -> `\\=` (`Keyboard Input` has `delay` / `input` arguments: "delay=5" became a named one).
+    """
+    if not typed and text[:1] in ("#", "."):
+        text = "css=" + text
+    text = _ROBOT_VARIABLE_OPENER.sub(r"\\\1{", text.replace("\\", "\\\\"))
+    if typed:
+        text = re.sub(r"^#", r"\\#", text).replace("=", "\\=", 1)
+    return text
+
+
+def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Turn each choose step bs recorded an option for into plain clicks, so no dropdown template fires.
+
+    `Click <opener>`, then `Keyboard Input insertText <value>` when bs typed to reveal the option, then
+    `Click <option>`; the option and the value are handed over already escaped (robot_cell). Any other step
+    passes through. Returns the steps and the escaped option locators (a later check looks for them in the code).
+    """
+    expanded: list[dict[str, Any]] = []
+    option_cells: list[str] = []
+    for step in steps:
+        option, opener = step.get("option_locator"), step.get("locator")
+        if not option or not opener:
+            expanded.append(step)
+            continue
+        cell = robot_cell(option)
+        option_cells.append(cell)
+        shared = {k: v for k, v in step.items() if k in PlannedStep.model_fields and k not in ("keyword", "value")}
+        plain = {**shared, "found": True}
+        expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
+        if step.get("option_typed"):
+            expanded.append({**plain, "keyword": "Keyboard Input", "locator": opener,
+                             "value": "insertText    " + robot_cell(str(step.get("value") or ""), typed=True)})
+        expanded.append({**plain, "keyword": "Click", "locator": cell})
+    return expanded, option_cells
+
+
 # ---------------------------------------------------------------------------
 # Orchestration: ONE tool call, no retry (port checklist #6, #7)
 # ---------------------------------------------------------------------------
@@ -1246,8 +1291,13 @@ def identify_elements(
         logger.warning("change-wait marks skipped — test generated without them", exc_info=True)
         change_waits = []
 
+    # LAST: everything above pairs steps with plan indices. Task 6 checks `option_cells` in the code.
+    secrets = secret_fields(merged)
+    expanded, option_cells = expand_recorded_choices(merged)
+
     return {
-        "steps": merged,
+        "steps": expanded,
+        "option_cells": option_cells,
         "summary": {
             "total_elements": len(elements),
             "found": found,
@@ -1255,5 +1305,5 @@ def identify_elements(
         },
         "change_waits": change_waits,
         "not_found": not_found,
-        "secret_fields": secret_fields(merged),
+        "secret_fields": secrets,
     }
