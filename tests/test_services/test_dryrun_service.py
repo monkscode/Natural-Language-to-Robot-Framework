@@ -1014,6 +1014,49 @@ class TestChangeWaitsOnRepair:
         assert out["code"] == inserted
 
 
+class TestOptionCellsOnRepair:
+    """Task 6: a repaired test that lost a recorded option locator logs one WARNING; the code is untouched."""
+
+    _CELL = 'role=option[name="Germany"]'
+    _MSG = "recorded dropdown option locator missing from the assembled test: " + _CELL
+
+    def _gate(self, repaired, **kwargs):
+        s = MagicMock()
+        s.DRYRUN_ENABLED = True
+        s.MAX_DRYRUN_FIXES = 2
+        s.DRYRUN_TIMEOUT = 120
+        with patch.object(ds, "settings", s), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code",
+                          return_value=(MagicMock(), {"llm_calls": 1, "cost": 0.001}, {})), \
+             patch.object(ds, "extract_and_normalize_robot_code", return_value=repaired):
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = [
+                {"passed": False, "errors": "bad kw", "exit_code": 1},
+                {"passed": True, "errors": "", "exit_code": 0},
+            ]
+            return ds.validate_and_repair("rid", _CW_BASE.replace("Click", "Cilck"),
+                                          "gemini", "m", None, **kwargs)
+
+    def test_a_repair_that_lost_the_cell_logs_one_warning_and_returns_the_same_code(self, caplog):
+        with caplog.at_level("WARNING"):
+            out = self._gate(_CW_BASE, option_cells=(self._CELL,))
+        assert [r.getMessage() for r in caplog.records].count(self._MSG) == 1
+        assert out["code"] == _CW_BASE
+        # control: no cells, no line, same code
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            plain = self._gate(_CW_BASE)
+        assert self._MSG not in [r.getMessage() for r in caplog.records]
+        assert plain["code"] == out["code"]
+
+    def test_a_repair_that_kept_the_cell_logs_nothing(self, caplog):
+        kept = _CW_BASE + "    # " + self._CELL + "\n"
+        with caplog.at_level("WARNING"):
+            self._gate(kept, option_cells=(self._CELL,))
+        assert self._MSG not in [r.getMessage() for r in caplog.records]
+
+
 class TestRepairLlmIsHandedTheTestWithoutThePair:
     """The repair LLM never sees the two inserted lines; the gate still checks the code WITH them."""
 

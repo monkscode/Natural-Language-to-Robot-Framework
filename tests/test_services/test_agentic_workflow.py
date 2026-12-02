@@ -1137,6 +1137,59 @@ class TestChangeWaitsReachTheGate:
         assert seen["kwargs"]["change_waits"] == ()
 
 
+class TestOptionCellsReachTheGateAndAreChecked:
+    """Task 6: the recorded option locators are checked in the assembled code (WARNING only) and
+    forwarded to the gate; the code is never changed by the check."""
+
+    CELL = 'role=option[name="Germany"]'
+    CODE = (
+        "*** Settings ***\nLibrary    Browser    timeout=30s\n\n"
+        "*** Variables ***\n${url}    https://example.com\n\n"
+        "*** Test Cases ***\nGenerated Test\n"
+        "    New Browser    chromium    headless=True\n"
+        "    New Page    ${url}\n"
+        "    Close Browser\n"
+    )
+    MSG = "recorded dropdown option locator missing from the assembled test: " + CELL
+
+    def _run(self, crew_result):
+        seen = {}
+
+        def gate(workflow_id, code, *a, **k):
+            seen["code"] = code
+            seen["kwargs"] = k
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+
+        events = _run_workflow(crew_result=crew_result, gate=gate)
+        return seen, events
+
+    def test_a_lost_cell_logs_one_warning_and_the_code_is_unchanged(self, caplog):
+        base = _make_run_crew_result(raw_code=self.CODE)
+        with caplog.at_level("WARNING"):
+            seen, events = self._run(base._replace(option_cells=(self.CELL,)))
+        assert [r.getMessage() for r in caplog.records].count(self.MSG) == 1
+        assert seen["kwargs"]["option_cells"] == (self.CELL,)
+        # control: the same run without cells logs nothing and delivers the same code
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            plain, _ = self._run(base)
+        assert seen["code"] == plain["code"]
+        assert self.MSG not in [r.getMessage() for r in caplog.records]
+        assert "error" not in _event_statuses(events)
+
+    def test_a_cell_present_in_the_code_logs_nothing(self, caplog):
+        code = self.CODE.replace("${url}    https://example.com",
+                                 "${url}    https://example.com\n${opt}    " + self.CELL)
+        with caplog.at_level("WARNING"):
+            self._run(_make_run_crew_result(raw_code=code)._replace(option_cells=(self.CELL,)))
+        assert self.MSG not in [r.getMessage() for r in caplog.records]
+
+    def test_an_eight_member_result_has_no_cells(self):
+        seen, events = self._run(tuple(_make_run_crew_result(raw_code=self.CODE))[:8])
+        assert seen["kwargs"]["option_cells"] == ()
+        assert "error" not in _event_statuses(events)
+
+
 class TestSecretFieldsReachTheGate:
     """#166: the fields run_crew returns type the secret, reach the gate, and a secret of the request
     that the final test does not type is logged by name."""

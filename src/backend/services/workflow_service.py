@@ -14,7 +14,12 @@ from datetime import datetime, timezone
 from src.backend.crew_ai.crew import run_crew, extract_url_from_query
 from src.backend.crew_ai.element_identification import not_found_lines, not_found_notice
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
-from src.backend.crew_ai.robot_code_normalizer import insert_change_waits, remove_change_waits, typed_secret_names
+from src.backend.crew_ai.robot_code_normalizer import (
+    insert_change_waits,
+    remove_change_waits,
+    typed_secret_names,
+    warn_missing_option_locators,
+)
 from src.backend.auth.jwt_utils import is_validated_admin
 from src.backend.runner_exec import client as runner_exec_client
 from src.backend.services.dryrun_service import extract_and_normalize_robot_code, validate_and_repair
@@ -777,6 +782,8 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             not_found = getattr(run_result, "not_found", ()) or ()
             # #166: the fields the plan typed a secret into; they decide how the test types it.
             secret_fields = getattr(run_result, "secret_fields", ()) or ()
+            # Task 6: recorded dropdown option locators the assembled test must still hold.
+            option_cells = getattr(run_result, "option_cells", ()) or ()
 
         # Store hint metadata for the execution phase to consume
         if hint_metadata:
@@ -787,6 +794,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # by the dryrun repair path) so both normalize identically.
         robot_code = insert_change_waits(
             extract_and_normalize_robot_code(crew_with_results.tasks[-1].output, secret_fields), change_waits)
+        warn_missing_option_locators(robot_code, option_cells)
 
         # Deterministic robot --dryrun gate + bounded Assembler repair loop.
         # SOFT gate: Docker down / any error degrades to dryrun_status:'unverified'
@@ -796,6 +804,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         gate = validate_and_repair(
             workflow_id, robot_code, model_provider, model_name,
             progress_queue=progress_queue, change_waits=change_waits, secret_fields=secret_fields,
+            option_cells=option_cells,
         )
         robot_code = gate["code"]
         # Names only, never a value: a secret the request names that the final test does not type.

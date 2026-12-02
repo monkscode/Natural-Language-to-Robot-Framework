@@ -145,12 +145,13 @@ class TestRunCrewReturnShape:
     assertion below still holds.
     """
 
-    def test_returns_eleven_member_tuple(self):
-        """Success path: result is an 11-member tuple (not_found is the 10th, secret_fields the 11th)."""
+    def test_returns_twelve_member_tuple(self):
+        """Success path: result is a 12-member tuple (not_found is the 10th, secret_fields the 11th, option_cells the 12th)."""
         result, _ = _run_crew_with_mocks()
         assert isinstance(result, tuple)
-        assert len(result) == 11
+        assert len(result) == 12
         assert result.secret_fields is result[10]
+        assert result.option_cells is result[11]
 
     def test_named_access_matches_positional(self):
         """It is a NamedTuple: names and indices address the same members."""
@@ -296,6 +297,23 @@ class TestRunCrewElementStage:
         steps_json = call.kwargs.get("identified_steps_json") or call.args[1]
         assert "change_waits" not in steps_json
         assert json.loads(steps_json) == {"steps": _IDENTIFICATION_RESULT["steps"]}
+
+    def test_option_cells_is_empty_when_identification_has_none(self):
+        """Task 6: no option_cells key in the identification result -> ()."""
+        result, _ = _run_crew_with_mocks()
+        assert result.option_cells == ()
+        assert result[11] == ()
+
+    def test_option_cells_carries_the_identification_list_beside_the_steps(self):
+        """Task 6: the escaped option locators travel as a tuple, never inside the steps."""
+        cells = ['role=option[name="Germany"]']
+        result, mocks = _run_crew_with_mocks(
+            identification_result={**_IDENTIFICATION_RESULT, "option_cells": cells})
+        assert result.option_cells == tuple(cells)
+        assert isinstance(result.option_cells, tuple)
+        call = mocks["tasks"].assemble_code_task.call_args
+        steps_json = call.kwargs.get("identified_steps_json") or call.args[1]
+        assert "option_cells" not in steps_json
 
     def test_not_found_is_empty_when_identification_has_none(self):
         """Warn at generation: no not_found key in the identification result -> ()."""
