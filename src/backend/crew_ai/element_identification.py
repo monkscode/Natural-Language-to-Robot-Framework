@@ -778,7 +778,7 @@ def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str,
         plain = {**shared, "found": True}
         expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
         if step.get("option_typed"):
-            expanded.append({**plain, "keyword": "Keyboard Input", "locator": opener,
+            expanded.append({**plain, "keyword": "Keyboard Input",
                              "value": "insertText    " + robot_cell(str(step.get("value") or ""), typed=True)})
         expanded.append({**plain, "keyword": "Click", "locator": cell})
     return expanded, option_cells

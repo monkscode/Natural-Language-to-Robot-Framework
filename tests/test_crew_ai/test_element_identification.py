@@ -2506,7 +2506,10 @@ class TestExpandRecordedChoices:
         steps, cells = expand_recorded_choices([typed])
         assert [s["keyword"] for s in steps] == ["Click", "Keyboard Input", "Click"]
         assert steps[1]["value"] == "insertText    \\#1 Choice"
-        assert steps[1]["locator"] == "css=#ship"
+        assert "locator" not in steps[1]  # Keyboard Input types into the focused opener; a locator would bind to `action`
+        assert steps[1] == {"step_description": typed["step_description"], "element_description": "ship dropdown",
+                            "found": True, "keyword": "Keyboard Input", "value": "insertText    \\#1 Choice"}
+        assert steps[0]["keyword"] == "Click" and steps[0]["locator"] == "css=#ship" and "value" not in steps[0]
         assert steps[2]["locator"] == "text=#1 Choice"
         assert cells == ["text=#1 Choice"]
 
