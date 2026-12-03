@@ -773,9 +773,10 @@ def _as_typed_by_bs(value: str) -> str:
 def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     """Turn each choose step bs recorded an option for into plain clicks, so no dropdown template fires.
 
-    `Click <opener>`, then `Keyboard Input insertText <value>` when bs typed to reveal the option, then
-    `Click <option>`; the option and the value are handed over already escaped (robot_cell). Any other step
-    passes through. Returns the steps and the escaped option locators (a later check looks for them in the code).
+    `Click <opener>`, then `Keyboard Key press ControlOrMeta+A` and `Keyboard Input insertText <value>` when bs
+    typed to reveal the option, then `Click <option>`; the option and the value are handed over already escaped
+    (robot_cell). Any other step passes through. Returns the steps and the escaped option locators (a later
+    check looks for them in the code).
     """
     expanded: list[dict[str, Any]] = []
     option_cells: list[str] = []
@@ -793,6 +794,8 @@ def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str,
         if not (prev.get("keyword") == "Click" and prev.get("found") and prev.get("locator") == opener):
             expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
         if step.get("option_typed"):
+            # bs selects all before typing so the value replaces the box's text; insertText alone appends
+            expanded.append({**plain, "keyword": "Keyboard Key", "value": "press    ControlOrMeta+A"})
             expanded.append({**plain, "keyword": "Keyboard Input",
                              "value": "insertText    " + robot_cell(_as_typed_by_bs(str(step.get("value") or "")), typed=True)})
         expanded.append({**plain, "keyword": "Click", "locator": cell})

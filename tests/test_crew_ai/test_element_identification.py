@@ -2543,17 +2543,27 @@ class TestExpandRecordedChoices:
         assert "value" not in option
         assert cells == ['role=option[name="Germany"]']
 
-    def test_typed_choice_becomes_three_steps_with_the_escaped_value(self):
+    def test_typed_choice_becomes_four_steps_with_select_all_and_the_escaped_value(self):
         typed = {**self.OPENER, "value": "#1 Choice", "option_typed": True, "option_locator": "text=#1 Choice"}
         steps, cells = expand_recorded_choices([typed])
-        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Input", "Click"]
-        assert steps[1]["value"] == "insertText    \\#1 Choice"
-        assert "locator" not in steps[1]  # Keyboard Input types into the focused opener; a locator would bind to `action`
-        assert steps[1] == {"step_description": typed["step_description"], "element_description": "ship dropdown",
-                            "found": True, "keyword": "Keyboard Input", "value": "insertText    \\#1 Choice"}
+        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Key", "Keyboard Input", "Click"]
+        shared = {"step_description": typed["step_description"], "element_description": "ship dropdown"}
+        # Both keyboard steps act on the focused opener; a locator would bind to Browser's `action` argument
+        assert "locator" not in steps[1] and "locator" not in steps[2]
+        assert steps[1] == {**shared, "found": True, "keyword": "Keyboard Key", "value": "press    ControlOrMeta+A"}
+        assert steps[2] == {**shared, "found": True, "keyword": "Keyboard Input", "value": "insertText    \\#1 Choice"}
         assert steps[0]["keyword"] == "Click" and steps[0]["locator"] == "css=#ship" and "value" not in steps[0]
-        assert steps[2]["locator"] == "text=#1 Choice"
+        assert steps[3]["locator"] == "text=#1 Choice"
         assert cells == ["text=#1 Choice"]
+
+    @pytest.mark.parametrize("typed", [False, None, "missing"])
+    def test_untyped_choice_gets_no_select_all_key(self, typed):
+        step = dict(self.OPENER)
+        if typed == "missing":
+            del step["option_typed"]
+        else:
+            step["option_typed"] = typed
+        assert [s["keyword"] for s in expand_recorded_choices([step])[0]] == ["Click", "Click"]
 
     def test_option_locator_is_escaped_and_prefixed_for_a_dot_start(self):
         step = {**self.OPENER, "option_locator": ".opt ${x}"}
@@ -2591,7 +2601,7 @@ class TestExpandRecordedChoices:
     ])
     def test_typed_cell_is_what_bs_typed(self, raw, typed_cell):
         step = {**self.OPENER, "value": raw, "option_typed": True}
-        assert expand_recorded_choices([step])[0][1]["value"] == typed_cell
+        assert expand_recorded_choices([step])[0][2]["value"] == typed_cell
 
     PREV_CLICK = _step("Click", description="ship dropdown", locator="css=#ship", found=True)
 
@@ -2603,7 +2613,7 @@ class TestExpandRecordedChoices:
     def test_typed_opener_click_is_skipped_after_a_click_on_the_same_locator(self):
         typed = {**self.OPENER, "option_typed": True}
         steps, _ = expand_recorded_choices([self.PREV_CLICK, typed])
-        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Input", "Click"]
+        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Key", "Keyboard Input", "Click"]
 
     def test_opener_click_is_kept_after_a_click_on_another_locator(self):
         other = {**self.PREV_CLICK, "locator": "css=#other"}

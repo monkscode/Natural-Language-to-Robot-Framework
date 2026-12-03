@@ -1014,6 +1014,52 @@ class TestChangeWaitsOnRepair:
         assert out["code"] == inserted
 
 
+class TestRecordedChoiceSelectAllSurvivesTheChain:
+    """A typed recorded dropdown choice: the select-all key line survives the shared cleanup and the change-wait
+    insert unchanged and in place, and the insert decides exactly what it decided without that line."""
+
+    _HEAD = (
+        "*** Settings ***\nLibrary    Browser\n\n"
+        "*** Variables ***\n"
+        "${ship_locator}    css=#ship\n"
+        '${option_locator}    role=option[name="Germany"]\n'
+        "${summary_locator}    id=summary\n\n"
+        "*** Test Cases ***\nGenerated Test\n"
+        "    New Browser    chromium    headless=True\n"
+        "    New Page    https://example.com\n"
+        "    Click    ${ship_locator}\n"
+    )
+    _KEY = "    Keyboard Key    press    ControlOrMeta+A\n"
+    _TYPE = "    Keyboard Input    insertText    Germany\n"
+    _TAIL = "    Click    ${option_locator}\n    ${summary}=    Get Text    ${summary_locator}\n    Close Browser\n"
+    # bs marks the read as changed by the choose step, whose locator is the opener
+    _WAITS = ({"read_locator": "id=summary", "action_locator": "css=#ship"},)
+    _REFUSED = "(signal: change-wait-refused)"
+
+    def _chain(self, raw, caplog):
+        from src.backend.crew_ai.robot_code_normalizer import insert_change_waits
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            normalized = ds.extract_and_normalize_robot_code(MagicMock(pydantic=None, json_dict=None, raw=raw))
+            final = insert_change_waits(normalized, self._WAITS)
+        return normalized, final, sum(self._REFUSED in r.getMessage() for r in caplog.records)
+
+    def test_the_key_line_survives_in_place_and_the_insert_outcome_is_unchanged(self, caplog):
+        normalized, final, refused = self._chain(self._HEAD + self._KEY + self._TYPE + self._TAIL, caplog)
+        in_order = "    Click    ${ship_locator}\n" + self._KEY + self._TYPE + "    Click    ${option_locator}\n"
+        assert in_order in normalized and in_order in final
+        assert final == normalized and refused == 1  # no pair, the file is refused
+        # without the key line (the code before it existed): the same refusal, the same file minus that line
+        before_normalized, before_final, before_refused = self._chain(self._HEAD + self._TYPE + self._TAIL, caplog)
+        assert before_final == before_normalized and before_refused == 1
+        assert final.replace(self._KEY, "", 1) == before_final
+
+    def test_control_an_untyped_choice_does_get_the_pair(self, caplog):
+        normalized, final, refused = self._chain(self._HEAD + self._TAIL, caplog)
+        assert final != normalized and refused == 0
+        assert "    ${summary_locator_before}=    Run Keyword And Ignore Error    Get Text    ${summary_locator}" in final
+
+
 class TestOptionCellsOnRepair:
     """Task 6: a repaired test that lost a recorded option locator logs one WARNING; the code is untouched."""
 
