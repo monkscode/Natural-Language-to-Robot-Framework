@@ -507,6 +507,12 @@ class BatchBrowserUseTool(BaseTool):
                         # reaches the assembler.
                         if elem_result.get("came_back"):
                             locator_mapping[element_id]["came_back"] = True
+                        # bs record tier: the exact option clicked, whether typing revealed
+                        # it, and the locator a later read uses (present only when recorded;
+                        # "" = no locator could be proven for reading the value after the pick).
+                        for key in ("option_locator", "option_typed", "read_locator"):
+                            if key in elem_result:
+                                locator_mapping[element_id][key] = elem_result[key]
                     else:
                         locator_mapping[element_id] = {
                             "found": False,
@@ -516,6 +522,9 @@ class BatchBrowserUseTool(BaseTool):
                         # "none"). Carried only when set, so the Generate page can word it.
                         if elem_result.get("evidence") == "none":
                             locator_mapping[element_id]["evidence"] = "none"
+                        # bs record tier: the option is missing or disabled. Carried only when set.
+                        if elem_result.get("record_tier"):
+                            locator_mapping[element_id]["record_tier"] = elem_result["record_tier"]
 
                 return {
                     "status": "success",

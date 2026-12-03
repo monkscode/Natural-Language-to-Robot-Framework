@@ -59,6 +59,9 @@ class IdentifiedElement(PlannedStep):
     visibility_filtered: Optional[bool] = Field(default=None, description="Locator engine narrowed the match set to visible elements (ASTPP flag B) — context for healing/debugging")
     row_anchored: Optional[bool] = Field(default=None, description="Locator was rescued by anchoring to a specific row's text (ASTPP flag A / G1)")
     row_anchor_ambiguous: Optional[bool] = Field(default=None, description="Row anchor matched more than one row and the locator fell back to a positional form — pairs with stability='positional', which already drives the Assembler's WARNING comment")
+    # Dropdown record tier: set only on the FIRST choose step of an element bs recorded.
+    option_locator: Optional[str] = Field(default=None, description="Locator of the exact option browser-service clicked in a non-native dropdown")
+    option_typed: Optional[bool] = Field(default=None, description="True when browser-service had to type into the opener to reveal the option before clicking it")
 
 
 class AssemblyOutput(BaseModel):

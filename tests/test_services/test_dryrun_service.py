@@ -1014,6 +1014,95 @@ class TestChangeWaitsOnRepair:
         assert out["code"] == inserted
 
 
+class TestRecordedChoiceSelectAllSurvivesTheChain:
+    """A typed recorded dropdown choice: the select-all key line survives the shared cleanup and the change-wait
+    insert unchanged and in place, and the insert decides exactly what it decided without that line."""
+
+    _HEAD = (
+        "*** Settings ***\nLibrary    Browser\n\n"
+        "*** Variables ***\n"
+        "${ship_locator}    css=#ship\n"
+        '${option_locator}    role=option[name="Germany"]\n'
+        "${summary_locator}    id=summary\n\n"
+        "*** Test Cases ***\nGenerated Test\n"
+        "    New Browser    chromium    headless=True\n"
+        "    New Page    https://example.com\n"
+        "    Click    ${ship_locator}\n"
+    )
+    _KEY = "    Keyboard Key    press    ControlOrMeta+A\n"
+    _TYPE = "    Keyboard Input    insertText    Germany\n"
+    _TAIL = "    Click    ${option_locator}\n    ${summary}=    Get Text    ${summary_locator}\n    Close Browser\n"
+    # bs marks the read as changed by the choose step, whose locator is the opener
+    _WAITS = ({"read_locator": "id=summary", "action_locator": "css=#ship"},)
+    _REFUSED = "(signal: change-wait-refused)"
+
+    def _chain(self, raw, caplog):
+        from src.backend.crew_ai.robot_code_normalizer import insert_change_waits
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            normalized = ds.extract_and_normalize_robot_code(MagicMock(pydantic=None, json_dict=None, raw=raw))
+            final = insert_change_waits(normalized, self._WAITS)
+        return normalized, final, sum(self._REFUSED in r.getMessage() for r in caplog.records)
+
+    def test_the_key_line_survives_in_place_and_the_insert_outcome_is_unchanged(self, caplog):
+        normalized, final, refused = self._chain(self._HEAD + self._KEY + self._TYPE + self._TAIL, caplog)
+        in_order = "    Click    ${ship_locator}\n" + self._KEY + self._TYPE + "    Click    ${option_locator}\n"
+        assert in_order in normalized and in_order in final
+        assert final == normalized and refused == 1  # no pair, the file is refused
+        # without the key line (the code before it existed): the same refusal, the same file minus that line
+        before_normalized, before_final, before_refused = self._chain(self._HEAD + self._TYPE + self._TAIL, caplog)
+        assert before_final == before_normalized and before_refused == 1
+        assert final.replace(self._KEY, "", 1) == before_final
+
+    def test_control_an_untyped_choice_does_get_the_pair(self, caplog):
+        normalized, final, refused = self._chain(self._HEAD + self._TAIL, caplog)
+        assert final != normalized and refused == 0
+        assert "    ${summary_locator_before}=    Run Keyword And Ignore Error    Get Text    ${summary_locator}" in final
+
+
+class TestOptionCellsOnRepair:
+    """Task 6: a repaired test that lost a recorded option locator logs one WARNING; the code is untouched."""
+
+    _CELL = 'role=option[name="Germany"]'
+    _MSG = "recorded dropdown option locator missing from the assembled test: " + _CELL
+
+    def _gate(self, repaired, **kwargs):
+        s = MagicMock()
+        s.DRYRUN_ENABLED = True
+        s.MAX_DRYRUN_FIXES = 2
+        s.DRYRUN_TIMEOUT = 120
+        with patch.object(ds, "settings", s), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code",
+                          return_value=(MagicMock(), {"llm_calls": 1, "cost": 0.001}, {})), \
+             patch.object(ds, "extract_and_normalize_robot_code", return_value=repaired):
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = [
+                {"passed": False, "errors": "bad kw", "exit_code": 1},
+                {"passed": True, "errors": "", "exit_code": 0},
+            ]
+            return ds.validate_and_repair("rid", _CW_BASE.replace("Click", "Cilck"),
+                                          "gemini", "m", None, **kwargs)
+
+    def test_a_repair_that_lost_the_cell_logs_one_warning_and_returns_the_same_code(self, caplog):
+        with caplog.at_level("WARNING"):
+            out = self._gate(_CW_BASE, option_cells=(self._CELL,))
+        assert [r.getMessage() for r in caplog.records].count(self._MSG) == 1
+        assert out["code"] == _CW_BASE
+        # control: no cells, no line, same code
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            plain = self._gate(_CW_BASE)
+        assert self._MSG not in [r.getMessage() for r in caplog.records]
+        assert plain["code"] == out["code"]
+
+    def test_a_repair_that_kept_the_cell_logs_nothing(self, caplog):
+        kept = _CW_BASE + "    # " + self._CELL + "\n"
+        with caplog.at_level("WARNING"):
+            self._gate(kept, option_cells=(self._CELL,))
+        assert self._MSG not in [r.getMessage() for r in caplog.records]
+
+
 class TestRepairLlmIsHandedTheTestWithoutThePair:
     """The repair LLM never sees the two inserted lines; the gate still checks the code WITH them."""
 

@@ -2268,6 +2268,20 @@ def insert_change_waits(robot_code: str, change_waits) -> str:
         return robot_code
 
 
+def missing_option_locators(robot_code: str, option_cells: list[str] | None) -> list[str]:
+    """The recorded dropdown option locators (already Robot-escaped) that the code does not hold verbatim."""
+    return [cell for cell in option_cells or () if cell and cell not in robot_code]
+
+
+def warn_missing_option_locators(robot_code: str, option_cells: list[str] | None) -> None:
+    """One WARNING per recorded option locator the assembler lost. Never changes the code, never raises."""
+    try:
+        for cell in missing_option_locators(robot_code, option_cells):
+            logger.warning("recorded dropdown option locator missing from the assembled test: %s", cell)
+    except Exception:
+        logger.warning("Option-locator check: skipped — it raised", exc_info=True)
+
+
 def _change_wait_cells(raw: str) -> list[str] | None:
     """The stripped content cells of an indented line, or None for any other line or a line with a comment."""
     parts = _CELL_SPLIT_RE.split(raw[:-1] if raw.endswith("\r") else raw)

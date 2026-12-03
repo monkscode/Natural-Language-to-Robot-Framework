@@ -53,6 +53,7 @@ from src.backend.crew_ai.robot_code_normalizer import (
     normalize_robot_code,
     remove_change_waits,
     restore_secret_placeholders,
+    warn_missing_option_locators,
     rewrite_empty_loop_checks,
     rewrite_secret_fills,
     rewrite_select_text_reads,
@@ -597,8 +598,11 @@ def _push_progress(progress_queue, message: str, progress: int | None = None) ->
 
 
 def validate_and_repair(run_id, robot_code, model_provider, model_name, progress_queue,
-                        change_waits=None, secret_fields=()) -> dict:
+                        change_waits=None, secret_fields=(), option_cells=()) -> dict:
     """Soft dryrun gate + bounded Assembler repair loop (generation path only).
+
+    `option_cells` (`RunCrewResult.option_cells`, Task 6): every repaired test is checked for them
+    right after `insert_change_waits`; a lost one logs a WARNING and the code is never changed.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166) goes to every repair's extraction, so a repair
     that guesses a secret's value again is typed as the secret again.
@@ -723,6 +727,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                         guardrail_attempts[_name] = guardrail_attempts.get(_name, 0) + _count
                     new_code = extract_and_normalize_robot_code(task_output, secret_fields)
                     new_code = insert_change_waits(new_code, change_waits)
+                    warn_missing_option_locators(new_code, option_cells)
                 except Exception as e:
                     # §8.3 — repair fault isolation: degrade with current code,
                     # never propagate to the outer handler.
