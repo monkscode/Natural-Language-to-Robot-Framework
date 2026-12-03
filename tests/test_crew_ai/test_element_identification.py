@@ -2325,6 +2325,33 @@ def test_no_secret_in_the_new_keys_keeps_them_unchanged():
         'role=option[name="Germany"]', True, "")
 
 
+# PR #209: the element's OWN secret (plan value exactly `{{PIN}}`) inside a recorded locator drops it too;
+# its other fields stay unswapped (link_secret_fields owns that field).
+
+def test_the_elements_own_secret_inside_option_locator_drops_it_and_option_typed():
+    entry = _found('role=combobox[name="1234"]', option_locator='role=option[name="1234"]', option_typed=True,
+                   read_locator='[id="x"]')
+    out = _swap("1234", entry, name="PIN", typed=("elem_2",))
+    assert "option_locator" not in out and "option_typed" not in out
+    assert out["read_locator"] == '[id="x"]'
+    assert out["best_locator"] == 'role=combobox[name="1234"]'
+    assert out["all_locators"] == [{"type": "css", "locator": 'role=combobox[name="1234"]'}]
+
+
+def test_the_elements_own_secret_inside_read_locator_drops_it():
+    entry = _found('role=combobox[name="1234"]', option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="PIN 1234"')
+    out = _swap("1234", entry, name="PIN", typed=("elem_2",))
+    assert "read_locator" not in out
+    assert out["option_locator"] == 'role=option[name="Germany"]' and out["option_typed"] is False
+    assert out["best_locator"] == 'role=combobox[name="1234"]'
+
+
+def test_the_elements_own_recorded_locators_without_its_secret_stay():
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=True, read_locator='[id="x"]')
+    assert _swap("1234", entry, name="PIN", typed=("elem_2",)) == entry
+
+
 def test_a_value_as_whole_word_swaps_in_every_quoted_part_not_the_unquoted_ones():
     out = _swap("a", _found("a:has-text('a') >> text=\"a b\" >> a"))
     assert out["best_locator"] == f"a:has-text('{_REF}') >> text=\"{_REF} b\" >> a"
@@ -2614,6 +2641,20 @@ class TestExpandRecordedChoices:
         typed = {**self.OPENER, "option_typed": True}
         steps, _ = expand_recorded_choices([self.PREV_CLICK, typed])
         assert [s["keyword"] for s in steps] == ["Click", "Keyboard Key", "Keyboard Input", "Click"]
+
+    @pytest.mark.parametrize("keyword", ["Click", "Click Element", "Click Button", "Click Link", "click  element"])
+    def test_opener_click_is_skipped_after_any_plain_click_alias_on_the_same_locator(self, keyword):
+        prev = {**self.PREV_CLICK, "keyword": keyword}
+        steps, _ = expand_recorded_choices([prev, self.OPENER])
+        assert [(s["keyword"], s["locator"]) for s in steps] == [
+            (keyword, "css=#ship"), ("Click", 'role=option[name="Germany"]')]
+
+    @pytest.mark.parametrize("keyword", ["Check Checkbox", "Uncheck Checkbox", "Press Keys", "Press Key"])
+    def test_opener_click_is_kept_after_a_non_plain_click_on_the_same_locator(self, keyword):
+        prev = {**self.PREV_CLICK, "keyword": keyword}
+        steps, _ = expand_recorded_choices([prev, self.OPENER])
+        assert [(s["keyword"], s["locator"]) for s in steps] == [
+            (keyword, "css=#ship"), ("Click", "css=#ship"), ("Click", 'role=option[name="Germany"]')]
 
     def test_opener_click_is_kept_after_a_click_on_another_locator(self):
         other = {**self.PREV_CLICK, "locator": "css=#other"}

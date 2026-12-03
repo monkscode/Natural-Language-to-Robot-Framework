@@ -741,6 +741,8 @@ def _identified_from_entry(
 
 _ROBOT_VARIABLE_OPENER = re.compile(r"([$@&%])\{")
 _NOT_EXPANDED = ("element_type", "dropdown_framework", "select_id", "option_locator", "option_typed")
+# Plain clicks only: a checkbox or key step on the opener does not open its list.
+_PLAIN_CLICKS = frozenset({"click", "click element", "click button", "click link"})
 
 
 def robot_cell(text: str, typed: bool = False) -> str:
@@ -791,7 +793,8 @@ def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str,
         plain = {**shared, "found": True}
         prev = expanded[-1] if expanded else {}
         # A planned Click on this opener just before: a second one would close a toggling widget again.
-        if not (prev.get("keyword") == "Click" and prev.get("found") and prev.get("locator") == opener):
+        if not (_normalize_keyword(prev.get("keyword")) in _PLAIN_CLICKS and prev.get("found")
+                and prev.get("locator") == opener):
             expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
         if step.get("option_typed"):
             # bs selects all before typing so the value replaces the box's text; insertText alone appends
@@ -887,13 +890,6 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
 
     swap(out, "best_locator", "locator")
     swap(out, "select_id", "token")
-    # A reference inside the recorded option / read locator would be escaped by robot_cell and break:
-    # drop the key (no expansion / today's read locator) instead of swapping it.
-    for key in ("option_locator", "read_locator"):
-        if isinstance(out.get(key), str) and _swap_text(out[key], "locator", name_of_value) != out[key]:
-            del out[key]
-            if key == "option_locator":
-                out.pop("option_typed", None)
     if isinstance(out.get("element_info"), dict):
         out["element_info"] = dict(out["element_info"])
         swap(out["element_info"], "className", "token")
@@ -907,14 +903,26 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
     return out
 
 
+def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
+    """`entry` without a recorded option / read locator holding any stored value, the element's own included
+    (option_typed goes with option_locator). A reference inside one would be escaped by robot_cell and break,
+    so the key is dropped (no expansion / today's read locator) instead of swapped. Unchanged: the same dict."""
+    drop = [key for key in ("option_locator", "read_locator")
+            if isinstance(entry.get(key), str) and _swap_text(entry[key], "locator", name_of_value) != entry[key]]
+    if "option_locator" in drop:
+        drop.append("option_typed")
+    return {k: v for k, v in entry.items() if k not in drop} if drop else entry
+
+
 def _swap_values_back(
     response: dict[str, Any], name_of_value: dict[str, str], elements: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """`response` with the stored values browser-service echoed into a FOUND entry's locators, strategy
     text, classes and select id written as `%{NLRF_SECRET_NAME}` (whole word only; see `_swap_text`).
     Never dict keys, bs vocabulary (status, element_type, ...), not-found entries, or the element that
-    types that NAME (plan value exactly `{{NAME}}`; `link_secret_fields` owns its field). Entries that
-    change are copies; every other top-level key stays as sent."""
+    types that NAME (plan value exactly `{{NAME}}`; `link_secret_fields` owns its field). A recorded option /
+    read locator holding any stored value, that element's own included, is dropped (`_drop_recorded_secrets`).
+    Entries that change are copies; every other top-level key stays as sent."""
     mapping = response.get("locator_mapping")
     if not name_of_value or not isinstance(mapping, dict):
         return response
@@ -927,6 +935,7 @@ def _swap_values_back(
     swapped = {}
     for element_id, entry in mapping.items():
         if isinstance(entry, dict) and entry.get("found"):
+            entry = _drop_recorded_secrets(entry, name_of_value)
             own = typed.get(element_id, ())
             others = {v: ref for v, ref in name_of_value.items() if ref not in own}
             if others:
