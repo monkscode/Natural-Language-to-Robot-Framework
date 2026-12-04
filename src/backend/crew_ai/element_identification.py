@@ -910,8 +910,9 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
 
 def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
     """`entry` without a recorded option / read locator holding any stored value, the element's own included
-    (option_typed goes with option_locator). A reference inside one would be escaped by robot_cell and break,
-    so it is not swapped: option_locator is dropped (no expansion); read_locator is set to "", so
+    (option_typed goes with option_locator). A reference inside an option locator would be escaped by robot_cell
+    and break, and a read locator that names a stored value reads text holding it, so neither is swapped:
+    option_locator is dropped (no expansion); read_locator is set to "", so
     `_read_is_placeholder` reports the read as not found instead of reusing the opener's pre-pick locator.
     Unchanged: the same dict."""
     drop = [key for key in ("option_locator", "read_locator")
