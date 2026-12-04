@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-labelledby="t d">
+<title id="t">Tests: every generated test is saved, ready to run again</title>
+<desc id="d">Step 1: a saved test sits in the group Demo, which everyone in the organization can see; it is passing, has 3 runs, last run just now. Step 2: Run it as-is any time, or Update it from its description; its results and its earlier versions are kept. Step 3: its results, newest first: Passed v2 just now, Failed v2 3m ago, then version 1: Passed v1 8m ago. Passing, current version 2, in Demo.</desc>
+<style>
+text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;fill:#1f2328}
+.h{font-size:22px;font-weight:600}
+.l{font-size:18px;font-weight:600}
+.b{font-size:16px}
+.m{font-size:15px;fill:#59636e}
+.n{font-size:15px;font-weight:700;fill:#fff;text-anchor:middle}
+.tg{fill:#8250df;text-anchor:middle}
+.ps,.fl{font-weight:600;text-anchor:middle}
+.ps{fill:#1a7f37}
+.fl{fill:#d1242f}
+.mid{text-anchor:middle}
+.s{animation:6s ease-out infinite both}
+.s1{animation-name:a1}
+.s2{animation-name:a2}
+.s3{animation-name:a3}
+@keyframes a1{0%{opacity:0}6%,92%{opacity:1}100%{opacity:0}}
+@keyframes a2{0%,15%{opacity:0}21%,92%{opacity:1}100%{opacity:0}}
+@keyframes a3{0%,30%{opacity:0}36%,92%{opacity:1}100%{opacity:0}}
+@media (prefers-reduced-motion: reduce){.s{animation:none}}
+</style>
+<rect id="bg" x=".5" y=".5" width="639" height="399" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+<text class="h" x="24" y="42">Every generated test is saved, ready to run again</text>
+
+<g class="s s1">
+  <circle cx="36" cy="72" r="12" fill="#1f2328"/>
+  <text class="n" x="36" y="77.5">1</text>
+  <text class="l" x="56" y="78">Saved in a group your team can see</text>
+  <rect x="24" y="90" width="592" height="60" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <path d="M40 103.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2h7a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-13a1.5 1.5 0 0 1-1.5-1.5z" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linejoin="round"/>
+  <rect x="64" y="96" width="56" height="24" rx="6" fill="#fbefff"/>
+  <text class="m tg" x="92" y="113">Demo</text>
+  <text class="m" x="444" y="113">Runs</text>
+  <text class="m" x="516" y="113">Last run</text>
+  <path d="M24 126h592" stroke="#d0d7de"/>
+  <circle cx="46" cy="138" r="5" fill="#1a7f37"/>
+  <text class="b" x="60" y="143">Open https://the-internet.herokuapp.com/login…</text>
+  <text class="m" x="444" y="143">3</text>
+  <text class="m" x="516" y="143">just now</text>
+</g>
+
+<g class="s s2">
+  <circle cx="36" cy="170" r="12" fill="#1f2328"/>
+  <text class="n" x="36" y="175.5">2</text>
+  <text class="l" x="56" y="176">Run it again any time, or update it</text>
+  <rect x="24" y="188" width="592" height="38" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <rect x="40.5" y="195.5" width="66" height="24" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+  <path d="M53 202l8 5.5-8 5.5z" fill="#1f2328"/>
+  <text class="b" x="68" y="213">Run</text>
+  <rect x="116.5" y="195.5" width="96" height="24" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+  <path d="M133 200.5l-6 8h5l-1 6 6-8h-5z" fill="none" stroke="#1f2328" stroke-width="1.4" stroke-linejoin="round"/>
+  <text class="b" x="144" y="213">Update</text>
+  <text class="m" x="228" y="212">Its results and its earlier versions are kept.</text>
+</g>
+
+<g class="s s3">
+  <circle cx="36" cy="246" r="12" fill="#1f2328"/>
+  <text class="n" x="36" y="251.5">3</text>
+  <text class="l" x="56" y="252">Every version keeps its results, newest first</text>
+  <rect x="24" y="264" width="592" height="112" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <rect x="40" y="272" width="72" height="22" rx="11" fill="#dafbe1"/>
+  <text class="m" y="288"><tspan class="ps" x="76">Passed</tspan> <tspan x="124">v2</tspan> <tspan x="150">just now</tspan></text>
+  <rect x="40" y="300" width="72" height="22" rx="11" fill="#ffebe9"/>
+  <text class="m" y="316"><tspan class="fl" x="76">Failed</tspan> <tspan x="124">v2</tspan> <tspan x="150">3m ago</tspan></text>
+  <path d="M40 336h108M256 336h108" stroke="#d0d7de"/>
+  <text class="m mid" x="202" y="341">Version 1</text>
+  <rect x="40" y="348" width="72" height="22" rx="11" fill="#dafbe1"/>
+  <text class="m" y="364"><tspan class="ps" x="76">Passed</tspan> <tspan x="124">v1</tspan> <tspan x="150">8m ago</tspan></text>
+  <path d="M392 274v92" stroke="#d0d7de"/>
+  <rect x="408" y="272" width="80" height="22" rx="11" fill="#dafbe1"/>
+  <text class="m ps" x="448" y="288">Passing</text>
+  <text class="m" x="408" y="316">Current version 2</text>
+  <text class="m" x="408" y="344">In</text>
+  <rect x="428" y="327" width="56" height="24" rx="6" fill="#fbefff"/>
+  <text class="m tg" x="456" y="344">Demo</text>
+</g>
+</svg>
