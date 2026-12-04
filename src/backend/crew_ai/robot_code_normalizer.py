@@ -891,6 +891,11 @@ def _read_variable(line: str, variables: dict[str, str | None], last: str | None
     return name
 
 
+def _holds_template(cells: list[str]) -> bool:
+    """True when one of the cells is Robot's `[Template]` setting (any case, spaces or underscores)."""
+    return any(re.sub(_SPACE_UNDERSCORE, "", cell.lower()) == "[template]" for cell in cells)
+
+
 def _parse_suite(robot_code: str) -> _Suite | None:
     """Read the suite as a top-to-bottom list of tests, or None when this reader
     cannot be trusted with the file: a pipe-separated line, a template, a line
@@ -946,13 +951,14 @@ def _parse_suite(robot_code: str) -> _Suite | None:
                 if content[0] == "...":
                     if current is not None:
                         current.followable = False  # Robot continues the previous step with it, even unindented
+                        if not current.steps:
+                            current.name_row_template |= _holds_template(content[1:])  # it continues the name row
                     continue
                 current = _Test(steps=[], line_nos=[])
                 tests.append(current)
                 if len(content) > 1:
                     current.followable = False  # Robot runs the rest of a test-name line as its first step
-                    current.name_row_template = any(
-                        re.sub(_SPACE_UNDERSCORE, "", cell.lower()) == "[template]" for cell in content[1:])
+                    current.name_row_template = _holds_template(content[1:])
                 continue
             if current is None:
                 continue
@@ -962,6 +968,7 @@ def _parse_suite(robot_code: str) -> _Suite | None:
                     current.steps[-1].continued = True
                 else:
                     current.followable = False  # it continues the test-name line: Robot runs it as the first step
+                    current.name_row_template |= _holds_template(content[1:])
                 continue
             step = _parse_step(line_no, line, eol)
             if step is None:
@@ -1844,10 +1851,10 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
     and unescapes those before it reads the expression, so the `$name` found here may not be a variable at all),
     a second argument or `msg=` (which also makes the rewrite idempotent), `Run Keyword If …` and
     `Wait Until Keyword Succeeds … Should Be True`, a step in a user keyword, a test with a `[Template]` line or
-    a `[Template]` cell on its name row (one on a `...` line continuing the name row is not seen: a stated limit), and
-    whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in
-    either env form, `Fill Secret`, `Type Secret`), `TEST MESSAGE` or `KEYWORD MESSAGE`, a `TRY`, their own
-    keywords under an error-catching wrapper or their own `Should Be True`, or that the reader refuses.
+    a `[Template]` cell on its name row or on a `...` line continuing it, and whole files that hold `language:`, a
+    secret (`{{`, `NLRF_SECRET` in either env form, `Fill Secret`, `Type Secret`), `TEST MESSAGE` or
+    `KEYWORD MESSAGE`, a `TRY`, their own keywords under an error-catching wrapper or their own `Should Be True`, or
+    that the reader refuses.
     """
     if not robot_code or "$" not in robot_code:
         return robot_code

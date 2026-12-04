@@ -114,6 +114,29 @@ def test_control_a_name_row_without_a_template_keeps_the_rewrite(name_row):
         "$status\n", "$status    msg='$status' should be true. status: ${status}\n")
 
 
+@pytest.mark.parametrize("continuation", [
+    "    ...    [Template]    Check Pair",
+    "...    [Template]    Check Pair",                     # unindented: Robot still continues the name row
+    "    ...    [ Template ]    Check Pair",
+    "    ...    [TEMPLATE]    Check Pair",
+    "    # why\n    ...    [Template]    Check Pair",        # a comment line between the name row and the `...`
+])
+def test_a_template_on_a_line_continuing_the_test_name_row_leaves_the_test_alone(continuation):
+    raw = f"*** Test Cases ***\nT\n{continuation}\n    Should Be True    $status\n"
+    assert rewrite_should_be_true_messages(raw) == raw
+
+
+@pytest.mark.parametrize("lines", [
+    "    ...    Log    x",                                  # continues the name row, no template
+    "    Log    x\n    ...    [Template]    Check Pair",     # continues a body step: an argument of Log
+    "    Log    x\n...    [Template]    Check Pair",         # the same, unindented
+])
+def test_control_a_continuation_that_is_no_name_row_template_keeps_the_rewrite(lines):
+    raw = f"*** Test Cases ***\nT\n{lines}\n    Should Be True    $status\n"
+    assert rewrite_should_be_true_messages(raw) == raw.replace(
+        "$status\n", "$status    msg='$status' should be true. status: ${status}\n")
+
+
 @pytest.mark.parametrize("condition, names", [
     ("$ready or $optional", ["ready", "optional"]),
     ("$a and $b", ["a", "b"]),
