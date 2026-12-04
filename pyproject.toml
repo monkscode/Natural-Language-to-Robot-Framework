@@ -42,8 +42,10 @@ dependencies = [
     # carry over unchanged.
     "fastembed",
     # LLM Observability — OTel-first (Enhancement #3)
-    "traceloop-sdk>=0.30.0",
-    "opentelemetry-api>=1.20.0",
+    # init_observability reads Instruments.LITELLM; earlier releases lack it and tracing would silently stay off.
+    "traceloop-sdk>=0.63.1",
+    # <1.46: its logs API takes one positional argument and FastAPI 0.165's telemetry passes three (TypeError on every request, CI 2026-12-04); lift when FastAPI calls the new signature.
+    "opentelemetry-api>=1.20.0,<1.46",
     "opentelemetry-sdk>=1.20.0",
     "opentelemetry-exporter-otlp-proto-http>=1.20.0",
     "opentelemetry-instrumentation-requests>=0.41b0",

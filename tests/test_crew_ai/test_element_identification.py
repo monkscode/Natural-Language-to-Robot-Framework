@@ -2301,7 +2301,7 @@ def test_a_locator_swaps_the_value_as_a_whole_word_inside_a_quote_or_as_the_whol
     assert _swap(value, entry)["all_locators"] == [{"type": "css", "locator": expected}]
 
 
-# ─── dropdown record tier: a secret value inside option_locator / read_locator drops the key ─────
+# ─── dropdown record tier: a secret value inside option_locator drops it, inside read_locator empties it ─────
 
 def test_a_secret_inside_option_locator_drops_it_and_option_typed():
     entry = _found(option_locator='role=option[name="Germany (alice)"]', option_typed=True, read_locator='[id="x"]')
@@ -2310,12 +2310,30 @@ def test_a_secret_inside_option_locator_drops_it_and_option_typed():
     assert out["read_locator"] == '[id="x"]'
 
 
-def test_a_secret_inside_read_locator_drops_it():
+def test_a_secret_inside_read_locator_empties_it():
     entry = _found(option_locator='role=option[name="Germany"]', option_typed=False,
                    read_locator='text="Signed in as alice"')
     out = _swap("alice", entry)
-    assert "read_locator" not in out
+    assert out["read_locator"] == ""
     assert out["option_locator"] == 'role=option[name="Germany"]' and out["option_typed"] is False
+
+
+def test_a_secret_inside_both_recorded_locators_drops_the_option_and_empties_the_read():
+    entry = _found(option_locator='role=option[name="Germany (alice)"]', option_typed=True,
+                   read_locator='text="Signed in as alice"')
+    out = _swap("alice", entry)
+    assert "option_locator" not in out and "option_typed" not in out
+    assert out["read_locator"] == ""
+
+
+def test_a_secret_inside_read_locator_makes_the_read_after_the_pick_not_found():
+    # Dropping the key reused the opener's pre-pick locator (id=x) for the read, shipped as found.
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="Signed in as alice"')
+    out = _swap("alice", entry)
+    _, choose, check = merge_locators(TestRecordedDropdown.PLAN, {1: "elem_2", 2: "elem_2"}, {"elem_2": out})
+    assert choose["found"] is True and choose["option_locator"] == 'role=option[name="Germany"]'
+    assert check["found"] is False and "locator" not in check
 
 
 def test_no_secret_in_the_new_keys_keeps_them_unchanged():
@@ -2338,11 +2356,11 @@ def test_the_elements_own_secret_inside_option_locator_drops_it_and_option_typed
     assert out["all_locators"] == [{"type": "css", "locator": 'role=combobox[name="1234"]'}]
 
 
-def test_the_elements_own_secret_inside_read_locator_drops_it():
+def test_the_elements_own_secret_inside_read_locator_empties_it():
     entry = _found('role=combobox[name="1234"]', option_locator='role=option[name="Germany"]', option_typed=False,
                    read_locator='text="PIN 1234"')
     out = _swap("1234", entry, name="PIN", typed=("elem_2",))
-    assert "read_locator" not in out
+    assert out["read_locator"] == ""
     assert out["option_locator"] == 'role=option[name="Germany"]' and out["option_typed"] is False
     assert out["best_locator"] == 'role=combobox[name="1234"]'
 
@@ -2552,6 +2570,27 @@ class TestRobotCell:
     def test_dot_locator_gets_css_prefix_and_a_typed_dot_does_not(self):
         assert robot_cell(".opt") == "css=.opt"
         assert robot_cell(".5 off", typed=True) == ".5 off"
+
+    # Robot's space-separated format splits a cell on 2+ spaces or a tab (PR #211 review).
+    @pytest.mark.parametrize("raw,expected", [
+        ('css=[data-label="New  York"]', 'css=[data-label="New ${SPACE}York"]'),
+        ("a   b", "a ${SPACE}${SPACE}b"),
+        ("New York", "New York"),
+        ("a\tb", "a\\tb"),
+        ("a\nb", "a\\nb"),
+        ("a\rb", "a\\rb"),
+        ("${x}  y", "\\${x} ${SPACE}y"),
+        ("a\\tb", "a\\\\tb"),
+        # Robot reads `${SPACE}[USD]` as an item access of ${SPACE}
+        ('text="Total  [USD]"', 'text="Total ${SPACE}\\[USD]"'),
+        ("a  \\[b]", "a ${SPACE}\\\\[b]"),
+        ("${SPACE}[1]", "\\${SPACE}\\[1]"),  # a literal ${SPACE} is escaped like any `${`
+    ])
+    def test_whitespace_robot_would_split_or_lose_is_encoded(self, raw, expected):
+        assert robot_cell(raw) == expected
+
+    def test_a_typed_value_gets_the_same_whitespace_encoding(self):
+        assert robot_cell("x  y", typed=True) == "x ${SPACE}y"
 
 
 class TestExpandRecordedChoices:
