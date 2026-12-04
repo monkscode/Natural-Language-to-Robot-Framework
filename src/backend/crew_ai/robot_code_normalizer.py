@@ -794,6 +794,7 @@ class _Test:
     steps: list[_Step]
     line_nos: list[int]
     followable: bool = True
+    name_row_template: bool = False
 
 
 @dataclass
@@ -950,6 +951,8 @@ def _parse_suite(robot_code: str) -> _Suite | None:
                 tests.append(current)
                 if len(content) > 1:
                     current.followable = False  # Robot runs the rest of a test-name line as its first step
+                    current.name_row_template = any(
+                        re.sub(_SPACE_UNDERSCORE, "", cell.lower()) == "[template]" for cell in content[1:])
                 continue
             if current is None:
                 continue
@@ -1755,6 +1758,18 @@ _SHOULD_BE_TRUE_GUARD = ("Should Be True",)
 # hold `nlrfsecret`); a file that reads the test or keyword message could branch on the new text. Compared without
 # spaces or underscores, any case.
 _SECRET_FILE_MARKERS = ("{{", "nlrfsecret", "fillsecret", "typesecret", "testmessage", "keywordmessage")
+# Python words that let an expression leave a part of itself unevaluated (`$ready or $optional`, `$x if $c else $y`,
+# a comprehension, a lambda body). Robot resolves the message before the check, so a `${name}` the check never reads
+# would fail a check that passes.
+_SKIPPING_WORDS = frozenset({"and", "or", "if", "for", "lambda"})
+
+
+def _condition_tokens(condition: str) -> list[tokenize.TokenInfo]:
+    """Python's tokens of an evaluated expression; none when the tokenizer refuses it."""
+    try:
+        return list(tokenize.generate_tokens(io.StringIO(condition).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return []
 
 
 def _bare_variable_names(condition: str) -> list[str]:
@@ -1762,10 +1777,7 @@ def _bare_variable_names(condition: str) -> list[str]:
     a `$` token (OP or ERRORTOKEN, by Python version) followed by a NAME token; a string literal holds none. An
     expression the tokenizer refuses has none. Robot reads two spellings as one variable (case, spaces and
     underscores ignored): the first spelling is kept."""
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(condition).readline))
-    except (tokenize.TokenError, SyntaxError):
-        return []
+    tokens = _condition_tokens(condition)
     names: dict[str, str] = {}
     for token, following in zip(tokens, tokens[1:]):
         if token.string == "$" and token.type in (tokenize.OP, tokenize.ERRORTOKEN) and following.type == tokenize.NAME:
@@ -1783,7 +1795,9 @@ def _should_be_true_line(step: _Step) -> str | None:
     if _ANY_VARIABLE_RE.search(step.args[0]) or "\\" in step.args[0]:
         return None
     names = _bare_variable_names(step.args[0])
-    if not names:
+    # a word inside a string literal is a STRING token, so `'or' in $text` still qualifies
+    if not names or any(token.type == tokenize.NAME and token.string in _SKIPPING_WORDS
+                        for token in _condition_tokens(step.args[0])):
         return None
     first = step.arg_idx[0]
     shown = "; ".join(f"{name}: ${{{name}}}" for name in names)
@@ -1807,7 +1821,8 @@ def _should_be_true_rewrites(suite: _Suite) -> dict[int, str]:
     rewrites = {}
     for test in suite.tests:
         # Robot runs every row of a templated test as the template's arguments.
-        if any(step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
+        if test.name_row_template or any(
+                step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
             continue
         for step in test.steps:
             line = None if _is_continued_below(suite.lines, step.line_no) else _should_be_true_line(step)
@@ -1829,18 +1844,19 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
 
     Rewritten: a test-body step, not continued, with no assignment, `Should Be True` (any case, spaces or
     underscores; no library prefix or `BuiltIn.`), exactly one argument, holding a `$` followed by a name found by
-    Python's `tokenize` (a `$` inside a string literal is no variable; a condition the tokenizer refuses has none).
-    The cell is added after the condition with the line's own separator, before any trailing comment; indent
-    and line end are kept.
+    Python's `tokenize` (a `$` inside a string literal is no variable; a condition the tokenizer refuses has none),
+    and no `and`, `or`, `if`, `for` or `lambda` outside a string literal. The cell is added after the condition
+    with the line's own separator, before any trailing comment; indent and line end are kept.
 
     Left alone: a line continued by a `...` line below it, indented or not (the continuation is more cells, so
     the step already has a message), a condition holding `${`, `@{`, `&{`, `%{` or a backslash (Robot substitutes
     and unescapes those before it reads the expression, so the `$name` found here may not be a variable at all),
-    a second argument or `msg=` (which also makes the rewrite idempotent), `Run Keyword If …` and
-    `Wait Until Keyword Succeeds … Should Be True`, a step in a user keyword, a test with a `[Template]` line,
-    and whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in either env form, `Fill Secret`,
-    `Type Secret`), `TEST MESSAGE` or `KEYWORD MESSAGE`, a `TRY`, their own keywords under an error-catching
-    wrapper or their own `Should Be True`, or that the reader refuses.
+    a condition holding one of those five words (it may never read a variable whose `${name}` the message would
+    resolve first), a second argument or `msg=` (which also makes the rewrite idempotent), `Run Keyword If …` and
+    `Wait Until Keyword Succeeds … Should Be True`, a step in a user keyword, a test with a `[Template]` line or
+    a `[Template]` cell on its name row, and whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in
+    either env form, `Fill Secret`, `Type Secret`), `TEST MESSAGE` or `KEYWORD MESSAGE`, a `TRY`, their own
+    keywords under an error-catching wrapper or their own `Should Be True`, or that the reader refuses.
     """
     if not robot_code or "$" not in robot_code:
         return robot_code
