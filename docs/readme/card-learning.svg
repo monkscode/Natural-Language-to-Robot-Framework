@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-labelledby="t d">
+<title id="t">Learning: your feedback becomes a hint for similar requests</title>
+<desc id="d">Step 1: after a run, answer What was off? in plain words: Wait for the flash message to be visible before reading its text. Step 2: it is stored as a hint for the-internet.herokuapp.com, scope domain, Active. Step 3: the next similar request starts with it. Its test waits for the flash message: Wait For Elements State ${flash_message_locator} visible. That run passed with Hints used 1, and the hint was credited: OK / Fail / Applied 1 / 0 / 1. Learning also runs after every run. Hints that keep failing, or are never used, switch off.</desc>
+<style>
+text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;fill:#1f2328}
+.h{font-size:22px;font-weight:600}
+.l{font-size:18px;font-weight:600}
+.b{font-size:16px}
+.m{font-size:15px;fill:#59636e}
+.n{font-size:15px;font-weight:700;fill:#fff;text-anchor:middle}
+.c{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;font-size:15px}
+.w{font-weight:600}
+.ik{fill:#1f2328}
+.tg{fill:#8250df;text-anchor:middle}
+.k{fill:#79c0ff}
+.v{fill:#d2a8ff}
+.pl{fill:#e6edf3}
+.ps{font-weight:600;text-anchor:middle;fill:#1a7f37}
+.s{animation:6s ease-out infinite both}
+.s1{animation-name:a1}
+.s2{animation-name:a2}
+.s3{animation-name:a3}
+@keyframes a1{0%{opacity:0}6%,92%{opacity:1}100%{opacity:0}}
+@keyframes a2{0%,15%{opacity:0}21%,92%{opacity:1}100%{opacity:0}}
+@keyframes a3{0%,30%{opacity:0}36%,92%{opacity:1}100%{opacity:0}}
+@media (prefers-reduced-motion: reduce){.s{animation:none}}
+</style>
+<rect id="bg" x=".5" y=".5" width="639" height="399" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+<text class="h" x="24" y="42">Your feedback becomes a hint for similar requests</text>
+
+<g class="s s1">
+  <circle cx="36" cy="72" r="12" fill="#1f2328"/>
+  <text class="n" x="36" y="77.5">1</text>
+  <text class="l" x="56" y="78">After a run, answer “What was off?” in plain words</text>
+  <rect x="24" y="90" width="592" height="38" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <rect x="40" y="97" width="468" height="24" rx="6" fill="#fbefff"/>
+  <text class="m tg" x="274" y="114">Wait for the flash message to be visible before reading its text.</text>
+</g>
+
+<g class="s s2">
+  <circle cx="36" cy="150" r="12" fill="#1f2328"/>
+  <text class="n" x="36" y="155.5">2</text>
+  <text class="l" x="56" y="156">It is stored as a hint for this site</text>
+  <rect x="24" y="168" width="592" height="66" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <rect x="40" y="176" width="220" height="24" rx="6" fill="#fbefff"/>
+  <text class="m tg" x="150" y="193">Wait for the flash message…</text>
+  <text class="m" x="276" y="193">the-internet.herokuapp.com</text>
+  <text class="m" y="222"><tspan x="40">Scope</tspan> <tspan class="ik" x="94">domain</tspan></text>
+  <rect x="166" y="206" width="64" height="22" rx="11" fill="#dafbe1"/>
+  <text class="m ps" x="198" y="222">Active</text>
+  <text class="m" x="252" y="222">OK / Fail / Applied</text>
+  <!-- The credit is written by the passing run of step 3, so it appears with step 3. -->
+  <text class="m ik s s3" x="398" y="222">1 / 0 / 1</text>
+</g>
+
+<g class="s s3">
+  <circle cx="36" cy="256" r="12" fill="#1f2328"/>
+  <text class="n" x="36" y="261.5">3</text>
+  <text class="l" x="56" y="262">The next similar request starts with it</text>
+  <rect x="428" y="246" width="72" height="22" rx="11" fill="#dafbe1"/>
+  <text class="m ps" x="464" y="262">passed</text>
+  <text class="m" x="588" y="262" text-anchor="end">Hints used</text>
+  <text class="b w" x="600" y="262" text-anchor="end">1</text>
+  <rect x="24" y="274" width="592" height="38" rx="8" fill="#0d1117"/>
+  <rect x="32" y="281" width="536" height="24" rx="5" fill="#a371f7" fill-opacity=".16" stroke="#a371f7"/>
+  <text class="c k" x="40" y="298">Wait For Elements State</text>
+  <text class="c v" x="264" y="298">${flash_message_locator}</text>
+  <text class="c pl" x="497" y="298">visible</text>
+</g>
+
+<rect x="24.5" y="324.5" width="591" height="51" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+<circle cx="44" cy="350" r="10" fill="#59636e"/>
+<circle cx="44" cy="345" r="1.4" fill="#fff"/>
+<rect x="43" y="348" width="2" height="8" rx="1" fill="#fff"/>
+<text class="b" x="64" y="345">Learning also runs after every run. Hints that keep failing,</text>
+<text class="b" x="64" y="366">or are never used, switch off.</text>
+</svg>
