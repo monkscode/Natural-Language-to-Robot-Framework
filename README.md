@@ -12,7 +12,7 @@
 Describe what you want to test, and Mark 1's AI agents generate a working
 [Robot Framework](https://robotframework.org/) test for you — no coding required.
 
-[Quick Start](#-quick-start-docker) • [How It Works](#-how-it-works) • [Configuration](docs/CONFIGURATION.md) • [Troubleshooting](#-troubleshooting) • [Docs](#-documentation)
+[Quick Start](#-quick-start-docker) • [What you get](#-what-you-get) • [How It Works](#-how-it-works) • [Configuration](docs/CONFIGURATION.md) • [Troubleshooting](#-troubleshooting) • [Docs](#-documentation)
 
 </div>
 
@@ -20,7 +20,11 @@ Describe what you want to test, and Mark 1's AI agents generate a working
 
 > 🐳 **Mark 1 runs entirely in Docker.** No Python, Node, or pip installs — just Docker.
 
-<!-- 💡 Maintainers: drop a short demo GIF or screenshot of the Generate page here — it's the single biggest boost to a project README. -->
+<p align="center">
+  <img src="docs/readme/hero.gif" width="900" alt="A real Mark 1 run, sped up: a plain-English request on the Generate page becomes a Robot Framework test, which then runs and passes">
+</p>
+
+<p align="center">If Mark 1 saves you time, a ⭐ helps other testers find it.</p>
 
 ---
 
@@ -30,8 +34,36 @@ Describe what you want to test, and Mark 1's AI agents generate a working
 - 🌐 **Works on any website** — e-commerce, SaaS, internal tools, anything with a UI.
 - ⚡ **Fast** — go from idea to a working test in about 30–40 seconds.
 - ♻️ **Write once, run infinitely** — reuse generated tests across dev, staging, and prod.
-- 🧠 **Gets smarter over time** — learns your app's patterns and uses fewer tokens per test.
+- 🧠 **Learns as you use it** — your feedback and past runs guide later, similar requests.
 - 👀 **Readable output** — clean Robot Framework code that even manual QAs can maintain.
+
+---
+
+## 📸 What you get
+
+### Tests
+
+<img src="docs/readme/card-tests.svg" width="100%" alt="Tests: every generated test is saved, ready to run again">
+
+Every generated test is saved, ready to run again or to update from its description; its results and earlier versions are kept.
+
+### Runs & reports
+
+<img src="docs/readme/card-runs.svg" width="100%" alt="Runs and reports: open any run, its code and a step-by-step report">
+
+Every run is listed in Activity with its full id; open one for the Robot code it ran and, once it has run, its step-by-step log.html report.
+
+### Learning
+
+<img src="docs/readme/card-learning.svg" width="100%" alt="Learning: your feedback becomes a hint for similar requests">
+
+After a run, say in plain words what was off; Mark 1 keeps it as a hint and starts later, similar requests with it.
+
+### Secrets
+
+<img src="docs/readme/card-secrets.svg" width="100%" alt="Secrets: the AI that writes your test sees only the name">
+
+Save a password once, encrypted; your request says `{{DEMO_PASSWORD}}`, and the AI that writes your test sees only the name.
 
 ---
 
@@ -259,6 +291,8 @@ Two rules: put the wait immediately after login, and make sure a navigation to a
 ---
 
 ## 🧠 How It Works
+
+<img src="docs/readme/flow.svg" width="100%" alt="How Mark 1 works: eight steps from your request to the report, each marked AI or plain code">
 
 Mark 1 uses **AI agents combined with deterministic validation**: your plain-English request is broken into precise steps, a live headless browser detects the real page elements, and the agents generate Robot Framework code that is then gated by a deterministic `robot --dryrun` check before it runs in a clean, throwaway Docker container. You get working test code, detailed HTML reports with step-by-step logs, real-time progress, and locators that hold up on dynamic sites.
 
