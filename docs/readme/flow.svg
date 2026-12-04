@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 512" role="img" aria-labelledby="t d">
 <title id="t">How Mark 1 works: each machine step marked AI or plain code</title>
-<desc id="d">Eight steps, in order. 1 Request: you write it in plain English. 2 Plan: AI splits the request into steps. 3 Find elements: AI picks the element on the live page; plain code checks each locator. 4 Write test: AI writes the Robot Framework file from the plan and the checked locators. 5 Check: plain code runs robot --dryrun; when the check passes, no repair is needed and the test is ready to run. 6 Fix: only when the check fails, AI repairs the test, and the check runs again. 7 Run: plain code runs the test in a throwaway Docker container. 8 Report: plain code writes log.html.</desc>
+<desc id="d">Seven steps, in order. 1 Request: you write it in plain English. 2 Plan: AI splits the request into steps. 3 Find elements: AI picks the element on the live page; plain code checks each locator. 4 Write test: AI writes the Robot Framework file from the plan and the checked locators. 5 Check: plain code runs robot --dryrun; if it fails, AI rewrites the code (at most 2 tries), before any run. 6 Run: plain code runs the test in a throwaway Docker container. 7 Report: plain code writes log.html.</desc>
 <style>
 text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;fill:#1f2328}
 .l{font-size:24px;font-weight:600}
@@ -9,7 +9,6 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
 .c{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;font-size:20px}
 .t{font-size:20px;font-weight:600;text-anchor:middle}
 .ai{fill:#8250df}
-.e{font-size:20px;fill:#59636e;text-anchor:middle}
 .r{opacity:0}
 .s{animation:6s ease-out infinite both}
 .k1{animation-name:k1}
@@ -19,15 +18,13 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
 .k5{animation-name:k5}
 .k6{animation-name:k6}
 .k7{animation-name:k7}
-.k8{animation-name:k8}
-@keyframes k1{0%{opacity:0}1.5%,11.5%{opacity:1}13%,100%{opacity:0}}
-@keyframes k2{0%,11.5%{opacity:0}13%,23%{opacity:1}24.5%,100%{opacity:0}}
-@keyframes k3{0%,23%{opacity:0}24.5%,34.5%{opacity:1}36%,100%{opacity:0}}
-@keyframes k4{0%,34.5%{opacity:0}36%,46%{opacity:1}47.5%,100%{opacity:0}}
-@keyframes k5{0%,46%{opacity:0}47.5%,57.5%{opacity:1}59%,100%{opacity:0}}
-@keyframes k6{0%,57.5%{opacity:0}59%,69%{opacity:1}70.5%,100%{opacity:0}}
-@keyframes k7{0%,69%{opacity:0}70.5%,80.5%{opacity:1}82%,100%{opacity:0}}
-@keyframes k8{0%,80.5%{opacity:0}82%,92%{opacity:1}93.5%,100%{opacity:0}}
+@keyframes k1{0%{opacity:0}1.5%,13%{opacity:1}14.5%,100%{opacity:0}}
+@keyframes k2{0%,13%{opacity:0}14.5%,26%{opacity:1}27.5%,100%{opacity:0}}
+@keyframes k3{0%,26%{opacity:0}27.5%,39%{opacity:1}40.5%,100%{opacity:0}}
+@keyframes k4{0%,39%{opacity:0}40.5%,52%{opacity:1}53.5%,100%{opacity:0}}
+@keyframes k5{0%,52%{opacity:0}53.5%,65%{opacity:1}66.5%,100%{opacity:0}}
+@keyframes k6{0%,65%{opacity:0}66.5%,78%{opacity:1}79.5%,100%{opacity:0}}
+@keyframes k7{0%,78%{opacity:0}79.5%,91%{opacity:1}92.5%,100%{opacity:0}}
 @media (prefers-reduced-motion: reduce){.s{animation:none}}
 </style>
 <rect id="bg" x=".5" y=".5" width="1199" height="511" rx="12" fill="#ffffff" stroke="#d0d7de"/>
@@ -37,42 +34,35 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
   <rect x="320" y="24" width="264" height="208" rx="8"/>
   <rect x="616" y="24" width="264" height="208" rx="8"/>
   <rect x="912" y="24" width="264" height="208" rx="8"/>
-  <rect x="24" y="280" width="264" height="176" rx="8"/>
-  <rect x="320" y="280" width="264" height="176" rx="8" stroke="#59636e" stroke-opacity=".6" stroke-dasharray="6 4"/>
-  <rect x="616" y="280" width="264" height="176" rx="8"/>
-  <rect x="912" y="280" width="264" height="176" rx="8"/>
+  <rect x="24" y="280" width="560" height="208" rx="8"/>
+  <rect x="616" y="280" width="264" height="208" rx="8"/>
+  <rect x="912" y="280" width="264" height="208" rx="8"/>
 </g>
 
-<!-- arrows: in each row; row 1 to row 2; the fix goes back to the check; a passing check goes under Fix to Run -->
+<!-- arrows: in each row, and from row 1 down to row 2 -->
 <g fill="none" stroke="#59636e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
   <path d="M296 60h16m-6-5l6 5l-6 5"/>
   <path d="M592 60h16m-6-5l6 5l-6 5"/>
   <path d="M888 60h16m-6-5l6 5l-6 5"/>
   <path d="M1044 240V256H156V272m-5-6l5 6l5-6"/>
-  <path d="M296 316h16m-6-5l6 5l-6 5"/>
-  <path d="M312 336h-16m6-5l-6 5l6 5"/>
   <path d="M592 316h16m-6-5l6 5l-6 5"/>
   <path d="M888 316h16m-6-5l6 5l-6 5"/>
-  <path d="M156 464V484H410"/>
-  <path d="M494 484H748V466m-5 6l5-6l5 6"/>
 </g>
-
-<text class="e" x="452" y="490">passes</text>
 
 <!-- step badges -->
 <g fill="#1f2328">
   <circle cx="56" cy="60" r="15"/><circle cx="352" cy="60" r="15"/><circle cx="648" cy="60" r="15"/><circle cx="944" cy="60" r="15"/>
-  <circle cx="56" cy="316" r="15"/><circle cx="352" cy="316" r="15"/><circle cx="648" cy="316" r="15"/><circle cx="944" cy="316" r="15"/>
+  <circle cx="56" cy="316" r="15"/><circle cx="648" cy="316" r="15"/><circle cx="944" cy="316" r="15"/>
 </g>
 <text class="n" x="56" y="67">1</text><text class="n" x="352" y="67">2</text><text class="n" x="648" y="67">3</text><text class="n" x="944" y="67">4</text>
-<text class="n" x="56" y="323">5</text><text class="n" x="352" y="323">6</text><text class="n" x="648" y="323">7</text><text class="n" x="944" y="323">8</text>
+<text class="n" x="56" y="323">5</text><text class="n" x="648" y="323">6</text><text class="n" x="944" y="323">7</text>
 
 <!-- who does each step: violet = AI, grey = plain code -->
 <g fill="#fbefff">
   <rect x="338" y="95" width="40" height="30" rx="6"/>
   <rect x="634" y="95" width="40" height="30" rx="6"/>
   <rect x="930" y="95" width="40" height="30" rx="6"/>
-  <rect x="338" y="351" width="40" height="30" rx="6"/>
+  <rect x="42" y="417" width="40" height="30" rx="6"/>
 </g>
 <g fill="#f6f8fa" stroke="#d0d7de">
   <rect x="634" y="161" width="124" height="30" rx="6"/>
@@ -107,14 +97,11 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
 
 <text class="l" x="80" y="324">Check</text>
 <text class="t" x="104" y="372">plain code</text>
-<text class="b" x="174" y="372">runs</text>
-<text class="c" x="42" y="400">robot --dryrun</text>
-
-<text class="l" x="376" y="324">Fix</text>
-<text class="t ai" x="358" y="372">AI</text>
-<text class="b" x="386" y="372">repairs the test</text>
-<text class="b" x="338" y="400">only when the</text>
-<text class="b" x="338" y="428">check fails</text>
+<text class="b" x="174" y="372">runs <tspan class="c">robot --dryrun</tspan>;</text>
+<text class="b" x="42" y="400">if it fails,</text>
+<text class="t ai" x="62" y="438">AI</text>
+<text class="b" x="90" y="438">rewrites the code (at most 2 tries),</text>
+<text class="b" x="42" y="466">before any run</text>
 
 <text class="l" x="672" y="324">Run</text>
 <text class="t" x="696" y="372">plain code</text>
@@ -133,9 +120,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
   <rect class="s r k2" x="316" y="20" width="272" height="216" rx="12"/>
   <rect class="s r k3" x="612" y="20" width="272" height="216" rx="12"/>
   <rect class="s r k4" x="908" y="20" width="272" height="216" rx="12"/>
-  <rect class="s r k5" x="20" y="276" width="272" height="184" rx="12"/>
-  <rect class="s r k6" x="316" y="276" width="272" height="184" rx="12"/>
-  <rect class="s r k7" x="612" y="276" width="272" height="184" rx="12"/>
-  <rect class="s r k8" x="908" y="276" width="272" height="184" rx="12"/>
+  <rect class="s r k5" x="20" y="276" width="568" height="216" rx="12"/>
+  <rect class="s r k6" x="612" y="276" width="272" height="216" rx="12"/>
+  <rect class="s r k7" x="908" y="276" width="272" height="216" rx="12"/>
 </g>
 </svg>
