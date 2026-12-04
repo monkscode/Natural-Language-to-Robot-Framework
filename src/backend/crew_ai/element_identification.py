@@ -751,13 +751,18 @@ def robot_cell(text: str, typed: bool = False) -> str:
     Every `\\` is doubled and `${ @{ &{ %{` get a backslash. A locator (typed=False) starting `#` or `.` gets
     `css=` (else Robot reads a comment). A typed value (typed=True) gets, instead, a leading `#` -> `\\#` and its
     first `=` -> `\\=` (`Keyboard Input` has `delay` / `input` arguments: "delay=5" became a named one).
+    Robot splits a cell on 2+ spaces or a tab, so a run of spaces keeps one and gets `${SPACE}` per extra one
+    (a `[` after it gets `\\`), and a tab / newline / carriage return becomes `\\t` / `\\n` / `\\r`.
     """
     if not typed and text[:1] in ("#", "."):
         text = "css=" + text
     text = _ROBOT_VARIABLE_OPENER.sub(r"\\\1{", text.replace("\\", "\\\\"))
     if typed:
         text = re.sub(r"^#", r"\\#", text).replace("=", "\\=", 1)
-    return text
+    text = re.sub(" {2,}", lambda run: " " + "${SPACE}" * (len(run.group()) - 1), text)
+    # `${SPACE}[USD]` is an item access of ${SPACE}.
+    text = text.replace("${SPACE}[", "${SPACE}\\[")
+    return text.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
 
 
 _RF_SELECT_PREFIXES = frozenset({"label", "value", "text", "index"})
@@ -906,12 +911,17 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
 def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
     """`entry` without a recorded option / read locator holding any stored value, the element's own included
     (option_typed goes with option_locator). A reference inside one would be escaped by robot_cell and break,
-    so the key is dropped (no expansion / today's read locator) instead of swapped. Unchanged: the same dict."""
+    so it is not swapped: option_locator is dropped (no expansion); read_locator is set to "", so
+    `_read_is_placeholder` reports the read as not found instead of reusing the opener's pre-pick locator.
+    Unchanged: the same dict."""
     drop = [key for key in ("option_locator", "read_locator")
             if isinstance(entry.get(key), str) and _swap_text(entry[key], "locator", name_of_value) != entry[key]]
     if "option_locator" in drop:
         drop.append("option_typed")
-    return {k: v for k, v in entry.items() if k not in drop} if drop else entry
+    out = {k: v for k, v in entry.items() if k not in drop} if drop else entry
+    if "read_locator" in drop:
+        out["read_locator"] = ""
+    return out
 
 
 def _swap_values_back(
@@ -921,7 +931,7 @@ def _swap_values_back(
     text, classes and select id written as `%{NLRF_SECRET_NAME}` (whole word only; see `_swap_text`).
     Never dict keys, bs vocabulary (status, element_type, ...), not-found entries, or the element that
     types that NAME (plan value exactly `{{NAME}}`; `link_secret_fields` owns its field). A recorded option /
-    read locator holding any stored value, that element's own included, is dropped (`_drop_recorded_secrets`).
+    read locator holding any stored value, that element's own included, is dropped / emptied (`_drop_recorded_secrets`).
     Entries that change are copies; every other top-level key stays as sent."""
     mapping = response.get("locator_mapping")
     if not name_of_value or not isinstance(mapping, dict):
