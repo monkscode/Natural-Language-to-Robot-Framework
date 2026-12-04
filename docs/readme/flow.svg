@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 512" role="img" aria-labelledby="t d">
-<title id="t">How Mark 1 works: each step marked AI or plain code</title>
-<desc id="d">Eight steps, in order. 1 Request: you write it in plain English. 2 Plan: AI splits the request into steps. 3 Find elements: AI picks the element on the live page; plain code checks each locator. 4 Write test: AI writes the Robot Framework file from the plan and the checked locators. 5 Check: plain code runs robot --dryrun; when the check passes, the test goes straight to Run. 6 Fix: only when the check fails, AI repairs the test, and the check runs again. 7 Run: plain code runs the test in a throwaway Docker container. 8 Report: plain code writes log.html.</desc>
+<title id="t">How Mark 1 works: each machine step marked AI or plain code</title>
+<desc id="d">Eight steps, in order. 1 Request: you write it in plain English. 2 Plan: AI splits the request into steps. 3 Find elements: AI picks the element on the live page; plain code checks each locator. 4 Write test: AI writes the Robot Framework file from the plan and the checked locators. 5 Check: plain code runs robot --dryrun; when the check passes, no repair is needed and the test is ready to run. 6 Fix: only when the check fails, AI repairs the test, and the check runs again. 7 Run: plain code runs the test in a throwaway Docker container. 8 Report: plain code writes log.html.</desc>
 <style>
 text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;fill:#1f2328}
 .l{font-size:24px;font-weight:600}

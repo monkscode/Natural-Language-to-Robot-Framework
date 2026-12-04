@@ -61,7 +61,7 @@ After a run, say in plain words what was off; Mark 1 keeps it as a hint and star
 
 ### Secrets
 
-<img src="docs/readme/card-secrets.svg" width="100%" alt="Secrets: the AI that writes your test sees only the name">
+<img src="docs/readme/card-secrets.svg" width="100%" alt="Secrets: the AI that writes your test sees only the name; in a plain text field (not a password field), the browser AI can still see the typed value">
 
 Save a password once, encrypted; your request says `{{DEMO_PASSWORD}}`, and the AI that writes your test sees only the name.
 
@@ -292,7 +292,7 @@ Two rules: put the wait immediately after login, and make sure a navigation to a
 
 ## 🧠 How It Works
 
-<img src="docs/readme/flow.svg" width="100%" alt="How Mark 1 works: eight steps from your request to the report, each marked AI or plain code">
+<img src="docs/readme/flow.svg" width="100%" alt="How Mark 1 works: eight steps from your request to the report; each machine step is marked AI or plain code">
 
 Mark 1 uses **AI agents combined with deterministic validation**: your plain-English request is broken into precise steps, a live headless browser detects the real page elements, and the agents generate Robot Framework code that is then gated by a deterministic `robot --dryrun` check before it runs in a clean, throwaway Docker container. You get working test code, detailed HTML reports with step-by-step logs, real-time progress, and locators that hold up on dynamic sites.
 
