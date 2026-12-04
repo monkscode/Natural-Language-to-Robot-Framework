@@ -1844,7 +1844,8 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
     and unescapes those before it reads the expression, so the `$name` found here may not be a variable at all),
     a second argument or `msg=` (which also makes the rewrite idempotent), `Run Keyword If …` and
     `Wait Until Keyword Succeeds … Should Be True`, a step in a user keyword, a test with a `[Template]` line or
-    a `[Template]` cell on its name row, and whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in
+    a `[Template]` cell on its name row (one on a `...` line continuing the name row is not seen: a stated limit), and
+    whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in
     either env form, `Fill Secret`, `Type Secret`), `TEST MESSAGE` or `KEYWORD MESSAGE`, a `TRY`, their own
     keywords under an error-catching wrapper or their own `Should Be True`, or that the reader refuses.
     """
@@ -2276,7 +2277,9 @@ def insert_change_waits(robot_code: str, change_waits) -> str:
 
 def missing_option_locators(robot_code: str, option_cells: list[str] | None) -> list[str]:
     """The recorded dropdown option locators (already Robot-escaped) that no content cell of the code holds
-    verbatim: a comment (from a cell starting with an unescaped `#` to the line's end) does not count."""
+    verbatim: a comment (from a cell starting with an unescaped `#` to the line's end) does not count. Still counted
+    (a stated limit; the check only warns): a `[Documentation]` row, a `*** Comments ***` section, text before
+    the first section."""
     # "\n" joins: a content cell never holds one (the lines are split), nor a recorded cell (robot_cell writes `\n`).
     text = "\n".join(parts[i] for parts in map(_CELL_SPLIT_RE.split, robot_code.splitlines())
                      for i in _content_cells(parts))
