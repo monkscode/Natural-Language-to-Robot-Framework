@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" role="img" aria-labelledby="t d">
+<title id="t">How Mark 1 works: each step marked AI or plain code</title>
+<desc id="d">Eight steps, in order. 1 Request: you write it in plain English. 2 Plan: AI splits the request into steps. 3 Find elements: AI picks the element on the live page; plain code checks each locator. 4 Write test: AI writes the Robot Framework file from the plan and the checked locators. 5 Check: plain code runs robot --dryrun. 6 Fix: AI repairs the test, only when the check fails, and the check runs again. 7 Run: plain code runs the test in a throwaway Docker container. 8 Report: plain code writes log.html.</desc>
+<style>
+text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;fill:#1f2328}
+.l{font-size:24px;font-weight:600}
+.b{font-size:20px}
+.n{font-size:20px;font-weight:700;fill:#fff;text-anchor:middle}
+.c{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;font-size:20px}
+.t{font-size:20px;font-weight:600;text-anchor:middle}
+.ai{fill:#8250df}
+.r{opacity:0}
+.s{animation:6s ease-out infinite both}
+.k1{animation-name:k1}
+.k2{animation-name:k2}
+.k3{animation-name:k3}
+.k4{animation-name:k4}
+.k5{animation-name:k5}
+.k6{animation-name:k6}
+.k7{animation-name:k7}
+.k8{animation-name:k8}
+@keyframes k1{0%{opacity:0}1.5%,11.5%{opacity:1}13%,100%{opacity:0}}
+@keyframes k2{0%,11.5%{opacity:0}13%,23%{opacity:1}24.5%,100%{opacity:0}}
+@keyframes k3{0%,23%{opacity:0}24.5%,34.5%{opacity:1}36%,100%{opacity:0}}
+@keyframes k4{0%,34.5%{opacity:0}36%,46%{opacity:1}47.5%,100%{opacity:0}}
+@keyframes k5{0%,46%{opacity:0}47.5%,57.5%{opacity:1}59%,100%{opacity:0}}
+@keyframes k6{0%,57.5%{opacity:0}59%,69%{opacity:1}70.5%,100%{opacity:0}}
+@keyframes k7{0%,69%{opacity:0}70.5%,80.5%{opacity:1}82%,100%{opacity:0}}
+@keyframes k8{0%,80.5%{opacity:0}82%,92%{opacity:1}93.5%,100%{opacity:0}}
+@media (prefers-reduced-motion: reduce){.s{animation:none}}
+</style>
+<rect id="bg" x=".5" y=".5" width="1199" height="479" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+
+<g fill="#ffffff" stroke="#d0d7de">
+  <rect x="24" y="24" width="264" height="208" rx="8"/>
+  <rect x="320" y="24" width="264" height="208" rx="8"/>
+  <rect x="616" y="24" width="264" height="208" rx="8"/>
+  <rect x="912" y="24" width="264" height="208" rx="8"/>
+  <rect x="24" y="280" width="264" height="176" rx="8"/>
+  <rect x="320" y="280" width="264" height="176" rx="8" stroke="#59636e" stroke-opacity=".6" stroke-dasharray="6 4"/>
+  <rect x="616" y="280" width="264" height="176" rx="8"/>
+  <rect x="912" y="280" width="264" height="176" rx="8"/>
+</g>
+
+<!-- arrows: in each row; row 1 to row 2; the fix goes back to the check -->
+<g fill="none" stroke="#59636e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M296 60h16m-6-5l6 5l-6 5"/>
+  <path d="M592 60h16m-6-5l6 5l-6 5"/>
+  <path d="M888 60h16m-6-5l6 5l-6 5"/>
+  <path d="M1044 240V256H156V272m-5-6l5 6l5-6"/>
+  <path d="M296 316h16m-6-5l6 5l-6 5"/>
+  <path d="M312 336h-16m6-5l-6 5l6 5"/>
+  <path d="M592 316h16m-6-5l6 5l-6 5"/>
+  <path d="M888 316h16m-6-5l6 5l-6 5"/>
+</g>
+
+<!-- step badges -->
+<g fill="#1f2328">
+  <circle cx="56" cy="60" r="15"/><circle cx="352" cy="60" r="15"/><circle cx="648" cy="60" r="15"/><circle cx="944" cy="60" r="15"/>
+  <circle cx="56" cy="316" r="15"/><circle cx="352" cy="316" r="15"/><circle cx="648" cy="316" r="15"/><circle cx="944" cy="316" r="15"/>
+</g>
+<text class="n" x="56" y="67">1</text><text class="n" x="352" y="67">2</text><text class="n" x="648" y="67">3</text><text class="n" x="944" y="67">4</text>
+<text class="n" x="56" y="323">5</text><text class="n" x="352" y="323">6</text><text class="n" x="648" y="323">7</text><text class="n" x="944" y="323">8</text>
+
+<!-- who does each step: violet = AI, grey = plain code -->
+<g fill="#fbefff">
+  <rect x="338" y="95" width="40" height="30" rx="6"/>
+  <rect x="634" y="95" width="40" height="30" rx="6"/>
+  <rect x="930" y="95" width="40" height="30" rx="6"/>
+  <rect x="338" y="351" width="40" height="30" rx="6"/>
+</g>
+<g fill="#f6f8fa" stroke="#d0d7de">
+  <rect x="634" y="161" width="124" height="30" rx="6"/>
+  <rect x="42" y="351" width="124" height="30" rx="6"/>
+  <rect x="634" y="351" width="124" height="30" rx="6"/>
+  <rect x="930" y="351" width="124" height="30" rx="6"/>
+</g>
+
+<text class="l" x="80" y="68">Request</text>
+<text class="b" x="42" y="116">You write it</text>
+<text class="b" x="42" y="144">in plain English</text>
+
+<text class="l" x="376" y="68">Plan</text>
+<text class="t ai" x="358" y="116">AI</text>
+<text class="b" x="386" y="116">splits the</text>
+<text class="b" x="338" y="144">request into steps</text>
+
+<text class="l" x="672" y="68">Find elements</text>
+<text class="t ai" x="654" y="116">AI</text>
+<text class="b" x="682" y="116">picks the element</text>
+<text class="b" x="634" y="144">on the live page;</text>
+<text class="t" x="696" y="182">plain code</text>
+<text class="b" x="766" y="182">checks</text>
+<text class="b" x="634" y="210">each locator</text>
+
+<text class="l" x="968" y="68">Write test</text>
+<text class="t ai" x="950" y="116">AI</text>
+<text class="b" x="978" y="116">writes the</text>
+<text class="b" x="930" y="144">Robot Framework file</text>
+<text class="b" x="930" y="172">from the plan and</text>
+<text class="b" x="930" y="200">the checked locators</text>
+
+<text class="l" x="80" y="324">Check</text>
+<text class="t" x="104" y="372">plain code</text>
+<text class="b" x="174" y="372">runs</text>
+<text class="c" x="42" y="400">robot --dryrun</text>
+
+<text class="l" x="376" y="324">Fix</text>
+<text class="t ai" x="358" y="372">AI</text>
+<text class="b" x="386" y="372">repairs the test</text>
+<text class="b" x="338" y="400">only when the</text>
+<text class="b" x="338" y="428">check fails</text>
+
+<text class="l" x="672" y="324">Run</text>
+<text class="t" x="696" y="372">plain code</text>
+<text class="b" x="766" y="372">runs the</text>
+<text class="b" x="634" y="400">test in a throwaway</text>
+<text class="b" x="634" y="428">Docker container</text>
+
+<text class="l" x="968" y="324">Report</text>
+<text class="t" x="992" y="372">plain code</text>
+<text class="b" x="1062" y="372">writes</text>
+<text class="c" x="930" y="400">log.html</text>
+
+<!-- the marker: a ring that steps through the boxes in order; hidden when motion is reduced -->
+<g fill="none" stroke="#1f2328" stroke-width="2">
+  <rect class="s r k1" x="20" y="20" width="272" height="216" rx="12"/>
+  <rect class="s r k2" x="316" y="20" width="272" height="216" rx="12"/>
+  <rect class="s r k3" x="612" y="20" width="272" height="216" rx="12"/>
+  <rect class="s r k4" x="908" y="20" width="272" height="216" rx="12"/>
+  <rect class="s r k5" x="20" y="276" width="272" height="184" rx="12"/>
+  <rect class="s r k6" x="316" y="276" width="272" height="184" rx="12"/>
+  <rect class="s r k7" x="612" y="276" width="272" height="184" rx="12"/>
+  <rect class="s r k8" x="908" y="276" width="272" height="184" rx="12"/>
+</g>
+</svg>
