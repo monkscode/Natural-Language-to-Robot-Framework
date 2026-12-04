@@ -1798,8 +1798,8 @@ def _should_be_true_line(step: _Step) -> str | None:
 def _is_continued_below(lines: list[str], line_no: int) -> bool:
     """True when the next line Robot reads after `line_no` (blank and comment lines skipped) starts with `...`:
     the step has more cells. The reader marks an indented `...` line on the step, an unindented one only on its test."""
-    for text in lines[line_no + 1:]:
-        stripped = text.strip()
+    for i in range(line_no + 1, len(lines)):
+        stripped = lines[i].strip()
         if stripped and not stripped.startswith("#"):
             return stripped.startswith("...")
     return False
@@ -1814,8 +1814,8 @@ def _should_be_true_rewrites(suite: _Suite) -> dict[int, str]:
                 step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
             continue
         for step in test.steps:
-            line = None if _is_continued_below(suite.lines, step.line_no) else _should_be_true_line(step)
-            if line is not None:
+            line = _should_be_true_line(step)
+            if line is not None and not _is_continued_below(suite.lines, step.line_no):
                 rewrites[step.line_no] = line
     return rewrites
 
@@ -2275,8 +2275,12 @@ def insert_change_waits(robot_code: str, change_waits) -> str:
 
 
 def missing_option_locators(robot_code: str, option_cells: list[str] | None) -> list[str]:
-    """The recorded dropdown option locators (already Robot-escaped) that the code does not hold verbatim."""
-    return [cell for cell in option_cells or () if cell and cell not in robot_code]
+    """The recorded dropdown option locators (already Robot-escaped) that no content cell of the code holds
+    verbatim: a comment (from a cell starting with an unescaped `#` to the line's end) does not count."""
+    # "\n" joins: a content cell never holds one (the lines are split), nor a recorded cell (robot_cell writes `\n`).
+    text = "\n".join(parts[i] for parts in map(_CELL_SPLIT_RE.split, robot_code.splitlines())
+                     for i in _content_cells(parts))
+    return [cell for cell in option_cells or () if cell and cell not in text]
 
 
 def warn_missing_option_locators(robot_code: str, option_cells: list[str] | None) -> None:

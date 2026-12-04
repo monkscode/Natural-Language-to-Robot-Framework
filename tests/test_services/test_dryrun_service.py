@@ -1097,7 +1097,7 @@ class TestOptionCellsOnRepair:
         assert plain["code"] == out["code"]
 
     def test_a_repair_that_kept_the_cell_logs_nothing(self, caplog):
-        kept = _CW_BASE + "    # " + self._CELL + "\n"
+        kept = _CW_BASE + "    Click    " + self._CELL + "\n"  # a comment would not count (Task 4)
         with caplog.at_level("WARNING"):
             self._gate(kept, option_cells=(self._CELL,))
         assert self._MSG not in [r.getMessage() for r in caplog.records]
