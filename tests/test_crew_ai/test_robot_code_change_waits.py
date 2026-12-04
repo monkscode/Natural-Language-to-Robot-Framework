@@ -1640,6 +1640,25 @@ class TestMissingOptionLocators:
         assert missing_option_locators(_OPTION_CODE, []) == []
         assert missing_option_locators(_OPTION_CODE, None) == []
 
+    @pytest.mark.parametrize("body", [
+        f"    # Click    {_OPTION_CELL}\n    Click    x\n",  # a comment line inside the test
+        f"    Click    x    # {_OPTION_CELL}\n",  # a trailing comment after real cells
+        f"    Click    x    #    {_OPTION_CELL}\n",  # a cell after the comment cell is still comment
+        f"# {_OPTION_CELL}\n    Click    x\n",  # a comment line at column 0
+    ])
+    def test_a_cell_only_inside_a_comment_is_missing(self, body):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        code = "*** Test Cases ***\nGenerated Test\n" + body
+        assert missing_option_locators(code, [_OPTION_CELL]) == [_OPTION_CELL]
+        # control: the same cell as the step's argument is there
+        assert missing_option_locators(code + f"    Click    {_OPTION_CELL}\n", [_OPTION_CELL]) == []
+
+    @pytest.mark.parametrize("cell", ["css=#opt-1", "\\#opt-1", "css=li\\#opt-1"])
+    def test_a_hash_inside_a_cell_or_escaped_is_not_a_comment(self, cell):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        code = f"*** Test Cases ***\nGenerated Test\n    Click    {cell}\r\n"
+        assert missing_option_locators(code, [cell]) == []
+
     def test_the_warning_helper_logs_one_line_per_miss_and_returns_nothing(self, caplog):
         from src.backend.crew_ai.robot_code_normalizer import warn_missing_option_locators
         mangled = _OPTION_CODE.replace('"Germany"', "'Germany'")

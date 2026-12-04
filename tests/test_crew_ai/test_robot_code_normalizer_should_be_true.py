@@ -100,6 +100,42 @@ def test_a_test_with_a_template_is_left_alone():
     assert rewrite_should_be_true_messages(raw) == raw
 
 
+@pytest.mark.parametrize("spelling", ["[Template]", "[ Template ]", "[TEMPLATE]", "[tem_plate]"])
+def test_a_template_on_the_test_name_row_leaves_the_test_alone(spelling):
+    # each body row is the template's argument list: one more cell changes its arity
+    raw = f"*** Test Cases ***\nT    {spelling}    Check Pair\n    Should Be True    $status\n"
+    assert rewrite_should_be_true_messages(raw) == raw
+
+
+@pytest.mark.parametrize("name_row", ["T", "T    Log    start"])
+def test_control_a_name_row_without_a_template_keeps_the_rewrite(name_row):
+    raw = f"*** Test Cases ***\n{name_row}\n    Should Be True    $status\n"
+    assert rewrite_should_be_true_messages(raw) == raw.replace(
+        "$status\n", "$status    msg='$status' should be true. status: ${status}\n")
+
+
+@pytest.mark.parametrize("condition, names", [
+    ("$ready or $optional", ["ready", "optional"]),
+    ("$a and $b", ["a", "b"]),
+    ("$x if $c else $y", ["x", "c", "y"]),
+    ("all(v for v in $items)", ["items"]),
+    ("(lambda: $x)()", ["x"]),
+    ("not ($a < $b < $c)", ["a", "b", "c"]),
+])
+def test_a_condition_that_can_short_circuit_is_still_rewritten(condition, names):
+    # Robot resolves every bare `$name` before it evaluates, so an undefined `$optional` already fails the check:
+    # naming `${optional}` in the message cannot turn a pass into a fail
+    out = rewrite_should_be_true_messages(_file(f"    Should Be True    {condition}"))
+    values = "; ".join(f"{n}: ${{{n}}}" for n in names)
+    assert out == _file(f"    Should Be True    {condition}    msg='{condition}' should be true. {values}")
+
+
+def test_control_a_check_inside_a_for_body_is_rewritten():
+    loop = "    FOR    ${{count}}    IN RANGE    1    3\n        Should Be True    $count > 0{}\n    END"
+    out = rewrite_should_be_true_messages(_file(loop.format("")))
+    assert out == _file(loop.format("    msg='$count > 0' should be true. count: ${count}"))
+
+
 @pytest.mark.parametrize("mutate", [
     lambda raw: "language: fi\n" + raw,
     lambda raw: "# LANGUAGE: fi\n" + raw,

@@ -794,6 +794,7 @@ class _Test:
     steps: list[_Step]
     line_nos: list[int]
     followable: bool = True
+    name_row_template: bool = False
 
 
 @dataclass
@@ -950,6 +951,8 @@ def _parse_suite(robot_code: str) -> _Suite | None:
                 tests.append(current)
                 if len(content) > 1:
                     current.followable = False  # Robot runs the rest of a test-name line as its first step
+                    current.name_row_template = any(
+                        re.sub(_SPACE_UNDERSCORE, "", cell.lower()) == "[template]" for cell in content[1:])
                 continue
             if current is None:
                 continue
@@ -1795,8 +1798,8 @@ def _should_be_true_line(step: _Step) -> str | None:
 def _is_continued_below(lines: list[str], line_no: int) -> bool:
     """True when the next line Robot reads after `line_no` (blank and comment lines skipped) starts with `...`:
     the step has more cells. The reader marks an indented `...` line on the step, an unindented one only on its test."""
-    for text in lines[line_no + 1:]:
-        stripped = text.strip()
+    for i in range(line_no + 1, len(lines)):
+        stripped = lines[i].strip()
         if stripped and not stripped.startswith("#"):
             return stripped.startswith("...")
     return False
@@ -1807,11 +1810,12 @@ def _should_be_true_rewrites(suite: _Suite) -> dict[int, str]:
     rewrites = {}
     for test in suite.tests:
         # Robot runs every row of a templated test as the template's arguments.
-        if any(step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
+        if test.name_row_template or any(
+                step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
             continue
         for step in test.steps:
-            line = None if _is_continued_below(suite.lines, step.line_no) else _should_be_true_line(step)
-            if line is not None:
+            line = _should_be_true_line(step)
+            if line is not None and not _is_continued_below(suite.lines, step.line_no):
                 rewrites[step.line_no] = line
     return rewrites
 
@@ -1825,7 +1829,9 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
     runs, so its failure text already holds the value. The new cell is Robot's own default text (the failure
     classifier reads `'<condition>' should be true`) followed by each bare `$name` (deduplicated the way Robot
     compares names, first seen first, joined by `; `) with its braced value. Robot resolves the message before the
-    check runs; the value is shown only when the check fails. Pass or fail never changes.
+    check runs; the value is shown only when the check fails. Pass or fail never changes, even for a condition that
+    can short-circuit (`$ready or $optional`): Robot resolves every bare `$name` before it evaluates, so an undefined
+    one already fails.
 
     Rewritten: a test-body step, not continued, with no assignment, `Should Be True` (any case, spaces or
     underscores; no library prefix or `BuiltIn.`), exactly one argument, holding a `$` followed by a name found by
@@ -1837,10 +1843,11 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
     the step already has a message), a condition holding `${`, `@{`, `&{`, `%{` or a backslash (Robot substitutes
     and unescapes those before it reads the expression, so the `$name` found here may not be a variable at all),
     a second argument or `msg=` (which also makes the rewrite idempotent), `Run Keyword If …` and
-    `Wait Until Keyword Succeeds … Should Be True`, a step in a user keyword, a test with a `[Template]` line,
-    and whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in either env form, `Fill Secret`,
-    `Type Secret`), `TEST MESSAGE` or `KEYWORD MESSAGE`, a `TRY`, their own keywords under an error-catching
-    wrapper or their own `Should Be True`, or that the reader refuses.
+    `Wait Until Keyword Succeeds … Should Be True`, a step in a user keyword, a test with a `[Template]` line or
+    a `[Template]` cell on its name row (one on a `...` line continuing the name row is not seen: a stated limit), and
+    whole files that hold `language:`, a secret (`{{`, `NLRF_SECRET` in
+    either env form, `Fill Secret`, `Type Secret`), `TEST MESSAGE` or `KEYWORD MESSAGE`, a `TRY`, their own
+    keywords under an error-catching wrapper or their own `Should Be True`, or that the reader refuses.
     """
     if not robot_code or "$" not in robot_code:
         return robot_code
@@ -2269,8 +2276,14 @@ def insert_change_waits(robot_code: str, change_waits) -> str:
 
 
 def missing_option_locators(robot_code: str, option_cells: list[str] | None) -> list[str]:
-    """The recorded dropdown option locators (already Robot-escaped) that the code does not hold verbatim."""
-    return [cell for cell in option_cells or () if cell and cell not in robot_code]
+    """The recorded dropdown option locators (already Robot-escaped) that no content cell of the code holds
+    verbatim: a comment (from a cell starting with an unescaped `#` to the line's end) does not count. Still counted
+    (a stated limit; the check only warns): a `[Documentation]` row, a `*** Comments ***` section, text before
+    the first section."""
+    # "\n" joins: a content cell never holds one (the lines are split), nor a recorded cell (robot_cell writes `\n`).
+    text = "\n".join(parts[i] for parts in map(_CELL_SPLIT_RE.split, robot_code.splitlines())
+                     for i in _content_cells(parts))
+    return [cell for cell in option_cells or () if cell and cell not in text]
 
 
 def warn_missing_option_locators(robot_code: str, option_cells: list[str] | None) -> None:
