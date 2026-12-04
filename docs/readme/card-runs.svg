@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-labelledby="t d">
-<title id="t">Runs and reports: every run keeps its code and a step-by-step report</title>
+<title id="t">Runs and reports: open any run, its code and a step-by-step report</title>
 <desc id="d">Step 1: every run is listed in Activity with its status and full id: Passed v1, d1d649b4-4185-43e4-8c27-e40fc44d613a. Step 2: open it: Run again, Open report, and the Robot code it ran, test Login And Verify Secure Area. Step 3: its log.html, the Test Log: 1 passed, 0 failed, and every step in order: New Browser, New Context, New Page, Type Text, Type Secret, Click, Get Text, Should Contain.</desc>
 <style>
 text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;fill:#1f2328}
@@ -23,7 +23,7 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
 @media (prefers-reduced-motion: reduce){.s{animation:none}}
 </style>
 <rect id="bg" x=".5" y=".5" width="639" height="399" rx="12" fill="#ffffff" stroke="#d0d7de"/>
-<text class="h" x="24" y="42">Every run keeps its code and a step-by-step report</text>
+<text class="h" x="24" y="42">Open any run: its code and a step-by-step report</text>
 
 <g class="s s1">
   <circle cx="36" cy="72" r="12" fill="#1f2328"/>
@@ -42,13 +42,13 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
   <text class="l" x="56" y="158">Open it: the code it ran, ready to run again</text>
   <rect x="24" y="170" width="592" height="76" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
   <text class="m w" x="40" y="195">Robot code</text>
-  <rect x="364.5" y="177.5" width="104" height="24" rx="6" fill="#ffffff" stroke="#d0d7de"/>
-  <path d="M377 184l8 5.5-8 5.5z" fill="#1f2328"/>
-  <text class="b" x="392" y="195">Run again</text>
-  <rect x="478.5" y="177.5" width="122" height="24" rx="6" fill="#ffffff" stroke="#d0d7de"/>
-  <path d="M491 183h7l4 4v10h-11z" fill="none" stroke="#1f2328" stroke-width="1.4" stroke-linejoin="round"/>
-  <path d="M494 189.5l2.5 2.5-2.5 2.5" fill="none" stroke="#1f2328" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <text class="b" x="508" y="195">Open report</text>
+  <rect x="344.5" y="177.5" width="114" height="24" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+  <path d="M357 184l8 5.5-8 5.5z" fill="#1f2328"/>
+  <text class="b" x="372" y="195">Run again</text>
+  <rect x="468.5" y="177.5" width="132" height="24" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+  <path d="M481 183h7l4 4v10h-11z" fill="none" stroke="#1f2328" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M484 189.5l2.5 2.5-2.5 2.5" fill="none" stroke="#1f2328" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="b" x="498" y="195">Open report</text>
   <rect x="40" y="208" width="560" height="30" rx="5" fill="#0d1117"/>
   <rect x="48" y="211" width="270" height="24" rx="5" fill="#a371f7" fill-opacity=".16" stroke="#a371f7"/>
   <text class="c p" x="183" y="228">Login And Verify Secure Area</text>
@@ -66,7 +66,9 @@ text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Hel
   <text class="m ps" x="488" y="312">1 passed</text>
   <text class="m" x="540" y="312">0 failed</text>
   <path d="M24 324h592" stroke="#d0d7de"/>
-  <text class="c" y="346"><tspan x="40">New Browser</tspan> <tspan x="184">New Context</tspan> <tspan x="328">New Page</tspan> <tspan x="472">Type Text</tspan></text>
-  <text class="c" y="368"><tspan x="40">Type Secret</tspan> <tspan x="184">Click</tspan> <tspan x="328">Get Text</tspan> <tspan x="472">Should Contain</tspan></text>
+  <text class="m" y="346"><tspan x="40">1</tspan> <tspan x="173">2</tspan> <tspan x="306">3</tspan> <tspan x="412">4</tspan></text>
+  <text class="c" y="346"><tspan x="54">New Browser</tspan> <tspan x="187">New Context</tspan> <tspan x="320">New Page</tspan> <tspan x="426">Type Text</tspan></text>
+  <text class="m" y="368"><tspan x="40">5</tspan> <tspan x="173">6</tspan> <tspan x="252">7</tspan> <tspan x="358">8</tspan></text>
+  <text class="c" y="368"><tspan x="54">Type Secret</tspan> <tspan x="187">Click</tspan> <tspan x="266">Get Text</tspan> <tspan x="372">Should Contain</tspan></text>
 </g>
 </svg>
