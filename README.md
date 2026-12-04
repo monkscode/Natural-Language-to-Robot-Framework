@@ -4,11 +4,11 @@
 
 ![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)
 ![Docker](https://img.shields.io/badge/Run%20with-Docker-2496ED.svg?logo=docker&logoColor=white)
-![Robot Framework](https://img.shields.io/badge/Robot%20Framework-6.0%2B-orange.svg)
+![Robot Framework](https://img.shields.io/badge/Robot%20Framework-7.4-orange.svg)
 ![AI Powered](https://img.shields.io/badge/AI-Powered-purple.svg)
 ![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)
 
-**Turn plain English into production-ready test automation.**
+**Turn plain English into working test automation.**
 Describe what you want to test, and Mark 1's AI agents generate a working
 [Robot Framework](https://robotframework.org/) test for you — no coding required.
 
@@ -18,7 +18,7 @@ Describe what you want to test, and Mark 1's AI agents generate a working
 
 ---
 
-> 🐳 **Mark 1 runs entirely in Docker.** No Python, Node, or pip installs — just Docker.
+> 🐳 **Mark 1 runs entirely in Docker.** No Python, Node, or pip installs. Setup also uses Google's gcloud CLI to create your Vertex AI key.
 
 <p align="center">
   <img src="docs/readme/hero.gif" width="900" alt="A real Mark 1 run, sped up: a plain-English request on the Generate page becomes a Robot Framework test, which then runs and passes">
@@ -31,9 +31,9 @@ Describe what you want to test, and Mark 1's AI agents generate a working
 ## ✨ Why Mark 1?
 
 - 🗣️ **No coding required** — write tests in plain English, not Python or JavaScript.
-- 🌐 **Works on any website** — e-commerce, SaaS, internal tools, anything with a UI.
-- ⚡ **Fast** — go from idea to a working test in about 30–40 seconds.
-- ♻️ **Write once, run infinitely** — reuse generated tests across dev, staging, and prod.
+- 🌐 **Tests the real site** — it opens your live page in a browser and finds the elements there; nothing to install on the site.
+- ⚡ **Fast** — most tests are generated in under a minute and run in seconds.
+- ♻️ **Write once, run again** — every generated test is saved, so you can re-run it any time.
 - 🧠 **Learns as you use it** — your feedback and past runs guide later, similar requests.
 - 👀 **Readable output** — clean Robot Framework code that even manual QAs can maintain.
 
@@ -74,13 +74,13 @@ You need **three** things — none of them Python or Node:
 | Requirement | Get it |
 |---|---|
 | 🐳 **Docker Desktop** (running) | [Download](https://www.docker.com/products/docker-desktop/) — Linux: [Engine](https://docs.docker.com/engine/install/) + [Compose](https://docs.docker.com/compose/install/) |
-| ☁️ **gcloud CLI** | [Install](https://cloud.google.com/sdk/docs/install) — used once, in step 2, to mint your key. The setup script waits for you if it isn't installed yet. |
+| ☁️ **gcloud CLI** | [Install](https://cloud.google.com/sdk/docs/install) — used in step 2 to mint your key. The setup script waits for you if it isn't installed yet. |
 | 🔑 **Google Vertex AI service account key** (`credentials.json`) | Created in step 2 below — full walkthrough in the [Vertex AI Setup Guide](docs/VERTEX_AI_SETUP_GUIDE.md) |
 
 No Python. No Node.js. No manual dependency installs.
 
 > 🪟 **On Windows, run the commands in this guide from Git Bash**, not PowerShell or
-> CMD. The setup script is a bash script, and `cp` is not a Windows command. Git Bash
+> CMD. The setup script is a bash script, and later steps use bash syntax. Git Bash
 > ships with [Git for Windows](https://gitforwindows.org/). WSL works too.
 
 ⏱️ **Budget ~15 minutes end to end**, most of it image downloads that run unattended.
@@ -92,9 +92,9 @@ git clone -b main https://github.com/monkscode/Natural-Language-to-Robot-Framewo
 cd Natural-Language-to-Robot-Framework
 ```
 
-> 💳 **Vertex AI needs a billing account.** Google enables the Vertex AI API only on a
-> project linked to a Cloud Billing account — the free trial included (signing up for it
-> creates one, and its credit pays for Vertex AI calls). No billing account? Use a free
+> 💳 **Vertex AI needs a billing account.** Use a Google Cloud project linked to a Cloud
+> Billing account. Signing up for Google Cloud's free trial creates one, but for sign-ups
+> from 16 November 2026 its $300 credit no longer covers Vertex AI. No billing account? Use a free
 > Google AI Studio key instead: skip step 2, in step 3 set `MODEL_PROVIDER=gemini` and
 > `GEMINI_API_KEY` (from https://aistudio.google.com/apikey) in `src/backend/.env`, and
 > in step 4 start with plain `docker compose up -d`.
@@ -124,7 +124,7 @@ It logs you in (`gcloud init`), picks up your project ID automatically, enables 
 > gcloud iam service-accounts keys delete KEY_ID --iam-account="$SA_EMAIL"
 > ```
 >
-> Deleting the key disables it in IAM within minutes. Delete the local `credentials.json` too, then re-run the setup script to mint a replacement. Re-running the script on its own reuses a still-valid key rather than piling up new ones.
+> A deleted key can no longer sign in to Google APIs, and it cannot be restored. Delete the local `credentials.json` too, then re-run the setup script to mint a replacement. Re-running the script on its own reuses a still-valid key rather than piling up new ones.
 
 ### 3. Create the two config files
 
@@ -148,7 +148,7 @@ FRONTEND_IMAGE_TAG=monkscode/nlrf:frontend-latest
 If you do change them, change all four to the **same** suffix — a mixed set is the
 usual cause of odd boot and login errors after an update.
 To run the newest unreleased work instead, clone with `-b develop` and set all four tags to
-`-develop` (built on every push to `develop`; not yet released, may be unstable).
+`-develop` (rebuilt whenever a push to `develop` changes the app; not yet released, may be unstable).
 
 **Database password.** Compose refuses to start without `POSTGRES_PASSWORD` in the
 root `.env`; there is no default, because a test a user pastes and runs can reach the
@@ -210,15 +210,17 @@ everything below is background on what they mean.
   different — see the hardening note at the end of this section.
 
 - **`VERTEXAI_PROJECT`** — the setup script prints this at the end (it is also the `project_id` field inside `credentials.json`).
-- **`VERTEXAI_LOCATION`** — where Vertex AI serves requests. Use `global` (recommended) unless your data must stay in one region: Google routes each global request to a region with capacity, so fewer runs fail with 429, but global gives no data-residency guarantee. Otherwise pick a region that offers `ONLINE_MODEL`, such as `asia-south1` (Mumbai).
+- **`VERTEXAI_LOCATION`** — where Vertex AI serves requests. Use `global` (recommended) unless your data must stay in one region: Google routes each global request to a region with capacity, so fewer runs fail with 429, but global gives no data-residency guarantee. Otherwise pick a region that offers your `ONLINE_MODEL`; Google lists them on its [Vertex AI locations page](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations).
 - **`VERTEXAI_CREDENTIALS`** — already defaults to `credentials.json`; leave it as is. When running in Docker, `docker-compose.vertex.yml` rewrites it to the in-container path automatically.
 
-Everything else has sensible defaults. The internal service URLs and inter-container networking are wired up automatically by Docker Compose — you don't need to touch them.
+Everything else has sensible defaults, with one exception: the **Secrets** page stays off
+until you set `SECRETS_ENCRYPTION_KEY` in this file; the comment above that line gives the
+command that makes one. The internal service URLs and inter-container networking are wired up automatically by Docker Compose — you don't need to touch them.
 
 ### 4. Start everything
 
 ```bash
-docker compose pull                                   # the services (~2–5 min)
+docker compose pull                                   # the services (~1 GB)
 docker pull monkscode/nlrf:test-runner-latest         # the test runner (~0.5 GB)
 docker compose -f docker-compose.yml -f docker-compose.vertex.yml up -d
 ```
@@ -228,7 +230,7 @@ The extra `-f docker-compose.vertex.yml` mounts your `credentials.json` into the
 > 📦 **Why the second `docker pull`?** Your tests execute in a throwaway `test-runner`
 > container that the app launches on demand, so it is deliberately not a Compose
 > service and `docker compose pull` does not fetch it. It is ~0.5 GB compressed
-> (~1.9 GB on disk) and takes about 99 seconds.
+> (~1.8 GB on disk); when we measured it, the download took 99 seconds.
 >
 > Pulling it here is belt-and-braces: the app also fetches it in the background as
 > soon as it starts, so it is normally ready by the time you finish signing up and
@@ -241,7 +243,7 @@ Check that the services are healthy:
 docker compose ps
 ```
 
-> ⏳ The **browser service can take up to ~2 minutes** to report `healthy` on first start (it's initialising Playwright). This is normal — its healthcheck grants a 120s `start_period` for exactly this reason.
+> ⏳ The **browser service's health check allows it up to 2 minutes** on first start (a 120 s `start_period`), so `health: starting` during that time is normal. In our checks it answered within seconds.
 
 Your generated tests and logs live in local folders (`./robot_tests`, `./logs`, `./data`) and the database in the Docker volume `pgdata`; all of them are **preserved** across restarts and `docker compose down`. `docker compose down -v` deletes the volume, and with it every account, test and result. For everyday commands (`up`, `down`, `ps`, `logs`, `pull`), see the [Docker Compose CLI reference](https://docs.docker.com/reference/cli/docker/compose/).
 
@@ -257,16 +259,16 @@ docker exec -it nlrf-fastapi python -m tools.make_admin you@example.com
 It asks for a password and makes that account an active admin (on Git Bash for Windows,
 prefix the command with `winpty`). An address that already signed up with Google and has
 no password is promoted without a prompt; that account signs in with Google. Open
-**[http://localhost:3000](http://localhost:3000)** and sign in; you land on the **Generate**
-page. Every other signup lands on the Access Gate until an admin approves it under
-**Access**. Then:
+**[http://localhost:3000](http://localhost:3000)** and sign in; you land on the **Tests**
+page. Open **Generate** in the sidebar. Every other signup sees "Your access is pending
+approval" until an admin approves it under **Access**. Then:
 
 1. Enter a description:
    ```text
    Navigate to GitHub using url https://github.com/monkscode, and then get the name of the Pinned project
    ```
 2. Click **Generate Test** and watch the agents work — planning, finding the real
-   elements on the live page, then writing the code. Takes about 30–40 seconds. ✨
+   elements on the live page, then writing the code. Usually under a minute. ✨
 3. The generated `.robot` code appears on the right, and it's editable. Click
    **Run Test** to execute it in a clean container.
 4. When it finishes, open **View Report** or **Detailed Log** for the full
@@ -294,7 +296,7 @@ Two rules: put the wait immediately after login, and make sure a navigation to a
 
 <img src="docs/readme/flow.svg" width="100%" alt="How Mark 1 works: seven steps from your request to the report; each machine step is marked AI or plain code">
 
-Mark 1 uses **AI agents combined with deterministic validation**: your plain-English request is broken into precise steps, a live headless browser detects the real page elements, and the agents generate Robot Framework code that is then gated by a deterministic `robot --dryrun` check before it runs in a clean, throwaway Docker container. You get working test code, detailed HTML reports with step-by-step logs, real-time progress, and locators that hold up on dynamic sites.
+Mark 1 uses **AI agents combined with deterministic validation**: your plain-English request is broken into precise steps, a live headless browser detects the real page elements, and the agents generate Robot Framework code that is then gated by a deterministic `robot --dryrun` check before it runs in a clean, throwaway Docker container. You get working test code, detailed HTML reports with step-by-step logs, real-time progress, and locators checked to match exactly one element on the live page.
 
 Want the deep dive? See the [Architecture Documentation](docs/ARCHITECTURE.md).
 
@@ -315,14 +317,15 @@ Library    Collections
 *** Variables ***
 ${browser}    chromium
 ${headless}    True
-${pinned_project_name_locator}    id=880667900
+${url}    https://github.com/monkscode
+${pinned_project_locator}    id=880667900
 
 *** Test Cases ***
-Generated Test Case
+GitHub Profile Test
     New Browser    ${browser}    headless=${headless}
     New Context    viewport={'width': 1920, 'height': 1080}
-    New Page    https://github.com/monkscode
-    ${pinned_project_name}=    Get Text    ${pinned_project_name_locator}
+    New Page    ${url}
+    ${pinned_project_name}=    Get Text    ${pinned_project_locator}
     Close Browser
 ```
 
@@ -355,7 +358,7 @@ Hit a snag? Common symptoms and their fixes are collected in the [Troubleshootin
 
 - 🐳 **[Docker Guide](docs/DOCKER-GUIDE.md)** — run Mark 1 with Docker
 - 🔐 **[Vertex AI Setup Guide](docs/VERTEX_AI_SETUP_GUIDE.md)** — create the service account & `credentials.json`
-- ⚙️ **[Configuration Guide](docs/CONFIGURATION.md)** — every setting explained
+- ⚙️ **[Configuration Guide](docs/CONFIGURATION.md)** — the main settings explained
 - 🏗️ **[Architecture](docs/ARCHITECTURE.md)** — how Mark 1 works under the hood
 - 🐛 **[Troubleshooting](docs/TROUBLESHOOTING.md)** · ❓ **[FAQ](docs/FAQ.md)** · ✅ **[Best Practices](docs/BEST_PRACTICES.md)**
 - 🤝 **[Contributing](CONTRIBUTING.md)**
