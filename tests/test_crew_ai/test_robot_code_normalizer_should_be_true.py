@@ -44,14 +44,10 @@ def test_control_the_base_file_is_rewritten():
 
 
 @pytest.mark.parametrize("condition, names", [
-    ("$delivery_text.strip() == $delivery_text", ["delivery_text"]),
-    ("any(map(str.isdigit, $delivery_text))", ["delivery_text"]),
-    ("[$a, $b, $a, $c, $b] != []", ["a", "b", "c"]),
+    ("'undefined' not in $delivery_text and len($delivery_text.strip()) > 0", ["delivery_text"]),
+    ("any(char.isdigit() for char in $delivery_text)", ["delivery_text"]),
+    ("$a in $b and $a != $c and len($b) > 0", ["a", "b", "c"]),
     ("'x' in $a + $b", ["a", "b"]),
-    ("$count > 0", ["count"]),
-    ("'x' in $text", ["text"]),
-    ("'or' in $text", ["text"]),                              # an operator word inside a string literal is text
-    ("$text.lower() != 'if for and lambda'", ["text"]),
 ])
 def test_names_are_deduplicated_in_first_seen_order(condition, names):
     out = rewrite_should_be_true_messages(_file(f"    Should Be True    {condition}"))
@@ -118,19 +114,20 @@ def test_control_a_name_row_without_a_template_keeps_the_rewrite(name_row):
         "$status\n", "$status    msg='$status' should be true. status: ${status}\n")
 
 
-@pytest.mark.parametrize("condition", [
-    "$ready or $optional",
-    "$a and $b",
-    "$x if $c else $y",
-    "all(v for v in $items)",
-    "(lambda: $x)()",
-    "any(char.isdigit() for char in $delivery_text)",
-    "'undefined' not in $delivery_text and len($delivery_text.strip()) > 0",
+@pytest.mark.parametrize("condition, names", [
+    ("$ready or $optional", ["ready", "optional"]),
+    ("$a and $b", ["a", "b"]),
+    ("$x if $c else $y", ["x", "c", "y"]),
+    ("all(v for v in $items)", ["items"]),
+    ("(lambda: $x)()", ["x"]),
+    ("not ($a < $b < $c)", ["a", "b", "c"]),
 ])
-def test_a_condition_that_may_leave_a_variable_unread_is_left_alone(condition):
-    # Robot resolves the message's `${optional}` before the check runs: a variable the check never reads would fail it
-    raw = _file(f"    Should Be True    {condition}")
-    assert rewrite_should_be_true_messages(raw) == raw
+def test_a_condition_that_can_short_circuit_is_still_rewritten(condition, names):
+    # Robot resolves every bare `$name` before it evaluates, so an undefined `$optional` already fails the check:
+    # naming `${optional}` in the message cannot turn a pass into a fail
+    out = rewrite_should_be_true_messages(_file(f"    Should Be True    {condition}"))
+    values = "; ".join(f"{n}: ${{{n}}}" for n in names)
+    assert out == _file(f"    Should Be True    {condition}    msg='{condition}' should be true. {values}")
 
 
 def test_control_a_check_inside_a_for_body_is_rewritten():
@@ -229,7 +226,7 @@ def test_the_message_is_robots_own_default_text_plus_the_values():
     from src.backend.core.failure_sentences import failure_category, failure_sentence
 
     value = "Delivery: Arrives by undefined"
-    for condition in (_COND, "$a == $b", "len($a) == len($b)"):
+    for condition in (_COND, "$a == $b", "len($a) == 20 and $b"):
         out = rewrite_should_be_true_messages(_file(f"    Should Be True    {condition}"))
         cell = next(line for line in out.split("\n") if "msg=" in line).split("    msg=", 1)[1]
         shown = cell.replace("${delivery_text}", value).replace("${a}", "x").replace("${b}", "y")
