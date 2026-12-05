@@ -841,10 +841,12 @@ class TestExtractAndNormalize:
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_empty_loop_checks", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("rewrite_should_be_true_messages", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_secret_fills", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
     ], ids=["select read rewrite raises", "typed value rewrite raises", "text check rewrite raises",
-            "empty loop rewrite raises", "secret fill rewrite raises"])
+            "empty loop rewrite raises", "should-be-true message rewrite raises", "secret fill rewrite raises"])
     def test_a_read_rewrite_that_raises_leaves_the_code_to_the_rest_of_cleanup(
             self, caplog, failing, raw, still_rewritten):
         with (patch.object(ds, failing, side_effect=RuntimeError("unexpected")),
@@ -878,6 +880,15 @@ class TestExtractAndNormalize:
         assert "    Fill Text    id=user-name    standard_user\n" in out
         assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out)) == out
 
+    def test_a_failed_should_be_true_check_shows_the_value_it_checked_on_every_round(self):
+        raw = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n"
+               "    ${delivery_text}=    Get Text    id=delivery\n"
+               "    Should Be True    'undefined' not in $delivery_text")
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw=raw))
+        assert ("    Should Be True    'undefined' not in $delivery_text    "
+                "msg=''undefined' not in $delivery_text' should be true. delivery_text: ${delivery_text}") in out
+        assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out)) == out
+
     def test_the_secret_rewrite_runs_last_in_the_chain(self):
         calls = []
 
@@ -885,7 +896,7 @@ class TestExtractAndNormalize:
             return lambda code: calls.append(name) or code
 
         names = ("rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
-                 "rewrite_empty_loop_checks", "rewrite_secret_fills")
+                 "rewrite_empty_loop_checks", "rewrite_should_be_true_messages", "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
             ds.extract_and_normalize_robot_code(self._task_output(raw=self._SECRET_RAW))
         assert calls == list(names)
@@ -1001,6 +1012,95 @@ class TestChangeWaitsOnRepair:
         assert out["dryrun_status"] == "failed"
         assert mock_rc.dryrun.call_count == 1
         assert out["code"] == inserted
+
+
+class TestRecordedChoiceSelectAllSurvivesTheChain:
+    """A typed recorded dropdown choice: the select-all key line survives the shared cleanup and the change-wait
+    insert unchanged and in place, and the insert decides exactly what it decided without that line."""
+
+    _HEAD = (
+        "*** Settings ***\nLibrary    Browser\n\n"
+        "*** Variables ***\n"
+        "${ship_locator}    css=#ship\n"
+        '${option_locator}    role=option[name="Germany"]\n'
+        "${summary_locator}    id=summary\n\n"
+        "*** Test Cases ***\nGenerated Test\n"
+        "    New Browser    chromium    headless=True\n"
+        "    New Page    https://example.com\n"
+        "    Click    ${ship_locator}\n"
+    )
+    _KEY = "    Keyboard Key    press    ControlOrMeta+A\n"
+    _TYPE = "    Keyboard Input    insertText    Germany\n"
+    _TAIL = "    Click    ${option_locator}\n    ${summary}=    Get Text    ${summary_locator}\n    Close Browser\n"
+    # bs marks the read as changed by the choose step, whose locator is the opener
+    _WAITS = ({"read_locator": "id=summary", "action_locator": "css=#ship"},)
+    _REFUSED = "(signal: change-wait-refused)"
+
+    def _chain(self, raw, caplog):
+        from src.backend.crew_ai.robot_code_normalizer import insert_change_waits
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            normalized = ds.extract_and_normalize_robot_code(MagicMock(pydantic=None, json_dict=None, raw=raw))
+            final = insert_change_waits(normalized, self._WAITS)
+        return normalized, final, sum(self._REFUSED in r.getMessage() for r in caplog.records)
+
+    def test_the_key_line_survives_in_place_and_the_insert_outcome_is_unchanged(self, caplog):
+        normalized, final, refused = self._chain(self._HEAD + self._KEY + self._TYPE + self._TAIL, caplog)
+        in_order = "    Click    ${ship_locator}\n" + self._KEY + self._TYPE + "    Click    ${option_locator}\n"
+        assert in_order in normalized and in_order in final
+        assert final == normalized and refused == 1  # no pair, the file is refused
+        # without the key line (the code before it existed): the same refusal, the same file minus that line
+        before_normalized, before_final, before_refused = self._chain(self._HEAD + self._TYPE + self._TAIL, caplog)
+        assert before_final == before_normalized and before_refused == 1
+        assert final.replace(self._KEY, "", 1) == before_final
+
+    def test_control_an_untyped_choice_does_get_the_pair(self, caplog):
+        normalized, final, refused = self._chain(self._HEAD + self._TAIL, caplog)
+        assert final != normalized and refused == 0
+        assert "    ${summary_locator_before}=    Run Keyword And Ignore Error    Get Text    ${summary_locator}" in final
+
+
+class TestOptionCellsOnRepair:
+    """Task 6: a repaired test that lost a recorded option locator logs one WARNING; the code is untouched."""
+
+    _CELL = 'role=option[name="Germany"]'
+    _MSG = "recorded dropdown option locator missing from the assembled test: " + _CELL
+
+    def _gate(self, repaired, **kwargs):
+        s = MagicMock()
+        s.DRYRUN_ENABLED = True
+        s.MAX_DRYRUN_FIXES = 2
+        s.DRYRUN_TIMEOUT = 120
+        with patch.object(ds, "settings", s), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code",
+                          return_value=(MagicMock(), {"llm_calls": 1, "cost": 0.001}, {})), \
+             patch.object(ds, "extract_and_normalize_robot_code", return_value=repaired):
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = [
+                {"passed": False, "errors": "bad kw", "exit_code": 1},
+                {"passed": True, "errors": "", "exit_code": 0},
+            ]
+            return ds.validate_and_repair("rid", _CW_BASE.replace("Click", "Cilck"),
+                                          "gemini", "m", None, **kwargs)
+
+    def test_a_repair_that_lost_the_cell_logs_one_warning_and_returns_the_same_code(self, caplog):
+        with caplog.at_level("WARNING"):
+            out = self._gate(_CW_BASE, option_cells=(self._CELL,))
+        assert [r.getMessage() for r in caplog.records].count(self._MSG) == 1
+        assert out["code"] == _CW_BASE
+        # control: no cells, no line, same code
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            plain = self._gate(_CW_BASE)
+        assert self._MSG not in [r.getMessage() for r in caplog.records]
+        assert plain["code"] == out["code"]
+
+    def test_a_repair_that_kept_the_cell_logs_nothing(self, caplog):
+        kept = _CW_BASE + "    Click    " + self._CELL + "\n"  # a comment would not count (Task 4)
+        with caplog.at_level("WARNING"):
+            self._gate(kept, option_cells=(self._CELL,))
+        assert self._MSG not in [r.getMessage() for r in caplog.records]
 
 
 class TestRepairLlmIsHandedTheTestWithoutThePair:
@@ -1317,3 +1417,41 @@ class TestRepairLlmIsHandedThePlaceholderNotTheEnvName:
     def test_code_without_an_env_name_is_handed_over_unchanged(self):
         _, _, mock_repair = self._run(self._PLACEHOLDER, self._PLACEHOLDER + "\n", [self._FAIL, self._PASS])
         assert mock_repair.call_args.args[1] == self._PLACEHOLDER
+
+
+def _dryrun_container_config(tmp_path, robot_code):
+    captured = {}
+    client = MagicMock()
+
+    def _capture(**kw):
+        captured.update(kw)
+        raise _Captured()
+    client.containers.run.side_effect = _capture
+    store = MagicMock()
+    store.run_dir.return_value = tmp_path / "r1"
+    with patch.object(ds, "get_artifact_store", return_value=store), \
+         patch.object(ds, "resolve_host_robot_tests_dir", return_value=str(tmp_path)), \
+         patch.object(ds, "normalize_docker_mount_source", side_effect=lambda p: p), \
+         patch.object(ds, "_force_remove_stale_container"):
+        try:
+            ds.run_dryrun_in_container(client, "r1", robot_code)
+        except _Captured:
+            pass
+    return captured
+
+
+def test_dryrun_container_gets_a_placeholder_env_for_each_secret_the_code_names(tmp_path):
+    """Robot resolves %{NAME} in a *** Variables *** row at suite start; the dryrun never reads the store."""
+    code = ("*** Variables ***\n${u}    %{NLRF_SECRET_PW}\n*** Test Cases ***\nT\n"
+            "    Fill Secret    id=p    %NLRF_SECRET_TOKEN\n    Log    %{NLRF_SECRET_PW}\n")
+    cfg = _dryrun_container_config(tmp_path, code)
+    assert cfg["environment"] == {
+        "NLRF_SECRET_PW": ds._DRYRUN_SECRET_PLACEHOLDER,
+        "NLRF_SECRET_TOKEN": ds._DRYRUN_SECRET_PLACEHOLDER,
+    }
+    assert ds._DRYRUN_SECRET_PLACEHOLDER.startswith("nlrf-dryrun-")
+
+
+def test_dryrun_container_has_no_environment_key_when_the_code_names_no_secret(tmp_path):
+    cfg = _dryrun_container_config(tmp_path, "*** Test Cases ***\nT\n    Log    x\n")
+    assert "environment" not in cfg

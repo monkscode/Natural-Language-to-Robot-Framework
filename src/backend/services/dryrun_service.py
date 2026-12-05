@@ -43,6 +43,7 @@ import xml.etree.ElementTree as ET
 import docker
 import requests as _requests
 
+from src.backend.auth.secrets import secret_names_in_code
 from src.backend.core.config import settings
 from src.backend.core.workflow_metrics import calculate_crewai_cost
 from src.backend.crew_ai.robot_code_normalizer import (
@@ -52,9 +53,11 @@ from src.backend.crew_ai.robot_code_normalizer import (
     normalize_robot_code,
     remove_change_waits,
     restore_secret_placeholders,
+    warn_missing_option_locators,
     rewrite_empty_loop_checks,
     rewrite_secret_fills,
     rewrite_select_text_reads,
+    rewrite_should_be_true_messages,
     rewrite_text_checks_whole_word,
     rewrite_typed_value_reads,
     rewrite_visibility_checks_to_wait,
@@ -80,6 +83,10 @@ _USAGE_KEYS = ("llm_calls", "cost", "tokens", "prompt_tokens", "completion_token
 # bloat the LLM request. RF dryrun errors are short ("Did you mean: Browser.Click").
 _MAX_ERROR_TEXT_CHARS = 4000
 
+# Robot resolves `%{NLRF_SECRET_X}` in a *** Variables *** row at suite start, so the dryrun needs the
+# variable set; it never reads the secret store, only this fixed filler.
+_DRYRUN_SECRET_PLACEHOLDER = "nlrf-dryrun-placeholder"
+
 
 # ---------------------------------------------------------------------------
 # Shared code extraction + normalization (main path AND repair path)
@@ -95,10 +102,10 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
       Strategy 1 — output.pydantic.code (AssemblyOutput)
       Strategy 2 — output.json_dict['code']
       Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
-      then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
+      a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → trailing-empty-line strip → trailing-JSON-artifact strip →
             rewrite_visibility_checks_to_wait → link_secret_fields → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_empty_loop_checks → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -128,6 +135,10 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
         except (json.JSONDecodeError, TypeError):
             robot_code = raw_output
             logger.info("✅ Using raw output as robot code (not JSON)")
+
+    # {"code": null} (or any non-string) is left when crewai keeps an answer its Converter could not fix.
+    if not isinstance(robot_code, str):
+        raise ValueError("Assembler output contained no code")
 
     # Normalize escaped newlines/tabs to actual characters (LLMs emit literal \n),
     # only when the code holds no real newline (edge whitespace does not count): in a
@@ -206,14 +217,17 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # Then a text check on a Get Text read becomes a whole-word, any-letter-case
     # Should Match Regexp — after the select rewrite, which must see the
     # select's Should Contain first.
-    # Last, the empty-loop guard: a positive check inside a FOR over a Get Elements
-    # list gets one Should Not Be Empty line. It runs last so that, on generation,
+    # Then the empty-loop guard: a positive check inside a FOR over a Get Elements
+    # list gets one Should Not Be Empty line. It runs after those so that, on generation,
     # the rewrites above see the code exactly as they did before it existed.
     # Same place as the visibility rewrite, for the same reason: every repair
-    # round passes through here too. All five are optional and skip-only, so one
-    # that raises costs only its own rewrite, never the generation.
+    # round passes through here too. After the empty-loop guard, a `Should Be True` on a bare
+    # `$name` gets a `msg=` cell that shows the value it checked (Robot shows none for `$name`).
+    # All of them are optional and skip-only, so one that raises costs only its own rewrite,
+    # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
-    # (#131), after every rewrite above has seen the placeholder form it reads.
+    # (#131) and every other `{{NAME}}` becomes `%{NLRF_SECRET_NAME}`, after every rewrite
+    # above has seen the placeholder form it reads.
     # The very first: the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
     for name, rewrite in (("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
@@ -221,6 +235,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
                           ("rewrite_typed_value_reads", rewrite_typed_value_reads),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
+                          ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:
             robot_code = rewrite(robot_code)
@@ -412,6 +427,10 @@ def run_dryrun_in_container(client, run_id: str, robot_code: str) -> dict:
         "security_opt": ["no-new-privileges:true"],
     }
 
+    secret_names = secret_names_in_code(robot_code)
+    if secret_names:
+        container_config["environment"] = {f"NLRF_SECRET_{name}": _DRYRUN_SECRET_PLACEHOLDER for name in secret_names}
+
     _force_remove_stale_container(client, container_name)
 
     container = None
@@ -528,8 +547,8 @@ def repair_robot_code(run_id, robot_code, dryrun_errors, model_provider,
         output_log_file=None,  # §8.5 — keep repair noise out of logs/crewai.log
         embedder=None,
         # No step_callback/task_callback and NOT registered in progress_events:
-        # a single-agent sequential crew gets no delegation tools (crewai 1.8.1
-        # crew.py:1310 requires len(agents) > 1), and its fix_task.id routes
+        # a single-agent sequential crew gets no delegation tools (crewai 1.15.44
+        # crew.py:1861 requires len(agents) > 1), and its fix_task.id routes
         # nowhere in progress_events, so its bus events are safely dropped (§8.5).
     )
 
@@ -579,8 +598,11 @@ def _push_progress(progress_queue, message: str, progress: int | None = None) ->
 
 
 def validate_and_repair(run_id, robot_code, model_provider, model_name, progress_queue,
-                        change_waits=None, secret_fields=()) -> dict:
+                        change_waits=None, secret_fields=(), option_cells=()) -> dict:
     """Soft dryrun gate + bounded Assembler repair loop (generation path only).
+
+    `option_cells` (`RunCrewResult.option_cells`, Task 6): every repaired test is checked for them
+    right after `insert_change_waits`; a lost one logs a WARNING and the code is never changed.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166) goes to every repair's extraction, so a repair
     that guesses a secret's value again is typed as the secret again.
@@ -690,8 +712,9 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     # The repair LLM is handed the test WITHOUT the two change-wait
                     # lines (it would edit, copy or "fix" them); the pair goes back
                     # below. Only when marks exist: no marks, no pair of ours.
-                    # It also sees `{{NAME}}`, never the `%NLRF_SECRET_NAME` env name (#131);
-                    # the rewrite in extract_and_normalize_robot_code puts it back.
+                    # Typed secrets reach it as `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere
+                    # (check lines, Variables rows, locators) it sees as is. Only names, never values (#131);
+                    # the rewrite in extract_and_normalize_robot_code puts the typing form back.
                     task_output, attempt_usage, attempt_guardrails = repair_robot_code(
                         run_id,
                         restore_secret_placeholders(remove_change_waits(code) if change_waits else code),
@@ -704,6 +727,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                         guardrail_attempts[_name] = guardrail_attempts.get(_name, 0) + _count
                     new_code = extract_and_normalize_robot_code(task_output, secret_fields)
                     new_code = insert_change_waits(new_code, change_waits)
+                    warn_missing_option_locators(new_code, option_cells)
                 except Exception as e:
                     # §8.3 — repair fault isolation: degrade with current code,
                     # never propagate to the outer handler.

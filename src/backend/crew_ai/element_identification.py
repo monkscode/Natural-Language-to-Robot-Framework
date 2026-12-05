@@ -624,9 +624,16 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
 def _entry_found(entry: dict[str, Any] | None) -> bool:
     """The single definition of "this element was found": the service said so
     AND handed over a usable locator. merge_locators and the stage summary
-    both use it, so the SSE counts can never disagree with the merged steps.
+    both use it, so the SSE counts can never disagree with the merged steps (identify_elements
+    also takes off the check_after_choice elements, whose check step merges as a placeholder).
     """
     return bool(entry and entry.get("found") and entry.get("best_locator"))
+
+
+def _read_is_placeholder(entry: dict[str, Any]) -> bool:
+    """bs sent a read_locator key with no usable value: no locator could be proven for reading
+    the value after the pick, so a read after the pick has none. merge_locators and not_found_entries share this."""
+    return "read_locator" in entry and not entry["read_locator"]
 
 
 def merge_locators(
@@ -641,6 +648,7 @@ def merge_locators(
     placeholder path. Non-locator steps pass through untouched (no found key).
     """
     merged: list[dict[str, Any]] = []
+    roles = _choice_roles(steps, step_element_ids)
     for index, raw_step in enumerate(steps):
         step = _as_dict(raw_step)
         # Only PlannedStep fields feed the models below. The normal path is
@@ -663,15 +671,46 @@ def merge_locators(
             )
             continue
 
-        merged.append(_identified_from_entry(plan_fields, entry))
+        role = roles.get(index)
+        if role == "read" and "read_locator" in entry:
+            if _read_is_placeholder(entry):
+                merged.append(
+                    IdentifiedElement(**plan_fields, found=False).model_dump(exclude_none=True)
+                )
+                continue
+            # all_locators would still hold the opener's old-text candidates: drop them.
+            entry = {**entry, "best_locator": entry["read_locator"], "all_locators": []}
+        merged.append(_identified_from_entry(plan_fields, entry, carry_option=role == "choose"))
     return merged
 
 
+def _choice_roles(steps: list[Any], step_element_ids: dict[int, str]) -> dict[int, str]:
+    """{step index: "choose" | "read"} for the steps the dropdown record tier touches.
+
+    "choose" = the FIRST select-action step of an element (bs recorded that step's value);
+    "read" = a locate-only step of the same element AFTER it. Every other step keeps today's path.
+    """
+    chosen: set[str] = set()
+    roles: dict[int, str] = {}
+    for index, raw_step in enumerate(steps):
+        element_id = step_element_ids.get(index)
+        if element_id is None:
+            continue
+        action = action_for_keyword(_as_dict(raw_step).get("keyword"))
+        if action == "select" and element_id not in chosen:
+            chosen.add(element_id)
+            roles[index] = "choose"
+        elif action == "get_text" and element_id in chosen:
+            roles[index] = "read"
+    return roles
+
+
 def _identified_from_entry(
-    plan_fields: dict[str, Any], entry: dict[str, Any]
+    plan_fields: dict[str, Any], entry: dict[str, Any], carry_option: bool = False
 ) -> dict[str, Any]:
     """Full-contract IdentifiedElement dump for a found mapping entry."""
     info = entry.get("element_info") or {}
+    option_locator = (entry.get("option_locator") or None) if carry_option else None
     identified = IdentifiedElement(
         **plan_fields,
         locator=entry.get("best_locator"),
@@ -694,8 +733,81 @@ def _identified_from_entry(
         visibility_filtered=entry.get("visibility_filtered") or None,
         row_anchored=entry.get("row_anchored") or None,
         row_anchor_ambiguous=entry.get("row_anchor_ambiguous") or None,
+        option_locator=option_locator,
+        option_typed=entry.get("option_typed") if option_locator else None,
     )
     return identified.model_dump(exclude_none=True)
+
+
+_ROBOT_VARIABLE_OPENER = re.compile(r"([$@&%])\{")
+_NOT_EXPANDED = ("element_type", "dropdown_framework", "select_id", "option_locator", "option_typed")
+# Plain clicks only: a checkbox or key step on the opener does not open its list.
+_PLAIN_CLICKS = frozenset({"click", "click element", "click button", "click link"})
+
+
+def robot_cell(text: str, typed: bool = False) -> str:
+    """`text` as one Robot cell, so the assembler copies it and Robot reads it back unchanged (design 4.5).
+
+    Every `\\` is doubled and `${ @{ &{ %{` get a backslash. A locator (typed=False) starting `#` or `.` gets
+    `css=` (else Robot reads a comment). A typed value (typed=True) gets, instead, a leading `#` -> `\\#` and its
+    first `=` -> `\\=` (`Keyboard Input` has `delay` / `input` arguments: "delay=5" became a named one).
+    Robot splits a cell on 2+ spaces or a tab, so a run of spaces keeps one and gets `${SPACE}` per extra one
+    (a `[` after it gets `\\`), and a tab / newline / carriage return becomes `\\t` / `\\n` / `\\r`.
+    """
+    if not typed and text[:1] in ("#", "."):
+        text = "css=" + text
+    text = _ROBOT_VARIABLE_OPENER.sub(r"\\\1{", text.replace("\\", "\\\\"))
+    if typed:
+        text = re.sub(r"^#", r"\\#", text).replace("=", "\\=", 1)
+    text = re.sub(" {2,}", lambda run: " " + "${SPACE}" * (len(run.group()) - 1), text)
+    # `${SPACE}[USD]` is an item access of ${SPACE}.
+    text = text.replace("${SPACE}[", "${SPACE}\\[")
+    return text.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+
+_RF_SELECT_PREFIXES = frozenset({"label", "value", "text", "index"})
+
+
+def _as_typed_by_bs(value: str) -> str:
+    """The value as browser-service typed it: its RF strategy prefix (label/value/text/index) dropped and
+    its spaces collapsed (bs `_strip_rf_select_prefix` + `" ".join(value.split())`; keep the two in step)."""
+    parts = value.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in _RF_SELECT_PREFIXES:
+        value = parts[1]
+    return " ".join(value.split())
+
+
+def expand_recorded_choices(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Turn each choose step bs recorded an option for into plain clicks, so no dropdown template fires.
+
+    `Click <opener>`, then `Keyboard Key press ControlOrMeta+A` and `Keyboard Input insertText <value>` when bs
+    typed to reveal the option, then `Click <option>`; the option and the value are handed over already escaped
+    (robot_cell). Any other step passes through. Returns the steps and the escaped option locators (a later
+    check looks for them in the code).
+    """
+    expanded: list[dict[str, Any]] = []
+    option_cells: list[str] = []
+    for step in steps:
+        option, opener = step.get("option_locator"), step.get("locator")
+        if not option or not opener:
+            expanded.append(step)
+            continue
+        cell = robot_cell(option)
+        option_cells.append(cell)
+        shared = {k: v for k, v in step.items() if k in PlannedStep.model_fields and k not in ("keyword", "value")}
+        plain = {**shared, "found": True}
+        prev = expanded[-1] if expanded else {}
+        # A planned Click on this opener just before: a second one would close a toggling widget again.
+        if not (_normalize_keyword(prev.get("keyword")) in _PLAIN_CLICKS and prev.get("found")
+                and prev.get("locator") == opener):
+            expanded.append({**{k: v for k, v in step.items() if k not in _NOT_EXPANDED and k != "value"}, "keyword": "Click"})
+        if step.get("option_typed"):
+            # bs selects all before typing so the value replaces the box's text; insertText alone appends
+            expanded.append({**plain, "keyword": "Keyboard Key", "value": "press    ControlOrMeta+A"})
+            expanded.append({**plain, "keyword": "Keyboard Input",
+                             "value": "insertText    " + robot_cell(_as_typed_by_bs(str(step.get("value") or "")), typed=True)})
+        expanded.append({**plain, "keyword": "Click", "locator": cell})
+    return expanded, option_cells
 
 
 # ---------------------------------------------------------------------------
@@ -748,23 +860,99 @@ def _secret_values(elements: list[dict[str, Any]]) -> dict[str, str]:
     return dict(stored)
 
 
-def _swap_values_back(node: Any, name_of_value: dict[str, str]) -> Any:
-    """`node` with every stored value, in every string at any depth (dict keys too), replaced by
-    its `{{NAME}}`; longest value first, in ONE pass, so nothing is half-swapped or swapped twice."""
-    if not name_of_value:
-        return node
-    pattern = re.compile("|".join(re.escape(v) for v in sorted(name_of_value, key=len, reverse=True)))
+_QUOTED = re.compile(r'"[^"]*"|\'[^\']*\'')
 
-    def swap(item: Any) -> Any:
-        if isinstance(item, str):
-            return pattern.sub(lambda m: name_of_value[m.group(0)], item)
-        if isinstance(item, dict):
-            return {swap(k): swap(v) for k, v in item.items()}
-        if isinstance(item, (list, tuple)):
-            return type(item)(swap(v) for v in item)
-        return item
 
-    return swap(node)
+def _swap_text(text: str, kind: str, name_of_value: dict[str, str]) -> str:
+    """`text` with each stored value, longest first and in ONE pass, written as `%{NLRF_SECRET_NAME}`.
+    kind "locator": the value as a whole word (no letter, digit or `_` beside it, case-sensitive) inside a
+    quoted part, or the entire text after `id=` / `text=` / `css=#` / `#`. kind "words": a whole word
+    anywhere (a description, never code). kind "token": a whole space-separated token (a class, an id)."""
+    alt = "|".join(re.escape(v) for v in sorted(name_of_value, key=len, reverse=True))
+
+    def ref(match: re.Match[str]) -> str:
+        return "%{NLRF_SECRET_" + name_of_value[match.group(0)][2:-2] + "}"
+
+    word = re.compile(rf"(?<!\w)(?:{alt})(?!\w)")
+    if kind == "token":
+        return re.sub(rf"(?<!\S)(?:{alt})(?!\S)", ref, text)
+    if kind == "words":
+        return word.sub(ref, text)
+    whole = re.fullmatch(rf"(id=|text=|css=#|#)({alt})", text)
+    if whole:
+        return whole.group(1) + ref(re.match(alt, whole.group(2)))
+    return _QUOTED.sub(lambda quoted: word.sub(ref, quoted.group(0)), text)
+
+
+def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
+    """A copy of one found entry with the fields browser-service may echo a typed value into swapped
+    (`_swap_values_back`); keys and every other field, bs vocabulary included, stay as sent."""
+    out = dict(entry)
+
+    def swap(container: dict[str, Any], key: str, kind: str) -> None:
+        if isinstance(container.get(key), str):
+            container[key] = _swap_text(container[key], kind, name_of_value)
+
+    swap(out, "best_locator", "locator")
+    swap(out, "select_id", "token")
+    if isinstance(out.get("element_info"), dict):
+        out["element_info"] = dict(out["element_info"])
+        swap(out["element_info"], "className", "token")
+        swap(out["element_info"], "parentClassName", "token")
+    if isinstance(out.get("all_locators"), list):
+        out["all_locators"] = [dict(item) if isinstance(item, dict) else item for item in out["all_locators"]]
+        for item in out["all_locators"]:
+            if isinstance(item, dict):
+                swap(item, "locator", "locator")
+                swap(item, "strategy", "words")
+    return out
+
+
+def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
+    """`entry` without a recorded option / read locator holding any stored value, the element's own included
+    (option_typed goes with option_locator). A reference inside an option locator would be escaped by robot_cell
+    and break, and a read locator that names a stored value reads text holding it, so neither is swapped:
+    option_locator is dropped (no expansion); read_locator is set to "", so
+    `_read_is_placeholder` reports the read as not found instead of reusing the opener's pre-pick locator.
+    Unchanged: the same dict."""
+    drop = [key for key in ("option_locator", "read_locator")
+            if isinstance(entry.get(key), str) and _swap_text(entry[key], "locator", name_of_value) != entry[key]]
+    if "option_locator" in drop:
+        drop.append("option_typed")
+    out = {k: v for k, v in entry.items() if k not in drop} if drop else entry
+    if "read_locator" in drop:
+        out["read_locator"] = ""
+    return out
+
+
+def _swap_values_back(
+    response: dict[str, Any], name_of_value: dict[str, str], elements: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """`response` with the stored values browser-service echoed into a FOUND entry's locators, strategy
+    text, classes and select id written as `%{NLRF_SECRET_NAME}` (whole word only; see `_swap_text`).
+    Never dict keys, bs vocabulary (status, element_type, ...), not-found entries, or the element that
+    types that NAME (plan value exactly `{{NAME}}`; `link_secret_fields` owns its field). A recorded option /
+    read locator holding any stored value, that element's own included, is dropped / emptied (`_drop_recorded_secrets`).
+    Entries that change are copies; every other top-level key stays as sent."""
+    mapping = response.get("locator_mapping")
+    if not name_of_value or not isinstance(mapping, dict):
+        return response
+    typed: dict[str, set[str]] = {}
+    for element in elements:
+        value = element.get("value")
+        match = _SECRET_VALUE_RE.fullmatch(value) if isinstance(value, str) else None
+        if match:
+            typed.setdefault(element.get("id"), set()).add("{{" + match.group(1).upper() + "}}")
+    swapped = {}
+    for element_id, entry in mapping.items():
+        if isinstance(entry, dict) and entry.get("found"):
+            entry = _drop_recorded_secrets(entry, name_of_value)
+            own = typed.get(element_id, ())
+            others = {v: ref for v, ref in name_of_value.items() if ref not in own}
+            if others:
+                entry = _swap_entry(entry, others)
+        swapped[element_id] = entry
+    return {**response, "locator_mapping": swapped}
 
 
 def secret_fields(merged: list[dict[str, Any]]) -> tuple[tuple[str, str | None], ...]:
@@ -809,12 +997,15 @@ def _fetch_locator_mapping(
                 "found:false placeholder path (no retry by design)"
             )
         response = {}
-    response = _swap_values_back(response, name_of_value)
+    response = _swap_values_back(response, name_of_value, elements)
     if response.get("status") != "success":
+        # status is not swapped, so a value in it is masked here: a str BEFORE repr (repr escapes a `'` the mask has no form for)
+        status = response.get("status")
+        shown = repr(mask_values(status, name_of_value)) if isinstance(status, str) else mask_values(repr(status), name_of_value)
         logger.warning(
-            "batch_browser_automation returned status=%r — steps fall back "
+            "batch_browser_automation returned status=%s — steps fall back "
             "to the found:false placeholder path (no retry by design)",
-            response.get("status"),
+            shown,
         )
     return response.get("locator_mapping") or {}
 
@@ -928,7 +1119,10 @@ def _stage_summary_message(found: int, total: int) -> str:
 
 
 def _not_found_cause(entry: dict[str, Any]) -> str:
-    """bs refused the call because it named no element (evidence "none"): nothing was checked."""
+    """Why bs found nothing: it named no element (evidence "none"), the record tier refused the
+    option (missing or disabled), or plainly not found."""
+    if entry.get("record_tier"):
+        return "option_refused"
     return "nothing_checked" if entry.get("evidence") == "none" else "not_found"
 
 
@@ -947,6 +1141,7 @@ def not_found_entries(
     """
     entries: list[dict[str, Any]] = []
     listed: set[str] = set()
+    roles = _choice_roles(steps, step_element_ids)
     for index, raw_step in enumerate(steps):
         step = _as_dict(raw_step)
         if not step_needs_locator(step):
@@ -965,6 +1160,8 @@ def not_found_entries(
             cause = "not_checked"
         elif not _entry_found(locator_mapping[element_id]):
             cause = _not_found_cause(locator_mapping[element_id])
+        elif roles.get(index) == "read" and _read_is_placeholder(locator_mapping[element_id]):
+            cause = "check_after_choice"  # merge_locators made this read a placeholder
         else:
             continue
         listed.add(element_id)
@@ -1010,6 +1207,30 @@ def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
                 f"{quoted(group)} — not found: the browser AI could not point at them on the page, "
                 "so nothing was checked and the test has no working locator for them. If the "
                 "elements are on the page, describe them more specifically and generate again.")
+    if group := of("option_refused"):
+        if len(group) == 1:
+            lines.append(
+                f"{quoted(group)} — the option you asked for was not shown in the list the "
+                "dropdown opened, or it is greyed out and cannot be picked, so the test has no "
+                "working step for it and will most likely fail there. Check the option in your "
+                "description and generate again.")
+        else:
+            lines.append(
+                f"{quoted(group)} — the options you asked for were not shown in the lists the "
+                "dropdowns opened, or they are greyed out and cannot be picked, so the test has no "
+                "working step for them and will most likely fail there. Check the options in your "
+                "description and generate again.")
+    if group := of("check_after_choice"):
+        if len(group) == 1:
+            lines.append(
+                f"{quoted(group)} — the option was picked, but no locator could be proven for reading "
+                "the value after the pick, so that check has no working locator and will most likely "
+                "fail. Describe where the chosen value is shown and generate again.")
+        else:
+            lines.append(
+                f"{quoted(group)} — the options were picked, but no locator could be proven for reading "
+                "the values after the picks, so those checks have no working locator and will most "
+                "likely fail. Describe where the chosen values are shown and generate again.")
     if group := of("not_checked"):
         pronoun = "it" if len(group) == 1 else "them"
         lines.append(
@@ -1095,16 +1316,18 @@ def identify_elements(
             len(elements),
         )
 
-    # Same criterion merge_locators applies (_entry_found) — the reported
-    # counts always match what the Assembler will actually see.
-    found = sum(1 for e in elements if _entry_found(locator_mapping.get(e["id"])))
+    # Kept beside the steps like change_waits: the assembler never sees it. A locator
+    # step that names no element has no element, so it is added to the count here.
+    not_found = not_found_entries(dict_steps, step_element_ids, locator_mapping, url)
+    # Same criterion merge_locators applies (_entry_found) — the reported counts always match
+    # what the Assembler will actually see. An element whose check after the pick became a
+    # placeholder (check_after_choice) is listed as not found, so it is not counted found.
+    found = sum(1 for e in elements if _entry_found(locator_mapping.get(e["id"]))) - sum(
+        1 for e in not_found if e["cause"] == "check_after_choice")
     if elements and url:
         notify(55, f"📍 Found {found} of {len(elements)} elements on the page")
 
     merged = merge_locators(dict_steps, step_element_ids, locator_mapping)
-    # Kept beside the steps like change_waits: the assembler never sees it. A locator
-    # step that names no element has no element, so it is added to the count here.
-    not_found = not_found_entries(dict_steps, step_element_ids, locator_mapping, url)
     no_description = sum(1 for e in not_found if e["cause"] == "no_description")
     # Progress still reaches 60 either way (forward-only ladder) — only the
     # completion text differs on partial/failed identification.
@@ -1118,8 +1341,13 @@ def identify_elements(
         logger.warning("change-wait marks skipped — test generated without them", exc_info=True)
         change_waits = []
 
+    # LAST: everything above pairs steps with plan indices. Task 6 checks `option_cells` in the code.
+    secrets = secret_fields(merged)
+    expanded, option_cells = expand_recorded_choices(merged)
+
     return {
-        "steps": merged,
+        "steps": expanded,
+        "option_cells": option_cells,
         "summary": {
             "total_elements": len(elements),
             "found": found,
@@ -1127,5 +1355,5 @@ def identify_elements(
         },
         "change_waits": change_waits,
         "not_found": not_found,
-        "secret_fields": secret_fields(merged),
+        "secret_fields": secrets,
     }

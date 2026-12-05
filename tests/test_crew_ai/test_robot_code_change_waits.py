@@ -1603,3 +1603,84 @@ class TestNeverRaises:
         assert warnings[0].exc_info is not None
         # control: without the bug the pair is removed
         assert remove_change_waits(_BASE_INSERTED) == _BASE
+
+
+# ---------------------------------------------------------------------------
+# Task 6: a recorded dropdown option locator must survive assembly
+# ---------------------------------------------------------------------------
+
+_OPTION_CELL = 'role=option[name="Germany"]'
+_OPTION_CODE = (
+    "*** Variables ***\n"
+    f"${{option_locator}}    {_OPTION_CELL}\n"
+    "\n"
+    "*** Test Cases ***\n"
+    "Generated Test\n"
+    "    Click    ${option_locator}\n"
+)
+
+
+class TestMissingOptionLocators:
+    def test_a_cell_in_a_variables_line_is_not_missing(self):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        assert missing_option_locators(_OPTION_CODE, [_OPTION_CELL]) == []
+
+    def test_a_cell_absent_from_the_code_is_missing(self):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        mangled = _OPTION_CODE.replace('"Germany"', "'Germany'")  # control: the cell is in the unmangled file
+        assert missing_option_locators(mangled, [_OPTION_CELL]) == [_OPTION_CELL]
+
+    def test_only_the_absent_cells_are_returned_in_order(self):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        gone = 'role=option[name="France"]'
+        assert missing_option_locators(_OPTION_CODE, [gone, _OPTION_CELL]) == [gone]
+
+    def test_no_cells_means_nothing_is_missing(self):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        assert missing_option_locators(_OPTION_CODE, []) == []
+        assert missing_option_locators(_OPTION_CODE, None) == []
+
+    @pytest.mark.parametrize("body", [
+        f"    # Click    {_OPTION_CELL}\n    Click    x\n",  # a comment line inside the test
+        f"    Click    x    # {_OPTION_CELL}\n",  # a trailing comment after real cells
+        f"    Click    x    #    {_OPTION_CELL}\n",  # a cell after the comment cell is still comment
+        f"# {_OPTION_CELL}\n    Click    x\n",  # a comment line at column 0
+    ])
+    def test_a_cell_only_inside_a_comment_is_missing(self, body):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        code = "*** Test Cases ***\nGenerated Test\n" + body
+        assert missing_option_locators(code, [_OPTION_CELL]) == [_OPTION_CELL]
+        # control: the same cell as the step's argument is there
+        assert missing_option_locators(code + f"    Click    {_OPTION_CELL}\n", [_OPTION_CELL]) == []
+
+    @pytest.mark.parametrize("cell", ["css=#opt-1", "\\#opt-1", "css=li\\#opt-1"])
+    def test_a_hash_inside_a_cell_or_escaped_is_not_a_comment(self, cell):
+        from src.backend.crew_ai.robot_code_normalizer import missing_option_locators
+        code = f"*** Test Cases ***\nGenerated Test\n    Click    {cell}\r\n"
+        assert missing_option_locators(code, [cell]) == []
+
+    def test_the_warning_helper_logs_one_line_per_miss_and_returns_nothing(self, caplog):
+        from src.backend.crew_ai.robot_code_normalizer import warn_missing_option_locators
+        mangled = _OPTION_CODE.replace('"Germany"', "'Germany'")
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            assert warn_missing_option_locators(mangled, [_OPTION_CELL, "x=1"]) is None
+        lines = [r.getMessage() for r in caplog.records]
+        assert lines == [
+            f"recorded dropdown option locator missing from the assembled test: {_OPTION_CELL}",
+            "recorded dropdown option locator missing from the assembled test: x=1",
+        ]
+
+    def test_the_warning_helper_is_silent_when_every_cell_is_there(self, caplog):
+        from src.backend.crew_ai.robot_code_normalizer import warn_missing_option_locators
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            warn_missing_option_locators(_OPTION_CODE, [_OPTION_CELL])
+            warn_missing_option_locators(_OPTION_CODE, ())
+        assert caplog.records == []
+
+    def test_an_exception_in_the_check_logs_a_warning_and_never_raises(self, caplog):
+        from src.backend.crew_ai.robot_code_normalizer import warn_missing_option_locators
+        with patch("src.backend.crew_ai.robot_code_normalizer.missing_option_locators",
+                   side_effect=RuntimeError("boom")), caplog.at_level(logging.WARNING, logger=LOGGER):
+            warn_missing_option_locators(_OPTION_CODE, [_OPTION_CELL])
+        assert len(caplog.records) == 1
+        assert caplog.records[0].exc_info is not None

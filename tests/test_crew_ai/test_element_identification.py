@@ -33,15 +33,19 @@ from src.backend.crew_ai import element_identification
 from src.backend.crew_ai.element_identification import (
     _default_run_tool,
     _fetch_locator_mapping,
+    _swap_values_back,
     action_for_keyword,
     build_elements,
     change_waits_from,
+    expand_recorded_choices,
     extract_plan_url,
     identify_elements,
     merge_locators,
+    not_found_entries,
     not_found_lines,
     not_found_notice,
     rewrite_form_description,
+    robot_cell,
     secret_fields,
     step_needs_locator,
 )
@@ -1330,6 +1334,172 @@ class TestNotFound:
         assert result["steps"] == merge_locators(plan, ids, {"elem_1": {"found": False}})
 
 
+class TestRecordedDropdown:
+    """bs record tier: the recorded option rides the FIRST choose step; the read after it gets
+    the locator that does not hold the old text, or a placeholder when none was proven."""
+
+    CHOOSE = _step("Select Options By", description="colour dropdown", value="Red")
+    CHECK = _step("Get Text", description="colour dropdown")
+    PLAN = [OPEN, CHOOSE, CHECK]
+    IDS = {1: "elem_1", 2: "elem_1"}
+
+    @staticmethod
+    def _entry(**extra):
+        return _mapping_entry(locator="css=#dd", **extra)
+
+    def _merge(self, plan, ids, entry):
+        return merge_locators(plan, ids, {"elem_1": entry})
+
+    def test_dd03_shape_choose_carries_option_and_check_gets_read_locator(self):
+        entry = self._entry(option_locator="css=li >> text=Red", option_typed=False,
+                            read_locator='[id="x"]')
+        _, choose, check = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["option_locator"] == "css=li >> text=Red"
+        assert choose["option_typed"] is False
+        assert choose["locator"] == "css=#dd"
+        assert check["locator"] == '[id="x"]'
+        assert "option_locator" not in check and "option_typed" not in check
+        assert check["found"] is True
+
+    def test_read_locator_drops_the_old_text_alternatives(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        _, _, check = self._merge(self.PLAN, self.IDS, entry)
+        assert check["all_locators"] == []
+
+    def test_empty_read_locator_makes_the_check_a_placeholder(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
+        _, choose, check = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["found"] is True
+        assert check["found"] is False
+        assert "locator" not in check
+
+    def test_empty_read_locator_gives_a_check_after_choice_entry(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
+        entries = not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com")
+        assert entries == [{"cause": "check_after_choice", "description": "colour dropdown"}]
+
+    def test_a_read_locator_gives_no_entry(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        assert not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com") == []
+
+    def test_refusal_makes_the_choose_step_not_found_with_cause(self):
+        entry = {"found": False, "error": "x", "record_tier": "option_missing"}
+        _, choose, check = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["found"] is False and "locator" not in choose
+        assert check["found"] is False
+        entries = not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com")
+        assert entries == [{"cause": "option_refused", "description": "colour dropdown"}]
+
+    def test_disabled_option_is_refused_too(self):
+        entry = {"found": False, "record_tier": "option_disabled"}
+        entries = not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "https://e.com")
+        assert entries[0]["cause"] == "option_refused"
+
+    def test_native_select_entry_is_unchanged(self):
+        _, choose, check = self._merge(self.PLAN, self.IDS, self._entry())
+        assert "option_locator" not in choose and "option_typed" not in choose
+        assert check["locator"] == "css=#dd"
+
+    def test_read_before_the_choose_keeps_the_opener_locator(self):
+        plan = [OPEN, self.CHECK, self.CHOOSE]
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
+        _, check, choose = self._merge(plan, {1: "elem_1", 2: "elem_1"}, entry)
+        assert check["locator"] == "css=#dd" and check["found"] is True
+        assert choose["option_locator"] == "css=li >> text=Red"
+        assert not_found_entries(plan, {1: "elem_1", 2: "elem_1"}, {"elem_1": entry}, "u") == []
+
+    def test_second_choose_step_keeps_todays_path(self):
+        second = _step("Select Options By", description="colour dropdown", value="Blue")
+        plan = [OPEN, self.CHOOSE, second, self.CHECK]
+        ids = {1: "elem_1", 2: "elem_1", 3: "elem_1"}
+        entry = self._entry(option_locator="css=li >> text=Red", option_typed=True,
+                            read_locator='[id="x"]')
+        _, first, again, check = self._merge(plan, ids, entry)
+        assert first["option_locator"] == "css=li >> text=Red"
+        assert "option_locator" not in again and "option_typed" not in again
+        assert again["locator"] == "css=#dd"
+        assert check["locator"] == '[id="x"]'
+
+    def test_end_to_end_through_identify_elements(self):
+        entry = self._entry(option_locator="css=li >> text=Red", option_typed=False,
+                            read_locator="")
+        events = []
+        result = identify_elements(
+            self.PLAN, "q", run_tool=lambda elements, url, user_query: {
+                "status": "success", "locator_mapping": {"elem_1": entry}, "summary": {}},
+            on_progress=lambda p, m: events.append((p, m)))
+        assert result["not_found"] == [
+            {"cause": "check_after_choice", "description": "colour dropdown"}]
+        assert result["steps"][1]["keyword"] == "Click" and result["steps"][1]["locator"] == "css=#dd"
+        assert result["steps"][2]["locator"] == "css=li >> text=Red"
+        assert result["steps"][3]["found"] is False
+        # The placeholder check step means the element is not counted found: the summary and
+        # both progress lines agree with the not-found list.
+        assert result["summary"] == {"total_elements": 1, "found": 0, "not_found": 1}
+        assert [m for p, m in events if p == 55] == ["📍 Found 0 of 1 elements on the page"]
+        assert [m for p, m in events if p == 60] == ["⚠️ Identified 0 of 1 elements"]
+
+    def test_a_proven_read_locator_still_counts_found(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        result = identify_elements(
+            self.PLAN, "q", run_tool=lambda elements, url, user_query: {
+                "status": "success", "locator_mapping": {"elem_1": entry}, "summary": {}})
+        assert result["summary"] == {"total_elements": 1, "found": 1, "not_found": 0}
+
+    def test_a_none_read_locator_is_a_placeholder_in_both_places(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator=None)
+        _, _, check = self._merge(self.PLAN, self.IDS, entry)
+        assert check["found"] is False and "locator" not in check
+        assert not_found_entries(self.PLAN, self.IDS, {"elem_1": entry}, "u") == [
+            {"cause": "check_after_choice", "description": "colour dropdown"}]
+
+    def test_copy_names_the_element_only(self):
+        lines = not_found_lines([
+            {"cause": "option_refused", "description": "colour dropdown"},
+            {"cause": "check_after_choice", "description": "size dropdown"},
+        ])
+        assert lines[0] == "Delivered — 2 elements were not found while this test was generated"
+        assert lines[1].startswith("“colour dropdown” — ")
+        assert lines[1] == (
+            "“colour dropdown” — the option you asked for was not shown in the list the "
+            "dropdown opened, or it is greyed out and cannot be picked, so the test has no "
+            "working step for it and will most likely fail there. Check the option in your "
+            "description and generate again.")
+        assert "not in the dropdown" not in lines[1]
+        assert lines[2].startswith("“size dropdown” — ")
+        assert lines[-1] == "You can still edit the code or run the test."
+        assert len(lines) == 4
+
+    def test_check_after_choice_copy_makes_no_claim_about_the_text_before_the_pick(self):
+        lines = not_found_lines([{"cause": "check_after_choice", "description": "size dropdown"}])
+        assert lines[1] == (
+            "“size dropdown” — the option was picked, but no locator could be proven for reading "
+            "the value after the pick, so that check has no working locator and will most likely "
+            "fail. Describe where the chosen value is shown and generate again.")
+        assert "before the pick" not in lines[1]
+
+    def test_check_after_choice_copy_plural(self):
+        lines = not_found_lines([
+            {"cause": "check_after_choice", "description": "a"},
+            {"cause": "check_after_choice", "description": "b"},
+        ])
+        assert lines[1] == (
+            "“a”, “b” — the options were picked, but no locator could be proven for reading "
+            "the values after the picks, so those checks have no working locator and will most "
+            "likely fail. Describe where the chosen values are shown and generate again.")
+
+    def test_refusal_copy_plural(self):
+        lines = not_found_lines([
+            {"cause": "option_refused", "description": "a"},
+            {"cause": "option_refused", "description": "b"},
+        ])
+        assert lines[1] == (
+            "“a”, “b” — the options you asked for were not shown in the lists the dropdowns "
+            "opened, or they are greyed out and cannot be picked, so the test has no working "
+            "step for them and will most likely fail there. Check the options in your "
+            "description and generate again.")
+
+
 class TestNotFoundCopy:
 
     TITLE_ONE = "Delivered — 1 element was not found while this test was generated"
@@ -1934,19 +2104,20 @@ def _pw_elements():
 
 
 def test_secret_map_goes_beside_the_steps_and_the_answer_is_swapped_back(signed_in):
-    elements = _pw_elements()
-    response = {"status": "success", "locator_mapping": {"elem_1": {
-        "found": True, "best_locator": f"css=input[value='{_MARKER}']",
-        "all_locators": [{"locator": f"text={_MARKER}"}]}}}
+    elements = _pw_elements() + [{"id": "elem_2", "description": "echo", "action": "click"}]
+    entry = {"found": True, "best_locator": f"css=input[value='{_MARKER}']",
+             "all_locators": [{"locator": f"text={_MARKER}"}]}
+    response = {"status": "success", "locator_mapping": {"elem_1": entry, "elem_2": dict(entry)}}
     out, sent, _, get_values, kwargs = _run(elements, response, {"PW": _MARKER})
     assert sent[0] is elements  # the step keeps its name
     assert sent[0][0]["value"] == "{{PW}}"
     assert kwargs == [{"secrets": {"PW": _MARKER}}]
     assert _MARKER not in repr(sent)
     get_values.assert_called_once_with("org-1", {"PW"})
-    assert out["elem_1"]["best_locator"] == "css=input[value='{{PW}}']"
-    assert out["elem_1"]["all_locators"] == [{"locator": "text={{PW}}"}]
-    assert _MARKER not in repr(out)
+    assert out["elem_2"]["best_locator"] == "css=input[value='%{NLRF_SECRET_PW}']"
+    assert out["elem_2"]["all_locators"] == [{"locator": "text=%{NLRF_SECRET_PW}"}]
+    assert _MARKER not in repr(out["elem_2"])
+    assert out["elem_1"] == entry  # the typing element is left to link_secret_fields
 
 
 def test_name_in_braces_with_spaces_and_lower_case_is_a_secret(signed_in):
@@ -2026,29 +2197,271 @@ def test_an_unreadable_stored_value_stops_with_a_sentence_not_a_blank_error(sign
     assert runner_calls == []
 
 
-def test_swap_back_reaches_dict_keys_nested_values_and_a_non_success_response(signed_in):
-    response = {
-        "status": "error", "message": f"typed {_MARKER}",
-        "locator_mapping": {f"k_{_MARKER}": {"nested": [{"s": f"a {_MARKER} b"}, (f"{_MARKER}",)],
-                                              "n": 3, "none": None}},
-    }
-    out = _run(_pw_elements(), response, {"PW": _MARKER})[0]
-    assert out == {"k_{{PW}}": {"nested": [{"s": "a {{PW}} b"}, ("{{PW}}",)], "n": 3, "none": None}}
+def test_only_the_field_rules_swap_keys_messages_and_other_strings_stay(signed_in):
+    entry = {"found": True, "best_locator": f"text='{_MARKER}'", "nested": [{"s": f"a {_MARKER} b"}],
+             "element_type": _MARKER, "n": 3, "none": None}
+    response = {"status": "error", "message": f"typed {_MARKER}",
+                "locator_mapping": {f"k_{_MARKER}": entry}}
+    out = _swap_values_back(response, {_MARKER: "{{PW}}"}, [{"id": "elem_9", "value": "{{PW}}"}])
+    assert out["status"] == "error" and out["message"] == f"typed {_MARKER}"
+    swapped = out["locator_mapping"][f"k_{_MARKER}"]  # the key kept the value
+    assert swapped["best_locator"] == "text='%{NLRF_SECRET_PW}'"
+    assert {k: v for k, v in swapped.items() if k != "best_locator"} == {
+        k: v for k, v in entry.items() if k != "best_locator"}  # nothing else changed
 
 
-def test_the_whole_response_is_swapped_before_the_status_warning(signed_in, caplog):
+def test_the_status_warning_is_masked_and_carries_no_value(signed_in, caplog):
     response = {"status": f"bad {_MARKER}", "locator_mapping": {}}
     with caplog.at_level(logging.WARNING, logger="src.backend.crew_ai.element_identification"):
         _run(_pw_elements(), response, {"PW": _MARKER})
     assert _MARKER not in caplog.text
-    assert "bad {{PW}}" in caplog.text
+    assert "status='bad ***'" in caplog.text
 
 
-def test_longest_value_first_nothing_half_swapped(signed_in):
+def test_a_status_holding_both_quote_kinds_never_logs_the_value_in_an_escaped_form(signed_in, caplog):
+    value = "pw'marker"  # repr writes this as pw\'marker inside a status that also holds a double quote
+    response = {"status": f'said "hi" {value}', "locator_mapping": {}}
+    with caplog.at_level(logging.WARNING, logger="src.backend.crew_ai.element_identification"):
+        _run(_pw_elements(), response, {"PW": value})
+    assert "marker" not in caplog.text
+    assert "***" in caplog.text
+
+
+def test_a_none_status_keeps_its_plain_log_form_with_secrets_present(signed_in, caplog):
+    with caplog.at_level(logging.WARNING, logger="src.backend.crew_ai.element_identification"):
+        _run(_pw_elements(), {"status": None, "locator_mapping": {}}, {"PW": _MARKER})
+    assert "status=None " in caplog.text
+
+
+def test_the_status_warning_without_secrets_logs_the_status_as_before(caplog):
+    structlog.contextvars.clear_contextvars()
+    with caplog.at_level(logging.WARNING, logger="src.backend.crew_ai.element_identification"):
+        _fetch_locator_mapping([{"id": "e", "value": "shoes"}], "u", "q",
+                               lambda e, u, q: {"status": "error", "locator_mapping": {}})
+    assert "status='error'" in caplog.text
+
+
+def test_longest_value_first_nothing_half_swapped_in_a_locator(signed_in):
     elements = [{"id": "a", "value": "{{SHORT}}"}, {"id": "b", "value": "{{LONG}}"}]
-    response = {"status": "success", "locator_mapping": {"x": {"s": "abcd1234 and abcd"}}}
+    response = {"status": "success", "locator_mapping": {"x": {
+        "found": True, "best_locator": "text='abcd1234 and abcd'"}}}
     out = _run(elements, response, {"SHORT": "abcd", "LONG": "abcd1234"})[0]
-    assert out == {"x": {"s": "{{LONG}} and {{SHORT}}"}}
+    assert out["x"]["best_locator"] == "text='%{NLRF_SECRET_LONG} and %{NLRF_SECRET_SHORT}'"
+
+
+# ─── #131 row 112: the swap-back is per field and whole word ─────────────────
+
+_REF = "%{NLRF_SECRET_PW}"
+
+
+def _swap(value, entry, name="PW", typed=("elem_1",), eid="elem_2"):
+    """The swapped entry for `eid`; the plan types `{{name}}` into the elements in `typed`."""
+    elements = [{"id": t, "value": "{{" + name + "}}"} for t in typed]
+    response = {"status": "success", "locator_mapping": {eid: entry}}
+    return _swap_values_back(response, {value: "{{" + name + "}}"}, elements)["locator_mapping"][eid]
+
+
+def _found(loc="id=x", **extra):
+    return {"found": True, "best_locator": loc, "element_type": "input",
+            "element_info": {"className": "", "tagName": "input"},
+            "all_locators": [{"type": "css", "locator": loc}], **extra}
+
+
+@pytest.mark.parametrize("value, locator, expected", [
+    ("put", "role=button[name='Please put it in']", f"role=button[name='Please {_REF} it in']"),
+    ("acme-ops", 'text="Signed in as acme-ops"', f'text="Signed in as {_REF}"'),
+    ("qa@acme.io", 'role=button[name="Account: Jane (qa@acme.io)"]',
+     f'role=button[name="Account: Jane ({_REF})"]'),
+    ("O'Brien", 'text="Hello O\'Brien"', f'text="Hello {_REF}"'),
+    ("in", 'text="Log in"', f'text="Log {_REF}"'),
+    ("acme-ops", 'text="Team acme-ops"', f'text="Team {_REF}"'),
+    # the entire value after id= / text= / css=# / #
+    ("jane", "id=jane", f"id={_REF}"),
+    ("jane", "text=jane", f"text={_REF}"),
+    ("jane", "css=#jane", f"css=#{_REF}"),
+    ("jane", "#jane", f"#{_REF}"),
+    ("email", '#newsletter input[name="email"]', f'#newsletter input[name="{_REF}"]'),  # a coincidence
+    # NOT swapped: inside a longer word, another letter case, outside every quote, part of a longer id
+    ("put", "role=button[name='input output']", "role=button[name='input output']"),
+    ("put", "text='Putting'", "text='Putting'"),
+    ("in", 'li:nth-child(1) >> text="Log in" >> input', f'li:nth-child(1) >> text="Log {_REF}" >> input'),
+    ("a", "a[href='/home']", "a[href='/home']"),
+    ("a", "xpath=//div[1]/a", "xpath=//div[1]/a"),
+    ("1", "li:nth-child(1)", "li:nth-child(1)"),
+    ("1", '[title="Edit"] >> nth=1', '[title="Edit"] >> nth=1'),
+    ("acme-ops", 'text="ACME-OPS"', 'text="ACME-OPS"'),  # stated limit: other letter case
+    ("acme-ops", "#avatar-acme-ops", "#avatar-acme-ops"),  # stated limit: unquoted id embeds it
+    ("qa@acme.io", "a[href='/u/qa%40acme.io']", "a[href='/u/qa%40acme.io']"),  # stated limit: encoded
+    ("jane", "id=jane_doe", "id=jane_doe"),
+    ("jane", "id=Jane", "id=Jane"),
+])
+def test_a_locator_swaps_the_value_as_a_whole_word_inside_a_quote_or_as_the_whole_id(value, locator, expected):
+    entry = _found(locator)
+    assert _swap(value, entry)["best_locator"] == expected
+    assert _swap(value, entry)["all_locators"] == [{"type": "css", "locator": expected}]
+
+
+# ─── dropdown record tier: a secret value inside option_locator drops it, inside read_locator empties it ─────
+
+def test_a_secret_inside_option_locator_drops_it_and_option_typed():
+    entry = _found(option_locator='role=option[name="Germany (alice)"]', option_typed=True, read_locator='[id="x"]')
+    out = _swap("alice", entry)
+    assert "option_locator" not in out and "option_typed" not in out
+    assert out["read_locator"] == '[id="x"]'
+
+
+def test_a_secret_inside_read_locator_empties_it():
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="Signed in as alice"')
+    out = _swap("alice", entry)
+    assert out["read_locator"] == ""
+    assert out["option_locator"] == 'role=option[name="Germany"]' and out["option_typed"] is False
+
+
+def test_a_secret_inside_both_recorded_locators_drops_the_option_and_empties_the_read():
+    entry = _found(option_locator='role=option[name="Germany (alice)"]', option_typed=True,
+                   read_locator='text="Signed in as alice"')
+    out = _swap("alice", entry)
+    assert "option_locator" not in out and "option_typed" not in out
+    assert out["read_locator"] == ""
+
+
+def test_a_secret_inside_read_locator_makes_the_read_after_the_pick_not_found():
+    # Dropping the key reused the opener's pre-pick locator (id=x) for the read, shipped as found.
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="Signed in as alice"')
+    out = _swap("alice", entry)
+    _, choose, check = merge_locators(TestRecordedDropdown.PLAN, {1: "elem_2", 2: "elem_2"}, {"elem_2": out})
+    assert choose["found"] is True and choose["option_locator"] == 'role=option[name="Germany"]'
+    assert check["found"] is False and "locator" not in check
+
+
+def test_no_secret_in_the_new_keys_keeps_them_unchanged():
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=True, read_locator="")
+    out = _swap("alice", entry)
+    assert (out["option_locator"], out["option_typed"], out["read_locator"]) == (
+        'role=option[name="Germany"]', True, "")
+
+
+# PR #209: the element's OWN secret (plan value exactly `{{PIN}}`) inside a recorded locator drops it too;
+# its other fields stay unswapped (link_secret_fields owns that field).
+
+def test_the_elements_own_secret_inside_option_locator_drops_it_and_option_typed():
+    entry = _found('role=combobox[name="1234"]', option_locator='role=option[name="1234"]', option_typed=True,
+                   read_locator='[id="x"]')
+    out = _swap("1234", entry, name="PIN", typed=("elem_2",))
+    assert "option_locator" not in out and "option_typed" not in out
+    assert out["read_locator"] == '[id="x"]'
+    assert out["best_locator"] == 'role=combobox[name="1234"]'
+    assert out["all_locators"] == [{"type": "css", "locator": 'role=combobox[name="1234"]'}]
+
+
+def test_the_elements_own_secret_inside_read_locator_empties_it():
+    entry = _found('role=combobox[name="1234"]', option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="PIN 1234"')
+    out = _swap("1234", entry, name="PIN", typed=("elem_2",))
+    assert out["read_locator"] == ""
+    assert out["option_locator"] == 'role=option[name="Germany"]' and out["option_typed"] is False
+    assert out["best_locator"] == 'role=combobox[name="1234"]'
+
+
+def test_the_elements_own_recorded_locators_without_its_secret_stay():
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=True, read_locator='[id="x"]')
+    assert _swap("1234", entry, name="PIN", typed=("elem_2",)) == entry
+
+
+def test_a_value_as_whole_word_swaps_in_every_quoted_part_not_the_unquoted_ones():
+    out = _swap("a", _found("a:has-text('a') >> text=\"a b\" >> a"))
+    assert out["best_locator"] == f"a:has-text('{_REF}') >> text=\"{_REF} b\" >> a"
+
+
+def test_strategy_swaps_the_whole_word_anywhere_but_not_inside_a_word():
+    entry = _found("#nav")
+    entry["all_locators"] = [{"locator": "#nav", "strategy": "Semantic class CSS (.acme-ops)"},
+                             {"locator": "#nav", "strategy": "Semantic class CSS (.acme-opsx)"},
+                             {"locator": "#nav"}]
+    out = _swap("acme-ops", entry)["all_locators"]
+    assert [l.get("strategy") for l in out] == [f"Semantic class CSS (.{_REF})",
+                                                "Semantic class CSS (.acme-opsx)", None]
+    assert [l["locator"] for l in out] == ["#nav"] * 3
+
+
+def test_class_names_and_select_id_swap_only_a_whole_token():
+    entry = _found("#nav", select_id="acme-ops")
+    entry["element_info"] = {"className": "nav-user acme-ops", "parentClassName": "acme-ops-wrap",
+                             "tagName": "acme-ops"}
+    out = _swap("acme-ops", entry)
+    assert out["element_info"] == {"className": f"nav-user {_REF}", "parentClassName": "acme-ops-wrap",
+                                   "tagName": "acme-ops"}
+    assert out["select_id"] == _REF
+    assert _swap("acme-ops", _found("#nav", select_id="acme-ops-2"))["select_id"] == "acme-ops-2"
+
+
+def test_a_not_found_entry_keeps_its_text():
+    entry = {"found": False, "error": f"no element near {_MARKER}", "best_locator": f"id={_MARKER}"}
+    assert _swap(_MARKER, entry) == entry
+
+
+def test_bs_vocabulary_and_other_keys_never_swap():
+    entry = _found("#nav", status=None, stability="stable", reason="input")
+    for value in ("input", "stable", "found", "element_type", "id"):
+        out = _swap(value, entry)
+        assert out["element_type"] == "input" and out["found"] is True
+        assert out["stability"] == "stable" and out["reason"] == "input"
+        assert out["element_info"]["tagName"] == "input"
+        assert set(out) == set(entry)
+
+
+def test_the_typing_element_is_skipped_for_its_own_name_only():
+    other = {"id": "elem_3", "value": "{{USER}}"}
+    entry = _found(f"css=input[value='{_MARKER}']")
+    elements = [{"id": "elem_1", "value": "{{PW}}"}, other]
+    mapping = {"elem_1": entry, "elem_3": entry, "elem_4": entry}
+    out = _swap_values_back({"locator_mapping": mapping}, {_MARKER: "{{PW}}"}, elements)["locator_mapping"]
+    assert out["elem_1"] == entry  # types {{PW}}: skipped
+    assert out["elem_3"]["best_locator"] == f"css=input[value='{_REF}']"  # types {{USER}}: PW swaps
+    assert out["elem_4"]["best_locator"] == f"css=input[value='{_REF}']"
+
+
+def test_the_typing_element_match_reads_braces_and_case_like_the_plan_does():
+    entry = _found(f"id={_MARKER}")
+    out = _swap(_MARKER, entry, typed=())  # nothing typed under this name: swaps
+    assert out["best_locator"] == f"id={_REF}"
+    elements = [{"id": "elem_2", "value": "{{ pw }}"}]
+    response = {"locator_mapping": {"elem_2": entry}}
+    assert _swap_values_back(response, {_MARKER: "{{PW}}"}, elements)["locator_mapping"]["elem_2"] == entry
+
+
+def test_swap_returns_new_entries_and_never_changes_bs_dicts():
+    entry = _found("text='put'")
+    snapshot = repr(entry)
+    response = {"status": "success", "extra": [1], "locator_mapping": {"elem_2": entry}}
+    out = _swap_values_back(response, {"put": "{{PW}}"}, [])
+    assert repr(entry) == snapshot
+    assert out["locator_mapping"]["elem_2"] is not entry
+    assert out["status"] == "success" and out["extra"] == [1]
+
+
+def test_swap_with_nothing_to_swap_or_a_bad_answer_returns_the_response_as_it_is():
+    entry = _found("text='put'")
+    response = {"locator_mapping": {"elem_2": entry}}
+    assert _swap_values_back(response, {}, []) is response
+    assert _swap_values_back({"locator_mapping": None}, {"put": "{{PW}}"}, []) == {"locator_mapping": None}
+    assert _swap_values_back({}, {"put": "{{PW}}"}, []) == {}
+    bad = {"locator_mapping": {"e": "text", "f": None, "g": {"found": True}}}
+    assert _swap_values_back(bad, {"put": "{{PW}}"}, []) == bad
+
+
+@pytest.mark.parametrize("value", ["1", "a", "elem", "found", "status", "locator", "input", "id"])
+def test_a_short_or_common_value_keeps_all_twelve_elements_and_the_answer_shape(value):
+    ids = [f"elem_{n}" for n in range(1, 13)]
+    mapping = {i: _found(f"id=field-{chr(96 + n)}") for n, i in enumerate(ids, 1)}
+    response = {"status": "success", "locator_mapping": mapping}
+    out = _swap_values_back(response, {value: "{{PW}}"}, [{"id": "elem_1", "value": "{{PW}}"}])
+    assert out["status"] == "success"
+    assert list(out["locator_mapping"]) == ids
+    assert sum(1 for i in ids if out["locator_mapping"][i]["found"]) == 12
+    assert all(out["locator_mapping"][i]["element_type"] == "input" for i in ids)
 
 
 def test_runner_exception_with_a_value_logs_type_and_masked_text_without_traceback(signed_in, caplog):
@@ -2127,3 +2540,207 @@ def test_identify_elements_returns_the_fields_beside_the_steps():
                                   "locator_mapping": {"elem_1": _mapping_entry(locator="id=password")}})
     assert result["secret_fields"] == (("id=password", "PW"),)
     assert result["steps"][1]["value"] == "{{PW}}"  # the steps themselves are unchanged
+
+
+class TestRobotCell:
+    """The four-part Robot escaping rule (design 4.5). `typed=True` rows are the `v2` output of
+    bench/private/dropdown/stress/make_controls.js on its `VALS`; a locator cell is `v1(css(s))`."""
+
+    VALS = [
+        'role=option[name="O\'Brien \\"Q\\""]', 'role=option[name="$5 \\\\ Plan"]', 'text="${price}"',
+        'text="@{a} &{b} %{HOME}"', "#1 Choice", "delay=5", "input=x", "a\\nb", "Price: $5{x}", "naïve – € 5",
+    ]
+    TYPED = [
+        'role\\=option[name="O\'Brien \\\\"Q\\\\""]', 'role\\=option[name="$5 \\\\\\\\ Plan"]', 'text\\="\\${price}"',
+        'text\\="\\@{a} \\&{b} \\%{HOME}"', "\\#1 Choice", "delay\\=5", "input\\=x", "a\\\\nb", "Price: $5{x}", "naïve – € 5",
+    ]
+    LOCATOR = [
+        'role=option[name="O\'Brien \\\\"Q\\\\""]', 'role=option[name="$5 \\\\\\\\ Plan"]', 'text="\\${price}"',
+        'text="\\@{a} \\&{b} \\%{HOME}"', "css=#1 Choice", "delay=5", "input=x", "a\\\\nb", "Price: $5{x}", "naïve – € 5",
+    ]
+
+    @pytest.mark.parametrize("raw,expected", list(zip(VALS, TYPED)))
+    def test_typed_value_equals_the_stress_v2_output(self, raw, expected):
+        assert robot_cell(raw, typed=True) == expected
+
+    @pytest.mark.parametrize("raw,expected", list(zip(VALS, LOCATOR)))
+    def test_locator_gets_parts_1_to_3_only(self, raw, expected):
+        assert robot_cell(raw) == expected
+
+    def test_dot_locator_gets_css_prefix_and_a_typed_dot_does_not(self):
+        assert robot_cell(".opt") == "css=.opt"
+        assert robot_cell(".5 off", typed=True) == ".5 off"
+
+    # Robot's space-separated format splits a cell on 2+ spaces or a tab (PR #211 review).
+    @pytest.mark.parametrize("raw,expected", [
+        ('css=[data-label="New  York"]', 'css=[data-label="New ${SPACE}York"]'),
+        ("a   b", "a ${SPACE}${SPACE}b"),
+        ("New York", "New York"),
+        ("a\tb", "a\\tb"),
+        ("a\nb", "a\\nb"),
+        ("a\rb", "a\\rb"),
+        ("${x}  y", "\\${x} ${SPACE}y"),
+        ("a\\tb", "a\\\\tb"),
+        # Robot reads `${SPACE}[USD]` as an item access of ${SPACE}
+        ('text="Total  [USD]"', 'text="Total ${SPACE}\\[USD]"'),
+        ("a  \\[b]", "a ${SPACE}\\\\[b]"),
+        ("${SPACE}[1]", "\\${SPACE}\\[1]"),  # a literal ${SPACE} is escaped like any `${`
+    ])
+    def test_whitespace_robot_would_split_or_lose_is_encoded(self, raw, expected):
+        assert robot_cell(raw) == expected
+
+    def test_a_typed_value_gets_the_same_whitespace_encoding(self):
+        assert robot_cell("x  y", typed=True) == "x ${SPACE}y"
+
+
+class TestExpandRecordedChoices:
+    OPENER = _step("Select Options By", description="ship dropdown", value="Germany",
+                   locator="css=#ship", found=True, element_type="div", dropdown_framework="react-select",
+                   select_id="ship", stability="stable", option_locator='role=option[name="Germany"]',
+                   option_typed=False)
+
+    def test_not_typed_choice_becomes_two_clicks(self):
+        steps, cells = expand_recorded_choices([OPEN, self.OPENER])
+        assert steps[0] == OPEN
+        opener, option = steps[1:]
+        assert (opener["keyword"], opener["locator"], opener["found"]) == ("Click", "css=#ship", True)
+        assert "value" not in opener
+        assert (option["keyword"], option["locator"], option["found"]) == ("Click", 'role=option[name="Germany"]', True)
+        assert "value" not in option
+        assert cells == ['role=option[name="Germany"]']
+
+    def test_typed_choice_becomes_four_steps_with_select_all_and_the_escaped_value(self):
+        typed = {**self.OPENER, "value": "#1 Choice", "option_typed": True, "option_locator": "text=#1 Choice"}
+        steps, cells = expand_recorded_choices([typed])
+        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Key", "Keyboard Input", "Click"]
+        shared = {"step_description": typed["step_description"], "element_description": "ship dropdown"}
+        # Both keyboard steps act on the focused opener; a locator would bind to Browser's `action` argument
+        assert "locator" not in steps[1] and "locator" not in steps[2]
+        assert steps[1] == {**shared, "found": True, "keyword": "Keyboard Key", "value": "press    ControlOrMeta+A"}
+        assert steps[2] == {**shared, "found": True, "keyword": "Keyboard Input", "value": "insertText    \\#1 Choice"}
+        assert steps[0]["keyword"] == "Click" and steps[0]["locator"] == "css=#ship" and "value" not in steps[0]
+        assert steps[3]["locator"] == "text=#1 Choice"
+        assert cells == ["text=#1 Choice"]
+
+    @pytest.mark.parametrize("typed", [False, None, "missing"])
+    def test_untyped_choice_gets_no_select_all_key(self, typed):
+        step = dict(self.OPENER)
+        if typed == "missing":
+            del step["option_typed"]
+        else:
+            step["option_typed"] = typed
+        assert [s["keyword"] for s in expand_recorded_choices([step])[0]] == ["Click", "Click"]
+
+    def test_option_locator_is_escaped_and_prefixed_for_a_dot_start(self):
+        step = {**self.OPENER, "option_locator": ".opt ${x}"}
+        steps, cells = expand_recorded_choices([step])
+        assert steps[1]["locator"] == "css=.opt \\${x}" and cells == ["css=.opt \\${x}"]
+
+    def test_every_step_keeps_its_descriptions_and_drops_the_dropdown_fields(self):
+        typed = {**self.OPENER, "option_typed": True}
+        for step in expand_recorded_choices([typed])[0]:
+            assert step["step_description"] == self.OPENER["step_description"]
+            assert step["element_description"] == "ship dropdown"
+            assert step["found"] is True
+            for key in ("element_type", "dropdown_framework", "select_id", "option_locator", "option_typed"):
+                assert key not in step
+
+    def test_conditions_ride_every_expanded_step(self):
+        step = {**self.OPENER, "condition_type": "IF", "condition_value": "x"}
+        assert all(s["condition_type"] == "IF" for s in expand_recorded_choices([step])[0])
+
+    def test_step_without_option_locator_is_unchanged(self):
+        native = _step("Select Options By", description="d", value="v", locator="css=#s", found=True, element_type="select")
+        assert expand_recorded_choices([native]) == ([native], [])
+
+    def test_a_read_step_is_unchanged(self):
+        read = _step("Get Text", description="ship dropdown", locator='[id="x"]', found=True)
+        steps, cells = expand_recorded_choices([self.OPENER, read])
+        assert steps[-1] == read and len(steps) == 3 and cells == ['role=option[name="Germany"]']
+
+    @pytest.mark.parametrize("raw,typed_cell", [
+        ("label    Volvo", "insertText    Volvo"),
+        ("Volvo  XC90", "insertText    Volvo XC90"),
+        ("TEXT  Volvo  XC90", "insertText    Volvo XC90"),
+        ("United States", "insertText    United States"),  # first token is not an RF prefix: kept
+        ("label", "insertText    label"),  # single token: kept
+    ])
+    def test_typed_cell_is_what_bs_typed(self, raw, typed_cell):
+        step = {**self.OPENER, "value": raw, "option_typed": True}
+        assert expand_recorded_choices([step])[0][2]["value"] == typed_cell
+
+    PREV_CLICK = _step("Click", description="ship dropdown", locator="css=#ship", found=True)
+
+    def test_opener_click_is_skipped_after_a_click_on_the_same_locator(self):
+        steps, _ = expand_recorded_choices([self.PREV_CLICK, self.OPENER])
+        assert [(s["keyword"], s["locator"]) for s in steps] == [
+            ("Click", "css=#ship"), ("Click", 'role=option[name="Germany"]')]
+
+    def test_typed_opener_click_is_skipped_after_a_click_on_the_same_locator(self):
+        typed = {**self.OPENER, "option_typed": True}
+        steps, _ = expand_recorded_choices([self.PREV_CLICK, typed])
+        assert [s["keyword"] for s in steps] == ["Click", "Keyboard Key", "Keyboard Input", "Click"]
+
+    @pytest.mark.parametrize("keyword", ["Click", "Click Element", "Click Button", "Click Link", "click  element"])
+    def test_opener_click_is_skipped_after_any_plain_click_alias_on_the_same_locator(self, keyword):
+        prev = {**self.PREV_CLICK, "keyword": keyword}
+        steps, _ = expand_recorded_choices([prev, self.OPENER])
+        assert [(s["keyword"], s["locator"]) for s in steps] == [
+            (keyword, "css=#ship"), ("Click", 'role=option[name="Germany"]')]
+
+    @pytest.mark.parametrize("keyword", ["Check Checkbox", "Uncheck Checkbox", "Press Keys", "Press Key"])
+    def test_opener_click_is_kept_after_a_non_plain_click_on_the_same_locator(self, keyword):
+        prev = {**self.PREV_CLICK, "keyword": keyword}
+        steps, _ = expand_recorded_choices([prev, self.OPENER])
+        assert [(s["keyword"], s["locator"]) for s in steps] == [
+            (keyword, "css=#ship"), ("Click", "css=#ship"), ("Click", 'role=option[name="Germany"]')]
+
+    def test_opener_click_is_kept_after_a_click_on_another_locator(self):
+        other = {**self.PREV_CLICK, "locator": "css=#other"}
+        steps, _ = expand_recorded_choices([other, self.OPENER])
+        assert [s["keyword"] for s in steps] == ["Click", "Click", "Click"]
+
+    def test_opener_click_is_kept_after_a_non_click_or_not_found_click(self):
+        assert len(expand_recorded_choices([OPEN, self.OPENER])[0]) == 3
+        lost = {**self.PREV_CLICK, "found": False}
+        assert len(expand_recorded_choices([lost, self.OPENER])[0]) == 3
+
+    def test_input_is_not_mutated(self):
+        before = dict(self.OPENER)
+        expand_recorded_choices([self.OPENER])
+        assert self.OPENER == before
+
+    def test_expanded_steps_route_no_dropdown_template(self):
+        from src.backend.crew_ai.tasks import select_conditional_blocks
+        typed = {**self.OPENER, "option_typed": True}
+        steps, _ = expand_recorded_choices([typed])
+        assert "DROPDOWN_HANDLING" in select_conditional_blocks([typed])
+        assert "DROPDOWN_HANDLING" not in select_conditional_blocks(steps)
+
+
+class TestIdentifyElementsExpandsRecordedChoices:
+    CHOOSE = _step("Select Options By", description="ship dropdown", value="Germany")
+    CHECK = _step("Get Text", description="ship dropdown")
+
+    def _run(self, entry):
+        return identify_elements([OPEN, self.CHOOSE, self.CHECK], "q", run_tool=lambda *a, **k: {
+            "success": True, "locator_mapping": {"elem_1": entry}})
+
+    def test_steps_are_expanded_and_option_cells_returned(self):
+        entry = _mapping_entry(locator="css=#ship", option_locator='role=option[name="Germany"]',
+                               option_typed=False, read_locator='[id="x"]')
+        result = self._run(entry)
+        assert [s["keyword"] for s in result["steps"]] == ["Open Browser", "Click", "Click", "Get Text"]
+        assert result["option_cells"] == ['role=option[name="Germany"]']
+        assert result["steps"][3]["locator"] == '[id="x"]'
+
+    def test_counts_and_not_found_still_see_the_planners_steps(self):
+        entry = _mapping_entry(locator="css=#ship", option_locator="text=Germany", read_locator='[id="x"]')
+        result = self._run(entry)
+        assert result["summary"] == {"total_elements": 1, "found": 1, "not_found": 0}
+        assert result["not_found"] == []
+
+    def test_native_select_has_no_option_cells(self):
+        result = self._run(_mapping_entry(locator="css=#ship"))
+        assert result["option_cells"] == []
+        assert [s["keyword"] for s in result["steps"]] == ["Open Browser", "Select Options By", "Get Text"]

@@ -968,10 +968,6 @@ class TestTotalLlmCallsUsesActualCalls:
             assert m.total_llm_calls == self._crewai_calls() + 2, f"bad value {bad!r}"
 
 
-_PRICE_KEYS = (
-    "vertex_ai/gemini-3.5-flash", "gemini/gemini-3.5-flash", "gemini-3.5-flash",
-    "vertex_ai/gemini-3.8-flash", "gemini/gemini-3.8-flash", "gemini-3.8-flash",
-)
 # bench run fff8e5a3-e8c7-48b7-9923-11094bbe1a3f: real tokens, browser-service cost 0.0
 RUN = {'tokens': 23289, 'input_tokens': 22655, 'output_tokens': 634, 'cached_tokens': 0,
        'actual_cost': 0.0, 'llm_calls': 2, 'elements_processed': 2}
@@ -988,50 +984,51 @@ def helper_warnings(caplog):
 
 
 @pytest.fixture
-def no_entry():
-    """LiteLLM's table as after a failed download: no 3.5 / 3.8 entry; restored afterwards."""
-    from src.backend.crew_ai import model_map_fallback
-    with patch.dict(litellm.model_cost), patch.object(model_map_fallback, "_checked", set()):
-        for key in _PRICE_KEYS:
-            litellm.model_cost.pop(key, None)
+def pinned_prices():
+    """The repo's pinned 3.8 / 3.5 entries laid over litellm's table, so exact arithmetic never reads the
+    loaded table (litellm's shipped list: a litellm upgrade must not turn CI red)."""
+    from src.backend.crew_ai.model_map_fallback import PINNED_FILE
+    entries = json.loads(PINNED_FILE.read_text(encoding="utf-8"))["entries"]
+    litellm.utils._invalidate_model_cost_lowercase_map()
+    with patch.dict(litellm.model_cost, entries):
+        litellm.utils._invalidate_model_cost_lowercase_map()
         yield
-
-
-@pytest.fixture
-def pinned(no_entry):
-    """The table with the pinned 3.8 entries (all three keys) ensure_model_entry adds."""
-    from src.backend.crew_ai import model_map_fallback
-    model_map_fallback.ensure_model_entry("vertex", "vertex_ai/gemini-3.8-flash")
+    litellm.utils._invalidate_model_cost_lowercase_map()
 
 
 class TestBrowserUseCostFallback:
-    """bs #32: browser-use reports $0 beside real tokens when it could not load prices."""
+    """bs #32: browser-use reports $0 beside real tokens when it could not load prices.
+
+    Exact numbers use the pinned 3.8 entry (7.5e-07 in, 3.75e-06 out, 7.5e-08 cached) via `pinned_prices`.
+    A model the table lacks cannot be built from gemini names any more (litellm answers those itself),
+    so the unpriceable case uses a made-up non-gemini name.
+    """
 
     @pytest.mark.parametrize("provider, routed", [("vertex", "vertex_ai/gemini-3.8-flash"),
                                                   ("gemini", "gemini/gemini-3.8-flash")])
-    def test_priced_when_tokens_and_zero_cost(self, pinned, caplog, provider, routed):
+    def test_priced_when_tokens_and_zero_cost(self, pinned_prices, caplog, provider, routed):
         with caplog.at_level(logging.WARNING):
             cost = _browser_use_cost(RUN, provider, "gemini-3.8-flash")
         assert cost == pytest.approx(0.01936875, abs=1e-12)
         [w] = helper_warnings(caplog)
         assert routed in w and "22655" in w and "634" in w and "0.01936875" in w
 
-    def test_cached_tokens_at_cache_read_rate(self, pinned):
+    def test_cached_tokens_at_cache_read_rate(self, pinned_prices):
         run = {**RUN, 'cached_tokens': 10000}
         assert _browser_use_cost(run, "vertex", "gemini-3.8-flash") == pytest.approx(0.01261875, abs=1e-12)
 
-    def test_unpriceable_model_stays_zero_and_warns(self, no_entry, caplog):
+    def test_unpriceable_model_stays_zero_and_warns(self, caplog):
         with caplog.at_level(logging.WARNING):
-            assert _browser_use_cost(RUN, "vertex", "gemini-3.8-flash") == 0.0
+            assert _browser_use_cost(RUN, "vertex", "bs32-unmapped-test") == 0.0
         [w] = helper_warnings(caplog)
-        assert "vertex_ai/gemini-3.8-flash" in w and "isn't mapped" in w
+        assert "bs32-unmapped-test" in w and "isn't mapped" in w
 
-    def test_bs_cost_kept_when_positive(self, no_entry, caplog):
+    def test_bs_cost_kept_when_positive(self, caplog):
         with caplog.at_level(logging.WARNING):
             assert _browser_use_cost({**RUN, 'actual_cost': 0.0123}, "vertex", "gemini-3.8-flash") == 0.0123
         assert helper_warnings(caplog) == []
 
-    def test_zero_tokens_untouched(self, no_entry, caplog):
+    def test_zero_tokens_untouched(self, caplog):
         with caplog.at_level(logging.WARNING):
             assert _browser_use_cost({**RUN, 'tokens': 0}, "vertex", "gemini-3.8-flash") == 0.0
             assert _browser_use_cost({}, "vertex", "gemini-3.8-flash") == 0.0
@@ -1049,14 +1046,14 @@ class TestBrowserUseCostFallback:
                                           completion_tokens=0)[0] == pytest.approx(0.625)
             assert _browser_use_cost(run, "vertex", "bs32-tiered-test") == pytest.approx(0.3125)
 
-    def test_metrics_row_uses_priced_cost(self, pinned):
+    def test_metrics_row_uses_priced_cost(self, pinned_prices):
         m = _capture_workflow_metrics(RUN, "gemini-3.8-flash")
         assert m.browser_use_cost == pytest.approx(0.01936875)
         assert m.crewai_cost == 0.0008
         assert m.total_cost == pytest.approx(0.0008 + 0.01936875)
         assert m.avg_cost_per_element == pytest.approx(0.01936875 / 2)
 
-    def test_pricing_error_keeps_the_row(self, pinned, caplog):
+    def test_pricing_error_keeps_the_row(self, caplog):
         with caplog.at_level(logging.WARNING), \
              patch("litellm.get_model_info", side_effect=RuntimeError("boom")):
             m = _capture_workflow_metrics(RUN, "gemini-3.8-flash")
@@ -1138,6 +1135,59 @@ class TestChangeWaitsReachTheGate:
         assert seen["code"] == self._normalized(crew_result)
         assert self.BEFORE not in seen["code"]
         assert seen["kwargs"]["change_waits"] == ()
+
+
+class TestOptionCellsReachTheGateAndAreChecked:
+    """Task 6: the recorded option locators are checked in the assembled code (WARNING only) and
+    forwarded to the gate; the code is never changed by the check."""
+
+    CELL = 'role=option[name="Germany"]'
+    CODE = (
+        "*** Settings ***\nLibrary    Browser    timeout=30s\n\n"
+        "*** Variables ***\n${url}    https://example.com\n\n"
+        "*** Test Cases ***\nGenerated Test\n"
+        "    New Browser    chromium    headless=True\n"
+        "    New Page    ${url}\n"
+        "    Close Browser\n"
+    )
+    MSG = "recorded dropdown option locator missing from the assembled test: " + CELL
+
+    def _run(self, crew_result):
+        seen = {}
+
+        def gate(workflow_id, code, *a, **k):
+            seen["code"] = code
+            seen["kwargs"] = k
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+
+        events = _run_workflow(crew_result=crew_result, gate=gate)
+        return seen, events
+
+    def test_a_lost_cell_logs_one_warning_and_the_code_is_unchanged(self, caplog):
+        base = _make_run_crew_result(raw_code=self.CODE)
+        with caplog.at_level("WARNING"):
+            seen, events = self._run(base._replace(option_cells=(self.CELL,)))
+        assert [r.getMessage() for r in caplog.records].count(self.MSG) == 1
+        assert seen["kwargs"]["option_cells"] == (self.CELL,)
+        # control: the same run without cells logs nothing and delivers the same code
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            plain, _ = self._run(base)
+        assert seen["code"] == plain["code"]
+        assert self.MSG not in [r.getMessage() for r in caplog.records]
+        assert "error" not in _event_statuses(events)
+
+    def test_a_cell_present_in_the_code_logs_nothing(self, caplog):
+        code = self.CODE.replace("${url}    https://example.com",
+                                 "${url}    https://example.com\n${opt}    " + self.CELL)
+        with caplog.at_level("WARNING"):
+            self._run(_make_run_crew_result(raw_code=code)._replace(option_cells=(self.CELL,)))
+        assert self.MSG not in [r.getMessage() for r in caplog.records]
+
+    def test_an_eight_member_result_has_no_cells(self):
+        seen, events = self._run(tuple(_make_run_crew_result(raw_code=self.CODE))[:8])
+        assert seen["kwargs"]["option_cells"] == ()
+        assert "error" not in _event_statuses(events)
 
 
 class TestSecretFieldsReachTheGate:
