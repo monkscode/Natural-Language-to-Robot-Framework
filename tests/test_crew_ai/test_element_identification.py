@@ -1366,6 +1366,26 @@ class TestRecordedDropdown:
         _, _, check = self._merge(self.PLAN, self.IDS, entry)
         assert check["all_locators"] == []
 
+    def test_read_step_takes_read_stability(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator="xpath=//div[2]/div[1]/a[1]",
+                            read_stability="positional")
+        _, _, check = self._merge(self.PLAN, self.IDS, entry)
+        assert entry["stability"] == "stable"
+        assert check["locator"] == "xpath=//div[2]/div[1]/a[1]"
+        assert check["stability"] == "positional"
+
+    def test_read_step_without_read_stability_keeps_the_entry_stability(self):
+        # An older browser-service sends no read_stability: today's behaviour.
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]', stability="volatile")
+        _, _, check = self._merge(self.PLAN, self.IDS, entry)
+        assert check["stability"] == "volatile"
+
+    def test_choose_step_ignores_read_stability(self):
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]',
+                            read_stability="positional")
+        _, choose, _ = self._merge(self.PLAN, self.IDS, entry)
+        assert choose["stability"] == "stable"
+
     def test_empty_read_locator_makes_the_check_a_placeholder(self):
         entry = self._entry(option_locator="css=li >> text=Red", read_locator="")
         _, choose, check = self._merge(self.PLAN, self.IDS, entry)
@@ -2334,6 +2354,26 @@ def test_a_secret_inside_read_locator_makes_the_read_after_the_pick_not_found():
     _, choose, check = merge_locators(TestRecordedDropdown.PLAN, {1: "elem_2", 2: "elem_2"}, {"elem_2": out})
     assert choose["found"] is True and choose["option_locator"] == 'role=option[name="Germany"]'
     assert check["found"] is False and "locator" not in check
+
+
+def test_a_secret_inside_read_locator_drops_its_read_stability():
+    # read_stability described the emptied locator; bs itself sends it only beside a non-empty read_locator.
+    entry = _found(option_locator='role=option[name="Germany"]', option_typed=False,
+                   read_locator='text="Signed in as alice"', read_stability="positional")
+    out = _swap("alice", entry)
+    assert out["read_locator"] == ""
+    assert "read_stability" not in out
+    _, _, check = merge_locators(TestRecordedDropdown.PLAN, {1: "elem_2", 2: "elem_2"}, {"elem_2": out})
+    assert check["found"] is False
+    assert "stability" not in check
+
+
+def test_no_secret_in_the_read_locator_keeps_read_stability():
+    entry = _found(option_locator='role=option[name="Germany (alice)"]', option_typed=True,
+                   read_locator='[id="x"]', read_stability="positional")
+    out = _swap("alice", entry)
+    assert out["read_locator"] == '[id="x"]'
+    assert out["read_stability"] == "positional"
 
 
 def test_no_secret_in_the_new_keys_keeps_them_unchanged():
