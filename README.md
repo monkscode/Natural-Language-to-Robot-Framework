@@ -93,8 +93,9 @@ cd Natural-Language-to-Robot-Framework
 ```
 
 > 💳 **Vertex AI needs a billing account.** Use a Google Cloud project linked to a Cloud
-> Billing account. Signing up for Google Cloud's free trial creates one, but for sign-ups
-> from 16 November 2026 its $300 credit no longer covers Vertex AI. No billing account? Use a free
+> Billing account. Signing up for Google Cloud's free trial creates one, but if you sign up,
+> or upgrade to a paid account, on or after 16 November 2026, its $300 credit no longer
+> covers Vertex AI. No billing account? Use a free
 > Google AI Studio key instead: skip step 2, in step 3 set `MODEL_PROVIDER=gemini` and
 > `GEMINI_API_KEY` (from https://aistudio.google.com/apikey) in `src/backend/.env`, and
 > in step 4 start with plain `docker compose up -d`.
