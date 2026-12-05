@@ -10,7 +10,7 @@ import pytest
 
 from src.backend.core.config import settings
 from src.backend.auth import jwt_utils
-from src.backend.auth.repository import hash_password, verify_password
+from src.backend.auth.repository import PasswordTooLong, hash_password, verify_password
 
 
 @pytest.fixture
@@ -42,6 +42,21 @@ def test_password_hash_roundtrip():
     assert hashed != "S3cretpw!"
     assert verify_password("S3cretpw!", hashed) is True
     assert verify_password("wrong-password", hashed) is False
+
+
+def test_hash_password_refuses_73_ascii_bytes():
+    with pytest.raises(PasswordTooLong, match="^password longer than 72 bytes$"):
+        hash_password("a" * 73)
+
+
+def test_hash_password_refuses_74_utf8_bytes():
+    with pytest.raises(PasswordTooLong):
+        hash_password("é" * 37)
+
+
+def test_hash_password_accepts_72_utf8_bytes():
+    hashed = hash_password("é" * 36)
+    assert verify_password("é" * 36, hashed) is True
 
 
 def test_verify_password_handles_missing_hash():
