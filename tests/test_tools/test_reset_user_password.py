@@ -5,10 +5,11 @@ from unittest.mock import patch
 import pytest
 
 
-def test_refuses_a_password_over_the_bcrypt_limit(capsys):
+@pytest.mark.parametrize("password", ["a" * 73, "é" * 37])
+def test_refuses_a_password_over_the_bcrypt_limit(capsys, password):
     from tools.reset_user_password import prompt_new_password
 
-    with patch("tools.reset_user_password.getpass.getpass", return_value="a" * 73):
+    with patch("tools.reset_user_password.getpass.getpass", return_value=password):
         with pytest.raises(SystemExit) as exc:
             prompt_new_password()
 
@@ -16,8 +17,9 @@ def test_refuses_a_password_over_the_bcrypt_limit(capsys):
     assert "at most 72 bytes (bcrypt limit)" in capsys.readouterr().out
 
 
-def test_accepts_a_password_at_the_limit():
+@pytest.mark.parametrize("password", ["a" * 72, "é" * 36])
+def test_accepts_a_password_at_the_limit(password):
     from tools.reset_user_password import prompt_new_password
 
-    with patch("tools.reset_user_password.getpass.getpass", side_effect=["a" * 72, "a" * 72]):
-        assert prompt_new_password() == "a" * 72
+    with patch("tools.reset_user_password.getpass.getpass", side_effect=[password, password]):
+        assert prompt_new_password() == password
