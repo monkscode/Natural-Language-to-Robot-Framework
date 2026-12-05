@@ -120,6 +120,7 @@ def test_control_a_name_row_without_a_template_keeps_the_rewrite(name_row):
     "    ...    [ Template ]    Check Pair",
     "    ...    [TEMPLATE]    Check Pair",
     "    # why\n    ...    [Template]    Check Pair",        # a comment line between the name row and the `...`
+    "\n    ...    [Template]    Check Pair",                 # a blank line between the name row and the `...`
 ])
 def test_a_template_on_a_line_continuing_the_test_name_row_leaves_the_test_alone(continuation):
     raw = f"*** Test Cases ***\nT\n{continuation}\n    Should Be True    $status\n"
@@ -128,6 +129,7 @@ def test_a_template_on_a_line_continuing_the_test_name_row_leaves_the_test_alone
 
 @pytest.mark.parametrize("lines", [
     "    ...    Log    x",                                  # continues the name row, no template
+    "    [Documentation]    d\n    ...    [Template]    Check Pair",  # continues a setting row: documentation text
     "    Log    x\n    ...    [Template]    Check Pair",     # continues a body step: an argument of Log
     "    Log    x\n...    [Template]    Check Pair",         # the same, unindented
 ])
