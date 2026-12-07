@@ -38,12 +38,13 @@ from src.backend.crew_ai.tasks import (
 )
 
 
-# Today's description order for the 8 conditional blocks — the fail-open
+# Today's description order for the 9 conditional blocks — the fail-open
 # path must reproduce it exactly.
 ALL_CONDITIONAL_BLOCKS = [
     "STABILITY_WARNING_RULES",
     "CONDITIONAL_LOGIC_HANDLING",
     "LOOP_HANDLING",
+    "REPEAT_UNTIL_HANDLING",
     "DROPDOWN_HANDLING",
     "CHECKBOX_RADIO_HANDLING",
     "FILE_UPLOAD_HANDLING",
@@ -180,6 +181,13 @@ class TestTriggerTable:
         # LOOP: loop_type truthy OR keyword == "Get Elements"
         ({"loop_type": "FOR", "loop_source": "id=items"}, "LOOP_HANDLING"),
         ({"keyword": "Get Elements"}, "LOOP_HANDLING"),
+        # REPEAT_UNTIL: loop_type REPEAT or UNTIL (any case) — and NOT
+        # LOOP_HANDLING, whose for-each rule contradicts a repeat-until,
+        # even when the planner adds loop_source
+        ({"loop_type": "REPEAT"}, "REPEAT_UNTIL_HANDLING"),
+        ({"loop_type": "repeat"}, "REPEAT_UNTIL_HANDLING"),
+        ({"keyword": "Get Text", "loop_type": "UNTIL",
+          "loop_source": "month label"}, "REPEAT_UNTIL_HANDLING"),
         # CONDITIONAL: condition_type or condition_value truthy
         ({"condition_type": "IF"}, "CONDITIONAL_LOGIC_HANDLING"),
         ({"condition_value": "${total} > 100"}, "CONDITIONAL_LOGIC_HANDLING"),
@@ -301,6 +309,13 @@ class TestTriggerTable:
         steps = [_step_with(element_type="COLLECTION", keyword="Get Text")]
         assert "LOOP_HANDLING" in select_conditional_blocks(steps)
 
+    def test_repeat_step_on_collection_gets_both_loop_blocks(self):
+        """The collection signal is independent of loop_type: a REPEAT step
+        whose locator matches many still needs the strict-mode rules."""
+        steps = [_step_with(loop_type="REPEAT", element_type="collection")]
+        assert select_conditional_blocks(steps) == [
+            "LOOP_HANDLING", "REPEAT_UNTIL_HANDLING"]
+
     def test_found_false_placeholder_step_needs_no_blocks(self):
         """found:false steps carry only plan fields + found=False — the
         placeholder contract lives in LOCATOR_RULES (core, always sent)."""
@@ -402,6 +417,7 @@ class TestAssembleTaskComposition:
         "STABILITY_WARNING_RULES": {"stability": "positional"},
         "CONDITIONAL_LOGIC_HANDLING": {"condition_type": "IF"},
         "LOOP_HANDLING": {"loop_type": "FOR", "loop_source": "id=items"},
+        "REPEAT_UNTIL_HANDLING": {"loop_type": "REPEAT"},
         "DROPDOWN_HANDLING": {"element_type": "select"},
         "CHECKBOX_RADIO_HANDLING": {"element_type": "checkbox"},
         "FILE_UPLOAD_HANDLING": {"element_type": "file-upload"},

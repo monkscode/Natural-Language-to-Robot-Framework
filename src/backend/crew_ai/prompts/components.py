@@ -320,6 +320,28 @@ is — it just sends Browser hunting for one and fails with
 6. Always close with `END`
 """
 
+    REPEAT_UNTIL_HANDLING = """
+--- REPEAT UNTIL (loop_type "REPEAT" ... "UNTIL") ---
+Consecutive steps with loop_type "REPEAT", followed by a `Get Text` step with loop_type "UNTIL", are ONE loop: do the REPEAT steps, read the UNTIL element, stop when it shows the UNTIL value. Steps before the REPEAT steps run once, before the loop. Assert the value after the loop, so a loop that never reaches it fails.
+
+*Input Steps:*
+```
+Step 1: {"keyword": "Click", "element_description": "› next month arrow", "loop_type": "REPEAT"}
+Step 2: {"keyword": "Get Text", "element_description": "month label", "value": "September 2026", "loop_type": "UNTIL"}
+```
+
+*Output Code:*
+```robot
+    FOR    ${attempt}    IN RANGE    50
+        Click    ${next_month_locator}
+        ${month_text}=    Get Text    ${month_label_locator}
+        ${reached}=    Run Keyword And Return Status    Should Contain    ${month_text}    September 2026    ignore_case=True
+        IF    ${reached}    BREAK
+    END
+    Should Contain    ${month_text}    September 2026    ignore_case=True
+```
+"""
+
     DROPDOWN_HANDLING = """
 --- HANDLING DROPDOWNS BASED ON element_type AND dropdown_framework ---
 ⚠️ **CRITICAL**: Check `dropdown_framework` FIRST. If present (non-empty), it
