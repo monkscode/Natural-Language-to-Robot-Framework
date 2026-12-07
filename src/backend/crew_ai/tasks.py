@@ -24,7 +24,7 @@ class PlannedStep(BaseModel):
     # Optional fields for conditional logic and loops
     condition_type: Optional[str] = Field(default=None, description="IF for conditional steps")
     condition_value: Optional[str] = Field(default=None, description="Condition expression")
-    loop_type: Optional[str] = Field(default=None, description="FOR for loop steps")
+    loop_type: Optional[str] = Field(default=None, description="FOR (each item of a collection); REPEAT / UNTIL (repeat until the page shows a text)")
     loop_source: Optional[str] = Field(default=None, description="Element containing items to loop")
     condition_expression: Optional[str] = Field(default=None, description="Expression for Should Be True")
 
@@ -222,7 +222,7 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
 # ═══════════════════════════════════════════════════════════════════════════
 # DETERMINISTIC PROMPT COMPOSER (Task 24R Stage 2)
 # ═══════════════════════════════════════════════════════════════════════════
-# The 8 element-type blocks are included only when a MERGED step's own
+# The 9 element-type blocks are included only when a MERGED step's own
 # routing fields need them (plan §B trigger table — each trigger reads the
 # same fields its block routes on). Fail-open: ANY doubt or exception →
 # include ALL blocks and ship the steps JSON verbatim = today's prompt.
@@ -246,7 +246,7 @@ def _needs_conditional(step: dict) -> bool:
 def _needs_loop(step: dict) -> bool:
     # Either loop key is enough, mirroring _needs_conditional: LOOP_HANDLING
     # routes on loop_type AND loop_source, so a step carrying only one of
-    # them still needs the block.
+    # them still needs the block (unless loop_type is REPEAT/UNTIL, below).
     #
     # element_type == "collection" is the third signal, and the one the
     # planner cannot give us: the service classifies a multi-match element as
@@ -260,10 +260,16 @@ def _needs_loop(step: dict) -> bool:
     # _needs_checkbox_radio, _needs_file_upload and _needs_date_picker all
     # route on element_type.
     return (
-        bool(step.get("loop_type") or step.get("loop_source"))
+        # REPEAT/UNTIL loop keys mean repeat-until; this block's for-each rule contradicts it.
+        (bool(step.get("loop_type") or step.get("loop_source"))
+         and not _needs_repeat_until(step))
         or _norm(step.get("element_type")) == "collection"
         or _norm(step.get("keyword")) == "get elements"
     )
+
+
+def _needs_repeat_until(step: dict) -> bool:
+    return _norm(step.get("loop_type")) in ("repeat", "until")
 
 
 def _needs_dropdown(step: dict) -> bool:
@@ -326,6 +332,7 @@ _ASSEMBLER_RULE_SECTIONS = (
     ("VALIDATION_RULES", None),
     ("CONDITIONAL_LOGIC_HANDLING", _needs_conditional),
     ("LOOP_HANDLING", _needs_loop),
+    ("REPEAT_UNTIL_HANDLING", _needs_repeat_until),
     ("DROPDOWN_HANDLING", _needs_dropdown),
     ("CHECKBOX_RADIO_HANDLING", _needs_checkbox_radio),
     ("FILE_UPLOAD_HANDLING", _needs_file_upload),

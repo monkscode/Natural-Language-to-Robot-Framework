@@ -320,6 +320,28 @@ is — it just sends Browser hunting for one and fails with
 6. Always close with `END`
 """
 
+    REPEAT_UNTIL_HANDLING = """
+--- REPEAT UNTIL (loop_type "REPEAT" ... "UNTIL") ---
+Consecutive steps with loop_type "REPEAT", followed by a `Get Text` step with loop_type "UNTIL", are ONE loop: do the REPEAT steps, read the UNTIL element, stop when it shows the UNTIL value. Steps before the REPEAT steps run once, before the loop. Assert the value after the loop, so a loop that never reaches it fails.
+
+*Input Steps:*
+```
+Step 1: {"keyword": "Click", "element_description": "› next month arrow", "loop_type": "REPEAT"}
+Step 2: {"keyword": "Get Text", "element_description": "month label", "value": "September 2026", "loop_type": "UNTIL"}
+```
+
+*Output Code:*
+```robot
+    FOR    ${attempt}    IN RANGE    50
+        Click    ${next_month_locator}
+        ${month_text}=    Get Text    ${month_label_locator}
+        ${reached}=    Run Keyword And Return Status    Should Contain    ${month_text}    September 2026    ignore_case=True
+        IF    ${reached}    BREAK
+    END
+    Should Contain    ${month_text}    September 2026    ignore_case=True
+```
+"""
+
     DROPDOWN_HANDLING = """
 --- HANDLING DROPDOWNS BASED ON element_type AND dropdown_framework ---
 ⚠️ **CRITICAL**: Check `dropdown_framework` FIRST. If present (non-empty), it
@@ -799,6 +821,12 @@ displayed") and element states (checked, enabled, disabled, shows an error).
 If the user's query implies a loop (e.g., "for every link", "for each item"), you must structure the output JSON for that step with two additional keys: `loop_type` and `loop_source`.
 *   `loop_type`: Should be "FOR".
 *   `loop_source`: Should be the element that contains the items to loop over (e.g., "the main menu").
+
+--- REPEATING UNTIL THE PAGE SHOWS A TEXT ---
+When the user asks to repeat actions until the page shows a text ("click Next until it says Done", "keep calculating again until the screen shows 5", "use the › arrow to go forward to September 2026"):
+*   Plan the repeated actions once, in order, each with loop_type = "REPEAT". Steps done once before them stay ordinary steps.
+*   Right after them, plan a `Get Text` step on the element that shows the text (e.g. "month label in the calendar header"), value = the text, loop_type = "UNTIL".
+*   "Wait until X appears" repeats nothing: it is a wait.
 """
 
     PLANNING_OUTPUT_RULES = """
