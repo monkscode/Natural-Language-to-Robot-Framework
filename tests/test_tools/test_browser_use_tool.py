@@ -271,6 +271,16 @@ class TestLocatorMappingFoundEntries:
         mapping = _run_mapping(tool, [_found("elem_1", "css=#dd", read_locator="")])
         assert mapping["elem_1"]["read_locator"] == ""
 
+    def test_read_stability_is_copied_into_the_mapping(self, tool):
+        """bs sends read_stability beside a non-empty read_locator; an older bs sends none."""
+        mapping = _run_mapping(tool, [
+            _found("elem_1", "css=#dd", stability="stable",
+                   read_locator="xpath=//div[2]/div[1]/a[1]", read_stability="positional"),
+            _found("elem_2", "css=#dd2", read_locator='[id="x"]'),
+        ])
+        assert mapping["elem_1"]["read_stability"] == "positional"
+        assert "read_stability" not in mapping["elem_2"]
+
     def test_dropdown_keys_absent_without_the_record_tier(self, tool):
         mapping = _run_mapping(tool, [_found("elem_1", "id=username")])
         for key in ("option_locator", "option_typed", "read_locator"):

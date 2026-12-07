@@ -678,8 +678,10 @@ def merge_locators(
                     IdentifiedElement(**plan_fields, found=False).model_dump(exclude_none=True)
                 )
                 continue
-            # all_locators would still hold the opener's old-text candidates: drop them.
-            entry = {**entry, "best_locator": entry["read_locator"], "all_locators": []}
+            # all_locators would still hold the opener's old-text candidates: drop them. The entry's own
+            # stability describes the opener; an older bs sends no read_stability, so keep it then.
+            entry = {**entry, "best_locator": entry["read_locator"], "all_locators": [],
+                     "stability": entry.get("read_stability") or entry.get("stability")}
         merged.append(_identified_from_entry(plan_fields, entry, carry_option=role == "choose"))
     return merged
 
@@ -910,15 +912,17 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
 
 def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
     """`entry` without a recorded option / read locator holding any stored value, the element's own included
-    (option_typed goes with option_locator). A reference inside an option locator would be escaped by robot_cell
-    and break, and a read locator that names a stored value reads text holding it, so neither is swapped:
-    option_locator is dropped (no expansion); read_locator is set to "", so
+    (option_typed goes with option_locator, read_stability with read_locator). A reference inside an option
+    locator would be escaped by robot_cell and break, and a read locator that names a stored value reads text
+    holding it, so neither is swapped: option_locator is dropped (no expansion); read_locator is set to "", so
     `_read_is_placeholder` reports the read as not found instead of reusing the opener's pre-pick locator.
     Unchanged: the same dict."""
     drop = [key for key in ("option_locator", "read_locator")
             if isinstance(entry.get(key), str) and _swap_text(entry[key], "locator", name_of_value) != entry[key]]
     if "option_locator" in drop:
         drop.append("option_typed")
+    if "read_locator" in drop:
+        drop.append("read_stability")
     out = {k: v for k, v in entry.items() if k not in drop} if drop else entry
     if "read_locator" in drop:
         out["read_locator"] = ""
