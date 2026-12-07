@@ -12,7 +12,7 @@ dumps of the 30 official 2026-07-11 bench runs):
     always exactly 1 entry), empty-string fields, stability:"stable".
 
 Design under test (plan §B):
-  - Trigger table: 8 conditional blocks included only when a MERGED step's
+  - Trigger table: 9 conditional blocks included only when a MERGED step's
     own routing fields need them — the same fields each block routes on.
   - Fail-open: ANY doubt or exception → include ALL blocks + ship the
     original steps JSON verbatim = today's prompt exactly.
@@ -178,7 +178,7 @@ class TestTriggerTable:
         # STATE_VERIFICATION: keyword ∈ {"Get Classes", "Get Attribute"}
         ({"keyword": "Get Classes"}, "STATE_VERIFICATION_HANDLING"),
         ({"keyword": "Get Attribute"}, "STATE_VERIFICATION_HANDLING"),
-        # LOOP: loop_type truthy OR keyword == "Get Elements"
+        # LOOP: loop_type truthy (not REPEAT/UNTIL) OR keyword == "Get Elements"
         ({"loop_type": "FOR", "loop_source": "id=items"}, "LOOP_HANDLING"),
         ({"keyword": "Get Elements"}, "LOOP_HANDLING"),
         # REPEAT_UNTIL: loop_type REPEAT or UNTIL (any case) — and NOT

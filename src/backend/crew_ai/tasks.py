@@ -246,7 +246,7 @@ def _needs_conditional(step: dict) -> bool:
 def _needs_loop(step: dict) -> bool:
     # Either loop key is enough, mirroring _needs_conditional: LOOP_HANDLING
     # routes on loop_type AND loop_source, so a step carrying only one of
-    # them still needs the block.
+    # them still needs the block (unless loop_type is REPEAT/UNTIL, below).
     #
     # element_type == "collection" is the third signal, and the one the
     # planner cannot give us: the service classifies a multi-match element as
