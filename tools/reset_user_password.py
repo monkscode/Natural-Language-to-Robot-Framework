@@ -21,7 +21,7 @@ would land in shell history and process listings.)
 import getpass
 import sys
 
-from src.backend.auth.repository import MAX_PASSWORD_BYTES, UserRepository
+from src.backend.auth.repository import BCRYPT_MAX_BYTES, UserRepository
 
 MIN_LEN = 8
 
@@ -31,8 +31,8 @@ def prompt_new_password() -> str:
     if len(new_password) < MIN_LEN:
         print(f"refusing: password must be at least {MIN_LEN} characters")
         sys.exit(2)
-    if len(new_password.encode("utf-8")) > MAX_PASSWORD_BYTES:
-        print(f"refusing: password must be at most {MAX_PASSWORD_BYTES} bytes (bcrypt limit)")
+    if len(new_password.encode("utf-8")) > BCRYPT_MAX_BYTES:
+        print(f"refusing: password must be at most {BCRYPT_MAX_BYTES} bytes (bcrypt limit)")
         sys.exit(2)
     if getpass.getpass("Confirm new password: ") != new_password:
         print("refusing: passwords do not match")
