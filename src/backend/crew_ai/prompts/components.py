@@ -799,6 +799,12 @@ displayed") and element states (checked, enabled, disabled, shows an error).
 If the user's query implies a loop (e.g., "for every link", "for each item"), you must structure the output JSON for that step with two additional keys: `loop_type` and `loop_source`.
 *   `loop_type`: Should be "FOR".
 *   `loop_source`: Should be the element that contains the items to loop over (e.g., "the main menu").
+
+--- REPEATING UNTIL THE PAGE SHOWS A TEXT ---
+When the user asks to repeat actions until the page shows a text ("click Next until it says Done", "keep calculating again until the screen shows 5", "use the › arrow to go forward to September 2026"):
+*   Plan the repeated actions once, in order, each with loop_type = "REPEAT". Steps done once before them stay ordinary steps.
+*   Right after them, plan a `Get Text` step on the element that shows the text (e.g. "month label in the calendar header"), value = the text, loop_type = "UNTIL".
+*   "Wait until X appears" repeats nothing: it is a wait.
 """
 
     PLANNING_OUTPUT_RULES = """

@@ -24,7 +24,7 @@ class PlannedStep(BaseModel):
     # Optional fields for conditional logic and loops
     condition_type: Optional[str] = Field(default=None, description="IF for conditional steps")
     condition_value: Optional[str] = Field(default=None, description="Condition expression")
-    loop_type: Optional[str] = Field(default=None, description="FOR for loop steps")
+    loop_type: Optional[str] = Field(default=None, description="FOR (each item of a collection); REPEAT / UNTIL (repeat until the page shows a text)")
     loop_source: Optional[str] = Field(default=None, description="Element containing items to loop")
     condition_expression: Optional[str] = Field(default=None, description="Expression for Should Be True")
 
