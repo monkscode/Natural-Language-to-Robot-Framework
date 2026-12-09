@@ -2,13 +2,14 @@ from crewai import Crew, Process
 from src.backend.crew_ai.agents import RobotAgents
 from pydantic import ValidationError
 from src.backend.crew_ai.tasks import RobotTasks, PlanOutput, _extract_json_by_key
-from src.backend.crew_ai.element_identification import identify_elements
+from src.backend.crew_ai.element_identification import identify_elements, extract_plan_url
 from src.backend.crew_ai.llm_output_cleaner import LLMOutputCleaner
 from src.backend.crew_ai.callbacks import get_crew_callbacks
 from src.backend.core.workflow_metrics import WorkflowMetrics, count_tokens
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from datetime import datetime
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 import json
 import os
 import re
@@ -141,6 +142,45 @@ def extract_url_from_query(query: str) -> str | None:
 
     logger.info("No URL in query; proceeding without domain scoping")
     return None
+
+
+NO_SITE_MESSAGE = (
+    'Your request names no website, so there is nowhere to search. Add the site to your request, '
+    'for example: "Open https://en.wikipedia.org and search for robot framework tutorials".'
+)
+
+# A search-engine home host; the captured group is the word a query uses to ask for that engine.
+_ENGINE_HOME_RE = re.compile(
+    r"(?:www\.)?(?:(google)\.[a-z]{2,3}(?:\.[a-z]{2})?|(bing|duckduckgo)\.com|(?:search\.)?(yahoo)\.com)")
+
+
+class NoSiteNamedError(Exception):
+    """The request names no website (#225); its message is NO_SITE_MESSAGE."""
+
+
+def names_no_site(plan_steps: list[dict], query: str) -> bool:
+    """True when neither the request nor the plan names a site to open (#225).
+
+    The planner sends a site-less search to a search engine, which answers a
+    headless browser with a CAPTCHA, so the run fails silently. A plan URL
+    still counts as "no site" when it is an engine home the user never named
+    ("Open Google and search ..." names one; mail.google.com is not a home).
+    """
+    if extract_url_from_query(query) is not None:
+        return False
+    plan_url = extract_plan_url(plan_steps)  # without the query: the plan alone
+    if plan_url is None:
+        return True
+    # The browser service completes a missing scheme, so "www.google.com" is a home too.
+    try:
+        host = urlsplit(plan_url if "://" in plan_url else "//" + plan_url).hostname or ""
+    except ValueError:  # e.g. "http://[x": an unparsable URL is not an engine home
+        return False
+    match = _ENGINE_HOME_RE.fullmatch(host)
+    if match is None:
+        return False
+    engine_word = next(group for group in match.groups() if group)
+    return re.search(rf"\b{engine_word}\b", query, re.IGNORECASE) is None
 
 
 def _validated_plan_steps(raw_steps: list) -> list:
@@ -538,6 +578,9 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
             except ValueError:
                 _raise_salvage_give_up(agents.planner_llm)
                 raise
+            if names_no_site(plan_step_dicts, query):
+                logger.info("🛑 Request names no website; stopping before element identification (#225)")
+                raise NoSiteNamedError(NO_SITE_MESSAGE)
 
             # ── Deterministic element stage (Task 16) ──
             # ONE batch tool call, full contract merged onto the steps; tool
