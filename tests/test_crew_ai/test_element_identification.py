@@ -453,8 +453,7 @@ class TestExtractPlanUrlFromUserQuery:
     def test_a_navigation_step_still_wins_over_the_query(self):
         """The plan is the more specific signal — the query is the backstop.
         A user query naming one site while the plan navigates to another must
-        not be overridden (multi-site plans, and the search-engine default of
-        output rule 5, both depend on this ordering)."""
+        not be overridden (multi-site plans depend on this ordering)."""
         steps = [_step("New Page", value="https://explicit-nav.com")]
         assert extract_plan_url(steps, self.QUERY) == "https://explicit-nav.com"
 

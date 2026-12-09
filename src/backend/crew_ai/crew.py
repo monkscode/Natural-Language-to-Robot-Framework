@@ -161,8 +161,8 @@ class NoSiteNamedError(Exception):
 def names_no_site(plan_steps: list[dict], query: str) -> bool:
     """True when neither the request nor the plan names a site to open (#225).
 
-    The planner sends a site-less search to a search engine, which answers a
-    headless browser with a CAPTCHA, so the run fails silently. A plan URL
+    A site-less search sent to a search engine gets a CAPTCHA in a headless
+    browser, so the run would fail silently. A plan URL
     still counts as "no site" when it is an engine home the user never named
     ("Open Google and search ..." names one; mail.google.com is not a home).
     """
@@ -660,6 +660,8 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
                 tuple(identification.get("option_cells") or ()),
             )
 
+        except NoSiteNamedError:  # a user-input stop, already logged at INFO: not a workflow failure
+            raise
         except Exception as e:
             error_msg = str(e)
 

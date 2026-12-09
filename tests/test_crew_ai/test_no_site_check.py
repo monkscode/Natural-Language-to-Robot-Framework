@@ -14,6 +14,7 @@ Covers:
 Depends on: src.backend.crew_ai.crew, tests.test_crew_ai.test_crew_run helpers.
 """
 
+import logging
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
@@ -62,7 +63,8 @@ def test_names_no_site(query, plan, expected):
     assert names_no_site(plan, query) is expected
 
 
-def test_run_crew_stops_before_element_identification():
+def _run_no_site_crew():
+    """run_crew on a no-site query with a google plan; returns (error, identify, tasks, Crew) mocks."""
     agents_mock = _make_agents_mock()
     tasks_mock, plan_task, _ = _make_tasks_mock()
     plan_task.output.pydantic.steps = _plan("https://www.google.com")
@@ -87,11 +89,27 @@ def test_run_crew_stops_before_element_identification():
         with pytest.raises(NoSiteNamedError) as raised:
             run_crew(_SEARCH_QUERY, "gemini", "gemini-2.5-flash")
 
-    assert str(raised.value) == (
+    return raised.value, mock_identify, tasks_mock, mock_crew_cls
+
+
+def test_run_crew_stops_before_element_identification():
+    error, mock_identify, tasks_mock, mock_crew_cls = _run_no_site_crew()
+
+    assert str(error) == (
         'Your request names no website, so there is nowhere to search. Add the site to your request, '
         'for example: "Open https://en.wikipedia.org and search for robot framework tutorials".'
     )
-    assert NO_SITE_MESSAGE == str(raised.value)
+    assert NO_SITE_MESSAGE == str(error)
     mock_identify.assert_not_called()
     tasks_mock.assemble_code_task.assert_not_called()
     assert mock_crew_cls.return_value.kickoff.call_count == 1  # the planner only
+
+
+def test_the_no_site_stop_logs_no_error(caplog):
+    """A user-input stop is not a workflow failure: no ERROR line from the crew module."""
+    with caplog.at_level(logging.INFO, logger="src.backend.crew_ai.crew"):
+        _run_no_site_crew()
+
+    crew_records = [r for r in caplog.records if r.name == "src.backend.crew_ai.crew"]
+    assert any("names no website" in r.getMessage() for r in crew_records)  # control: capture works
+    assert [r.getMessage() for r in crew_records if r.levelno >= logging.ERROR] == []

@@ -364,9 +364,9 @@ def extract_plan_url(steps: list[Any], user_query: str = "") -> str | None:
     # `value` and the destination sometimes rode along. All 34 of those user
     # queries state the URL in plain text.
     #
-    # Runs last on purpose: the plan is the more specific signal, and output
-    # rule 5's search-engine default must be able to send a URL-bearing query
-    # somewhere other than the URL it names.
+    # Runs last on purpose: the plan is the more specific signal, and a
+    # multi-site plan must be able to send a URL-bearing query somewhere
+    # other than the URL it names.
     return _recover_embedded_url(user_query)
 
 
