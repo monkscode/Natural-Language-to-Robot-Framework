@@ -87,9 +87,12 @@ class TestBrowserInitInstructionsAreGone:
         assert ("DO NOT add popup dismissal"
                 in PromptComponents.PLANNING_OUTPUT_RULES)
 
-    def test_the_web_search_default_url_rule_survives_renumbering(self):
+    def test_the_no_site_rule_is_rule_5_and_names_no_search_engine(self):
         from src.backend.crew_ai.prompts.components import PromptComponents
-        assert "https://www.google.com" in PromptComponents.PLANNING_OUTPUT_RULES
+        rules = PromptComponents.PLANNING_OUTPUT_RULES
+        assert ("5.  If the query names no website (no URL and no site name), do not choose one: "
+                "plan no step that opens a page.") in rules
+        assert "google" not in rules.lower()
 
 
 class TestRepeatUntilLoopRule:

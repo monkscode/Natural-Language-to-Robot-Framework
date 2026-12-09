@@ -11,7 +11,7 @@ import threading
 from typing import AsyncGenerator, Generator, Dict, Any
 from datetime import datetime, timezone
 
-from src.backend.crew_ai.crew import run_crew, extract_url_from_query
+from src.backend.crew_ai.crew import run_crew, extract_url_from_query, NoSiteNamedError
 from src.backend.crew_ai.element_identification import not_found_lines, not_found_notice
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from src.backend.crew_ai.robot_code_normalizer import (
@@ -1065,6 +1065,12 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
                 complete_event["dryrun_message"] = redact_secrets(gate["message"])
         yield complete_event
 
+    except NoSiteNamedError as e:
+        logging.info("Request names no website; told the user to add one (#225)")
+        _safe_delete_temp_metrics(workflow_id)
+        _safe_evict_hint_metadata(workflow_id)
+        # The sentence is the whole message: a generic prefix would read as a crash.
+        yield {"status": "error", "message": str(e), "workflow_id": workflow_id}
     except (json.JSONDecodeError, AttributeError, ValueError) as e:
         logging.error("Failed to generate valid Robot Framework code: %s", e)
         _safe_delete_temp_metrics(workflow_id)

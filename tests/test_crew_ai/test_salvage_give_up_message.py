@@ -44,7 +44,7 @@ def _ok(text):
     return {"mock_response": text}
 
 
-def _drive(answers, tmp_path):
+def _drive(answers, tmp_path, query="open example.com"):
     """Run one workflow. Returns (its last error/complete event, what run_crew raised or
     None, the run's RobotAgents, the requests sent)."""
     import src.backend.crew_ai.crew as crew_mod
@@ -83,7 +83,7 @@ def _drive(answers, tmp_path):
              "code": code, "dryrun_status": "passed", "repair_usage": {}}), \
          patch.object(ws, "get_temp_metrics_storage"), patch.object(ws, "get_workflow_metrics_collector"), \
          patch.object(ws, "get_run_registry"):
-        events = [e for e in ws.run_agentic_workflow("open example.com", "vertex", "gemini-3.8-flash")
+        events = [e for e in ws.run_agentic_workflow(query, "vertex", "gemini-3.8-flash")
                   if e.get("status") in ("error", "complete")]
     return events[-1], (raised[0] if raised else None), built[0], seen
 
@@ -170,3 +170,20 @@ class TestAssembler:
         assert len(seen) == 6
         assert exc is agents.llm._salvage_give_up[1]
         _assert_provider_sentence(event, exc)
+
+
+class TestNoSite:
+    def test_a_site_less_search_shows_only_the_no_site_sentence(self, tmp_path):
+        """#225: the planner's google.com fallback for a request naming no site stops the run
+        after the planner, and the user reads the sentence alone, with no generic prefix."""
+        from src.backend.crew_ai.crew import NO_SITE_MESSAGE, NoSiteNamedError
+
+        google_plan = json.dumps({"steps": [
+            {"step_description": "open google", "keyword": "New Page", "value": "https://www.google.com"}]})
+        event, exc, agents, seen = _drive(
+            [_ok(google_plan)], tmp_path,
+            query="Search for robot framework tutorials and get the title of the first result")
+        assert isinstance(exc, NoSiteNamedError)
+        assert event["status"] == "error"
+        assert event["message"] == NO_SITE_MESSAGE
+        assert len(seen) == 1  # the planner's request only: no assembler call
