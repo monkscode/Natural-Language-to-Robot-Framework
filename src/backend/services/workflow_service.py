@@ -17,6 +17,7 @@ from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from src.backend.crew_ai.robot_code_normalizer import (
     insert_change_waits,
     remove_change_waits,
+    remove_row_click_guard,
     typed_secret_names,
     warn_missing_option_locators,
 )
@@ -1737,9 +1738,9 @@ async def _stream_docker_execution(
         # still worth having for API callers that poll rather than gate on the
         # stream — every step this write sits behind is a step it can lose a
         # race by, for those callers.
-        # The two change-wait lines are the framework's, not the assembler's: learning must
-        # not score them or show them back to the LLM. The test that ran keeps them.
-        learning_code = remove_change_waits(robot_code)
+        # The two change-wait lines and the three row-click guard lines (#222) are the framework's, not the
+        # assembler's: learning must not score them or show them back to the LLM. The test that ran keeps them.
+        learning_code = remove_row_click_guard(remove_change_waits(robot_code))
         learning_ctx = await asyncio.to_thread(
             _process_learning_record, run_id, user_query, learning_code, result)
 

@@ -32,10 +32,11 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies eight smaller deterministic rules defined
+The same cleanup step also applies nine smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
 `rewrite_visibility_checks_to_wait`, `rewrite_select_text_reads`,
-`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_empty_loop_checks` and `rewrite_should_be_true_messages`.
+`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_empty_loop_checks`,
+`rewrite_should_be_true_messages` and `rewrite_row_click_loops`.
 The org-secret rules have their own section: `link_secret_fields` (first in that step, #166),
 `rewrite_secret_fills` (last, #131), `restore_secret_placeholders` (for the repair LLM) and
 `typed_secret_names` (the workflow's secret-not-typed signal).
@@ -45,20 +46,21 @@ Two further public functions are not part of that cleanup step:
 browser-service marked as changed by an earlier action, and
 `remove_change_waits` is its exact inverse. `insert_change_waits` runs after
 generation and after every dryrun repair; `remove_change_waits` hands the repair
-LLM and the learning system the test without the pair.
+LLM and the learning system the test without the pair. `remove_row_click_guard`
+does the same for the three lines `rewrite_row_click_loops` writes.
 
 Referenced by:
     src.backend.services.dryrun_service.extract_and_normalize_robot_code
     src.backend.services.dryrun_service.validate_and_repair
-        (insert_change_waits after every repair, remove_change_waits before it)
+        (insert_change_waits after every repair, remove_change_waits and remove_row_click_guard before it)
     src.backend.services.workflow_service.run_agentic_workflow
         (insert_change_waits after generation, typed_secret_names after the gate)
     src.backend.services.workflow_service._stream_docker_execution
-        (remove_change_waits for the learning hand-off)
+        (remove_change_waits and remove_row_click_guard for the learning hand-off)
 
 Depends on:
     src.backend.core.pass_quality
-        (check_pass_quality, norm_locator — standard library only)
+        (check_pass_quality, norm_locator, the ROW_CLICK_* guard lines — standard library only)
 """
 
 import io
@@ -68,7 +70,15 @@ import tokenize
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from src.backend.core.pass_quality import check_pass_quality, norm_locator
+from src.backend.core.pass_quality import (
+    ROW_CLICK_CHECK,
+    ROW_CLICK_FLAG,
+    ROW_CLICK_FLAG_OFF,
+    ROW_CLICK_FLAG_ON,
+    ROW_CLICK_LINES,
+    check_pass_quality,
+    norm_locator,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1516,7 +1526,9 @@ def _text_check_rewrites(suite: _Suite) -> dict[int, str]:
     return rewrites
 
 
-def _pass_checker_would_differ(robot_code: str, suite: _Suite, rewrites: dict[int, str]) -> bool:
+def _pass_checker_would_differ(robot_code: str, suite: _Suite, rewrites: dict[int, str],
+                               label: str = "Text check normalizer", noun: str = "Should Contain line(s)",
+                               signal: str = "text-check-refused") -> bool:
     """True, with one INFO line, when the pass checker would report the rewritten file differently.
 
     The checker pools the statements of every test and user-keyword body and reads each variable as declared; the
@@ -1524,6 +1536,7 @@ def _pass_checker_would_differ(robot_code: str, suite: _Suite, rewrites: dict[in
     cannot-fail select check the checker sees through a select elsewhere in the file would stop being reported
     once its `Should Contain` is gone. Compared without the query, which is not available here: the checker's
     query-free rules, the select check among them (its one rule keyed on the keyword name `should contain`).
+    `label`, `noun` and `signal` name the calling rewrite in the INFO line.
     """
     lines = list(suite.lines)
     for line_no, text in rewrites.items():
@@ -1535,9 +1548,9 @@ def _pass_checker_would_differ(robot_code: str, suite: _Suite, rewrites: dict[in
     if before == after:
         return False
     logger.info(
-        f"Text check normalizer: left {len(rewrites)} Should Contain line(s) unchanged — the rewrite would change "
+        f"{label}: left {len(rewrites)} {noun} unchanged — the rewrite would change "
         f"what the pass checker reports ({[shape for shape, _ in before]} → {[shape for shape, _ in after]}) "
-        "(signal: text-check-refused)"
+        f"(signal: {signal})"
     )
     return True
 
@@ -1870,6 +1883,190 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
     return _apply_rewrites(
         robot_code, suite, _should_be_true_rewrites(suite), _SHOULD_BE_TRUE_GUARD,
         "Should Be True message normalizer", "check(s)", "carry the value they checked (signal: should-be-true-message)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Row clicks (#222): a FOR over rows whose IF clicks the matching row and then
+# breaks passes when no row matches. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+# The three lines it writes are pass_quality's ROW_CLICK_* cells: the pass checker never reads them.
+# Before the IF, only these keywords (keyword -> the library prefixes it may carry). Most read, compute, skip or log;
+# `Run Keyword And Return Status` may wrap any keyword but a click: harmless, the flag is set only after the IF's Click.
+_ROW_CLICK_BEFORE_IF = {
+    "get text": _BROWSER_PREFIXES, "get attribute": _BROWSER_PREFIXES,
+    **dict.fromkeys(("exit for loop if", "continue for loop if", "evaluate", "run keyword and return status",
+                     "set variable", "log", "comment"), _BUILTIN_PREFIXES),
+}
+# What it writes and every keyword whose meaning the rule reads: a file defining one of them is left alone.
+_ROW_CLICK_GUARD = (
+    "Click", "Set Variable", "Should Be True", "Exit For Loop", "Get Text", "Get Attribute", "Exit For Loop If",
+    "Continue For Loop If", "Evaluate", "Run Keyword And Return Status", "Log", "Comment",
+)
+
+
+def _is_control_marker(step: _Step) -> bool:
+    """True when the step is an upper-case Robot control marker (`FOR`, `IF`, `BREAK`, `END`, ...)."""
+    return step.keyword_idx is not None and step.parts[step.keyword_idx].strip() in _UNFOLLOWED_MARKERS
+
+
+def _names_click(step: _Step) -> bool:
+    """True when the step is a click of any kind, or names one as an argument (`Run Keyword …    Click`)."""
+    return any(name == "click" or name.startswith("click ")
+               for name in (step.keyword, *(_canon_keyword(arg) for arg in step.args)))
+
+
+def _row_click_loop(suite: _Suite, steps: list[_Step], i: int) -> tuple[int, dict[int, str]] | None:
+    """(index of the loop's END, line number -> rewritten line) when `steps[i]` opens a loop of the accepted shape
+    (see rewrite_row_click_loops), else None."""
+    loop = steps[i]
+    if (loop.assigns or len(loop.args) != 3 or loop.args[1] != "IN" or not _SCALAR_CELL_RE.fullmatch(loop.args[0])
+            or not _LIST_CELL_RE.fullmatch(loop.args[2])):
+        return None
+    j = i + 1
+    while j < len(steps) and not _is_control_marker(steps[j]) and steps[j].prefix in _ROW_CLICK_BEFORE_IF.get(
+            steps[j].keyword, ()) and not steps[j].setting and not _names_click(steps[j]):
+        j += 1
+    if j >= len(steps) or not _is_marker(steps[j], "IF") or steps[j].assigns or len(steps[j].args) != 1:
+        return None
+    # The IF body runs to its first marker: BREAK then END, or `Exit For Loop` then END.
+    first = next((n for n in range(j + 1, len(steps)) if _is_control_marker(steps[n])), None)
+    if first is None:
+        return None
+    if _is_marker(steps[first], "BREAK"):
+        stop, if_end = first, first + 1
+    else:
+        stop, if_end = first - 1, first
+        exit_step = steps[stop]
+        if exit_step.keyword != "exit for loop" or exit_step.prefix not in _BUILTIN_PREFIXES:
+            return None
+    end, click = if_end + 1, stop - 1
+    if (end >= len(steps) or click <= j or not _is_marker(steps[if_end], "END") or not _is_marker(steps[end], "END")
+            or steps[click].keyword != "click" or steps[click].prefix not in _BROWSER_PREFIXES or not steps[click].args):
+        return None
+    if steps[click].assigns or any(step.assigns or step.args for step in (steps[stop], steps[if_end], steps[end])):
+        return None
+    if any(step.setting or step.continued for step in steps[i:end + 1]) or any(
+            _names_click(step) for step in steps[j:click]):
+        return None
+    # A line Robot runs that the reader dropped (typed or item assignment, a one-space-indented line, an
+    # unindented `...` line) could sit anywhere in the loop, or continue its END: only the steps may be there.
+    shown = {step.line_no for step in steps[i:end + 1]}
+    for n in range(loop.line_no + 1, steps[end].line_no):
+        stripped = suite.lines[n].strip()
+        if stripped and not stripped.startswith("#") and n not in shown:
+            return None
+    if _is_continued_below(suite.lines, steps[end].line_no):
+        return None
+    off, on, check = ("    ".join(cells) for cells in (ROW_CLICK_FLAG_OFF, ROW_CLICK_FLAG_ON, ROW_CLICK_CHECK))
+    # An END on the file's last line has no "\r": in a CRLF file it takes the FOR line's before the new line.
+    end_line = suite.lines[steps[end].line_no] + ("" if steps[end].eol else loop.eol)
+    return end, {
+        loop.line_no: f"{loop.parts[1]}{off}{loop.eol}\n{suite.lines[loop.line_no]}",
+        steps[click].line_no: f"{suite.lines[steps[click].line_no]}\n{steps[click].parts[1]}{on}{steps[click].eol}",
+        steps[end].line_no: f"{end_line}\n{steps[end].parts[1]}{check}{steps[end].eol}",
+    }
+
+
+def _row_click_rewrites(suite: _Suite) -> tuple[dict[int, str], int, int]:
+    """(line number -> rewritten line, loops guarded, tests with a loop and a Click left alone)."""
+    rewrites: dict[int, str] = {}
+    loops = refused = 0
+    flag = _canon_variable(ROW_CLICK_FLAG)
+    for test in suite.tests:
+        # Robot runs every row of a templated test as the template's arguments.
+        if test.name_row_template or any(
+                step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
+            continue
+        # Already guarded (a repair round runs the chain again), or the test uses the name itself.
+        if any(_mentions_variable(suite.lines[n], flag) for n in test.line_nos):
+            continue
+        steps = test.steps
+        found: dict[int, str] = {}
+        used: set[int] = set()
+        for i, step in enumerate(steps):
+            if i in used or not _is_marker(step, "FOR"):
+                continue
+            accepted = _row_click_loop(suite, steps, i)
+            if accepted is not None:
+                end, lines = accepted
+                used.update(range(i, end + 1))
+                found.update(lines)
+        # Every control marker of the test must belong to a guarded loop: any other may wrap, repeat or skip one.
+        if found and all(i in used for i, step in enumerate(steps) if _is_control_marker(step)):
+            rewrites.update(found)
+            loops += sum(_is_marker(steps[i], "FOR") for i in used)
+            continue
+        first_for = next((i for i, step in enumerate(steps) if _is_marker(step, "FOR")), None)
+        if first_for is not None and any(_names_click(step) for step in steps[first_for:]):
+            refused += 1
+    return rewrites, loops, refused
+
+
+def rewrite_row_click_loops(robot_code: str) -> str:
+    """Make a loop that should click one matching row fail when no row matched.
+
+    The assembler writes "click the Edit icon in the row for customer X" as a FOR over the rows, an IF on the row's
+    text, a Click inside the IF and then BREAK. When no row matches (the table had not loaded, the id is not on the
+    page), the loop ends without a click and the test passes having done nothing: 5 of 5 stored runs of this shape.
+    Three lines are put in, each with the indent and line end of the line it sits next to:
+
+        ${nlrf_row_clicked}=    Set Variable    ${False}          (before the FOR)
+        ${nlrf_row_clicked}=    Set Variable    ${True}           (right after the Click)
+        Should Be True    $nlrf_row_clicked    msg=No row matched, so the requested click never ran   (after END)
+
+    Rewritten, inside a test body: `FOR    ${x}    IN    @{list}` (plain upper-case `IN`, one scalar, one list); its
+    body up to its `END` is: zero or more steps that are `Get Text` / `Get Attribute` (no prefix or `Browser.`),
+    `Exit For Loop If`, `Continue For Loop If`, `Evaluate`, `Run Keyword And Return Status`, `Set Variable`, `Log`,
+    `Comment` (no prefix or `BuiltIn.`; `Run Keyword And Return Status` may wrap any keyword but a click, which is
+    harmless: the flag is set only after the IF's Click); then one block `IF    <condition>` whose body is any
+    steps that are not control markers, then one Browser `Click` (no prefix or `Browser.`, not assigned, with a locator), then `BREAK`
+    or a BuiltIn `Exit For Loop` (no arguments), then its `END`; then the FOR's `END`. Comment and blank lines may
+    sit anywhere. Several such loops in one test are all guarded; the flag is reset before each.
+
+    Left alone: a click-each loop (IF + Click with no BREAK: zero matches may be a legitimate pass), any step
+    between the Click and the BREAK, `ELSE` / `ELSE IF`, a second IF or any step after the IF, a nested FOR or any
+    other marker in the IF body, an inline IF, any other step before the IF (`Hover`, `Sleep`, ...), a second Click
+    anywhere in the loop (also `Click With Options` or a Click passed to a `Run Keyword …`), another library's
+    `Click`, `IN RANGE` / `IN ENUMERATE` / `IN ZIP`, a `${list}` or several list cells, lower-case `for` / `break` /
+    `end`, a missing `END`, a `...`-continued line in the loop or below its `END`, a line the shared reader drops
+    (typed or item assignment, a one-space-indented line, an unindented `...` line), a test holding ANY control
+    marker outside the guarded loops (another loop, a loop inside an IF, a TRY), a test whose lines already name
+    `${nlrf_row_clicked}` (which also makes the rewrite idempotent), a test with a `[Template]` line or a
+    `[Template]` cell on its name row, a loop in a user keyword, and whole files that hold `language:`, a `TRY`, their
+    own keywords under an error-catching wrapper, or their own keyword named like one in `_ROW_CLICK_GUARD`, that the
+    reader refuses, or where the rewrite would change what the pass checker reports (one INFO line,
+    `signal: row-click-guard-refused`). A test with a loop and a Click after it that is left alone for its shape
+    gets one INFO line per file with the count (`signal: row-click-guard-refused`).
+
+    The pass checker never reads the three lines (`pass_quality.ROW_CLICK_*`, matched cell by cell), so it judges a
+    rewritten test exactly as its original, for any query. The new `Should Be True` already has two arguments, so
+    `rewrite_should_be_true_messages` never gives it a second message. `insert_change_waits` never follows a test
+    with a FOR, so no change-wait pair lands inside the loop, and `remove_change_waits` does not touch these lines.
+    `remove_row_click_guard` drops exactly these three lines for learning and the repair LLM.
+    """
+    if not robot_code or "FOR" not in robot_code:
+        return robot_code
+    if "click" not in re.sub(_SPACE_UNDERSCORE, "", robot_code.casefold()):
+        return robot_code
+    if "language:" in robot_code.casefold():
+        return robot_code  # translated settings (a template among them) are invisible to the reader
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    rewrites, loops, refused = _row_click_rewrites(suite)
+    if refused:
+        logger.info(
+            f"Row click normalizer: left {refused} test(s) with a loop and a Click after it unchanged — not the one "
+            "shape it guards (signal: row-click-guard-refused)"
+        )
+    if rewrites and _pass_checker_would_differ(robot_code, suite, rewrites, "Row click normalizer", "line(s)",
+                                               "row-click-guard-refused"):
+        return robot_code
+    return _apply_rewrites(
+        robot_code, suite, rewrites, _ROW_CLICK_GUARD, "Row click normalizer", "line(s)",
+        f"guard {loops} loop(s) so the test fails when no row was clicked (signal: row-click-guard)",
     )
 
 
@@ -2366,6 +2563,41 @@ def remove_change_waits(robot_code: str) -> str:
         return _remove_change_waits(robot_code)
     except Exception:
         logger.warning("Change-wait remover: left the file unchanged — it raised", exc_info=True)
+        return robot_code
+
+
+def _remove_row_click_guard(robot_code: str) -> str:
+    if not robot_code:
+        return robot_code
+    lines = robot_code.split("\n")
+    drop = set()
+    for line_no, raw in enumerate(lines):
+        parts = _CELL_SPLIT_RE.split(raw[:-1] if raw.endswith("\r") else raw)
+        cells = tuple(parts[i].strip() for i in _content_cells(parts))
+        if not parts[0] and cells in ROW_CLICK_LINES and not _is_continued_below(lines, line_no):
+            drop.add(line_no)
+    if not drop:
+        return robot_code
+    kept = [line for line_no, line in enumerate(lines) if line_no not in drop]
+    if len(lines) - 1 in drop and not lines[-1].endswith("\r") and kept[-1].endswith("\r"):
+        kept[-1] = kept[-1][:-1]  # the rewrite gave the END above a last-line check its "\r": take it back
+    return "\n".join(kept)
+
+
+def remove_row_click_guard(robot_code: str) -> str:
+    """Drop exactly the three lines `rewrite_row_click_loops` writes; every other byte stays.
+
+    A line is dropped when it is indented and its cells (up to a comment cell, as the pass checker reads them) equal
+    `pass_quality.ROW_CLICK_FLAG_OFF`, `ROW_CLICK_FLAG_ON` or `ROW_CLICK_CHECK`, and no `...` line continues it. A
+    line that differs in any cell (another variable, value, message or prefix) stays. Learning and the dryrun repair
+    LLM get the test without them, as with the change-wait pair (#128): learning must not score the framework's
+    lines, and the chain puts them back on a repaired test. Returns the input object when there is no such line.
+    Pure, idempotent, never raises.
+    """
+    try:
+        return _remove_row_click_guard(robot_code)
+    except Exception:
+        logger.warning("Row click guard remover: left the file unchanged — it raised", exc_info=True)
         return robot_code
 
 

@@ -869,5 +869,4 @@ Your task: Generate Robot Framework code and return as JSON.
 - Markdown code blocks (```json, ```)
 - Thinking text ('Thought:', 'I will', etc.)
 - Text before/after the JSON
-
 """
