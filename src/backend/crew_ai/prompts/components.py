@@ -835,7 +835,7 @@ When the user asks to repeat actions until the page shows a text ("click Next un
 2.  The "steps" array contains objects, each representing a single test step with keys: "step_description", "element_description", "value", and "keyword".
 3.  For validation steps, use "Should Be True" keyword with a "condition_expression" key.
 4.  The keys `condition_type`, `condition_value`, `loop_type`, and `loop_source` are OPTIONAL and should only be included for steps with conditional logic or loops.
-5.  If the query involves a web search (e.g., "search for X") but does not specify a URL, you MUST generate a first step to open a search engine. Use 'https://www.google.com' as the value for the URL.
+5.  If the query names no website (no URL and no site name), do not choose one: plan no step that opens a page.
 6.  **MOST CRITICAL**: DO NOT add popup dismissal, cookie consent, or any steps not explicitly mentioned in user query. The browser automation handles these automatically.
 """
 

@@ -68,10 +68,13 @@ class TestSearchEnterRule:
         for brand in ("flipkart", "amazon", "google"):
             assert brand not in rules
 
-    def test_web_search_default_url_rule_stays(self):
-        """Unchanged neighbor: the no-URL web-search fallback (output rule 5)
-        is a different rule and stays."""
-        assert "https://www.google.com" in PromptComponents.PLANNING_OUTPUT_RULES
+    def test_no_site_rule_replaces_the_search_engine_fallback(self):
+        """#225: output rule 5 no longer sends a site-less search to a search
+        engine (headless Google answers with a CAPTCHA); it plans no page."""
+        rules = PromptComponents.PLANNING_OUTPUT_RULES
+        assert ("5.  If the query names no website (no URL and no site name), do not choose one: "
+                "plan no step that opens a page.") in rules
+        assert "google" not in rules.lower()
 
     def test_exception_reaches_composed_description(self):
         desc = _capture_plan_description()
