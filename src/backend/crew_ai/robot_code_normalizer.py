@@ -441,7 +441,7 @@ def _names_keyword(line: str, first_part: str, keyword: str) -> bool:
         name = first_part
     if not name:
         return False
-    canon = re.sub(_SPACE_UNDERSCORE, "", name.lower())
+    canon = re.sub(_SPACE_UNDERSCORE, "", name.casefold())
     pattern = ".*".join(re.escape(piece) for piece in re.split(r"\$\{.*\}", canon))
     return re.fullmatch(pattern, keyword) is not None
 

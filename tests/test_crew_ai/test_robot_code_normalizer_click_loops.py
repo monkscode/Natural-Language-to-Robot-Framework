@@ -293,6 +293,16 @@ def test_the_base_is_rewritten_so_each_left_alone_case_has_a_control():
         assert rewrite_row_click_loops(code) != code
 
 
+def test_an_own_keyword_spelled_with_a_long_s_is_left_alone():
+    # Robot compares names casefolded: `ſet Variable` (U+017F, long s) IS `Set Variable`, so the inserted lines
+    # would run the file's own keyword. Control: the same keyword under another name is no override.
+    own = "\n\n*** Keywords ***\n{name}\n    [Arguments]    ${{value}}\n    Log    mine"
+    assert rewrite_row_click_loops(_code(*_LOOP, _CLOSE, tail=own.format(name="Get Row Value"))) != _code(
+        *_LOOP, _CLOSE, tail=own.format(name="Get Row Value"))
+    long_s = _code(*_LOOP, _CLOSE, tail=own.format(name="ſet Variable"))
+    assert rewrite_row_click_loops(long_s) == long_s
+
+
 def test_the_try_case_is_left_alone_by_the_file_guard_alone():
     # Control: the same file with the helper's TRY replaced by a plain step IS rewritten.
     without_try = _code(*_LOOP, _CLOSE, tail=_HELPER_TAIL.format(body="    Log    x"))
