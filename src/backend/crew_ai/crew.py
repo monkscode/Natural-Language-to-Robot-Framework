@@ -152,6 +152,8 @@ NO_SITE_MESSAGE = (
 # A search-engine home host; the captured group is the word a query uses to ask for that engine.
 _ENGINE_HOME_RE = re.compile(
     r"(?:www\.)?(?:(google)\.[a-z]{2,3}(?:\.[a-z]{2})?|(bing|duckduckgo)\.com|(?:search\.)?(yahoo)\.com)")
+# Only these paths on an engine host are an engine page: www.google.com/gmail/ or /maps is a site the user named.
+_ENGINE_PAGE_PATHS = frozenset({"", "/search", "/html"})
 
 
 class NoSiteNamedError(Exception):
@@ -163,7 +165,7 @@ def names_no_site(plan_steps: list[dict], query: str) -> bool:
 
     A site-less search sent to a search engine gets a CAPTCHA in a headless
     browser, so the run would fail silently. A plan URL
-    still counts as "no site" when it is an engine home the user never named
+    still counts as "no site" when it is an engine front page or results page the user never named
     ("Open Google and search ..." names one; mail.google.com is not a home).
     """
     if extract_url_from_query(query) is not None:
@@ -173,11 +175,12 @@ def names_no_site(plan_steps: list[dict], query: str) -> bool:
         return True
     # The browser service completes a missing scheme, so "www.google.com" is a home too.
     try:
-        host = urlsplit(plan_url if "://" in plan_url else "//" + plan_url).hostname or ""
+        parts = urlsplit(plan_url if "://" in plan_url else "//" + plan_url)
+        host = parts.hostname or ""
     except ValueError:  # e.g. "http://[x": an unparsable URL is not an engine home
         return False
     match = _ENGINE_HOME_RE.fullmatch(host)
-    if match is None:
+    if match is None or parts.path.rstrip("/").lower() not in _ENGINE_PAGE_PATHS:
         return False
     engine_word = next(group for group in match.groups() if group)
     return re.search(rf"\b{engine_word}\b", query, re.IGNORECASE) is None

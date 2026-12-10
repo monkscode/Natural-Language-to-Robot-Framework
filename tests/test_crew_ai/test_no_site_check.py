@@ -58,6 +58,20 @@ def _plan(url: str | None = None, keyword: str = "New Page") -> list[dict]:
                  _plan("https://www.google.com"), True, id="12-non-search-prose"),
     pytest.param("Search for shoes", _plan("www.google.com"), True, id="13-scheme-less-engine-home"),
     pytest.param("Search for shoes", _plan("http://[google.com"), False, id="14-unparsable-plan-url"),
+    pytest.param("Open Gmail and search for invoices",
+                 _plan("https://www.google.com/gmail/"), False, id="15-google-gmail-path-not-engine-page"),
+    pytest.param("Find coffee shops near me on the map",
+                 _plan("https://www.google.com/maps"), False, id="16-google-maps-path-not-engine-page"),
+    pytest.param("Find coffee shops near me on the map",
+                 _plan("www.google.com/maps"), False, id="17-scheme-less-maps-path"),
+    pytest.param(_SEARCH_QUERY, _plan("https://www.google.com/search?q=robot+framework+tutorials"), True,
+                 id="18-google-results-page"),
+    pytest.param(_SEARCH_QUERY, _plan("https://www.google.com/search/"), True,
+                 id="19-google-results-trailing-slash"),
+    pytest.param(_SEARCH_QUERY, _plan("https://www.google.com/"), True, id="20-google-front-page-slash"),
+    pytest.param(_SEARCH_QUERY, _plan("https://www.bing.com/search?q=x"), True, id="21-bing-results-page"),
+    pytest.param(_SEARCH_QUERY, _plan("https://duckduckgo.com/html/?q=x"), True, id="22-duckduckgo-html-page"),
+    pytest.param(_SEARCH_QUERY, _plan("https://search.yahoo.com/search?p=x"), True, id="23-yahoo-results-page"),
 ])
 def test_names_no_site(query, plan, expected):
     assert names_no_site(plan, query) is expected
