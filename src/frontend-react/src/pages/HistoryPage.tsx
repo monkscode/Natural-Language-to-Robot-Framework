@@ -197,6 +197,14 @@ function drawerCodeBody(detailError: string, d: RunDetail | null): ReactNode {
       </pre>
     )
   }
+  // Only a generation failure has a message and no code; a legacy no-code run predates the stored message.
+  if (d.error_message) {
+    return (
+      <p className="rounded-md border border-dashed px-3 py-6 text-center text-xs italic text-muted-foreground">
+        No code — this run stopped before a test was written.
+      </p>
+    )
+  }
   return (
     <p className="rounded-md border border-dashed px-3 py-6 text-center text-xs italic text-muted-foreground">
       No stored code — this run predates code persistence.

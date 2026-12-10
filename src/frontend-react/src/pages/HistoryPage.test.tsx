@@ -1520,6 +1520,22 @@ describe('HistoryPage — the drawer’s remaining actions', () => {
     expect(screen.getByText(/Use Regenerate to produce it again\./)).toBeInTheDocument()
   })
 
+  it('says the run stopped before a test was written when it has a failure message but no code', async () => {
+    setupList([RUN_A])
+    withDetail('run-A', {
+      robot_code: null,
+      status: 'error',
+      error_message: 'Your request names no website, so there is nowhere to search. Add the site to your request, for example: "Open https://en.wikipedia.org and search for robot framework tutorials".',
+    })
+    renderPage()
+
+    fireEvent.click(await screen.findByText('search flipkart for shoes'))
+
+    expect(await screen.findByText('No code — this run stopped before a test was written.')).toBeInTheDocument()
+    expect(screen.queryByText(/predates code persistence/)).toBeNull()
+    expect(screen.queryByText(/Use Regenerate/)).toBeNull()
+  })
+
   it('shows a message above the table when the groups list fails to load', async () => {
     setupList([RUN_A], { groupsError: 'network down' })
     renderPage()
