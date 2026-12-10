@@ -86,10 +86,7 @@ class BrowserLibraryContext(LibraryContext):
    - Explicit waits rarely needed
    - Elements must be visible, enabled, stable
 
-5. **LOCATOR PRIORITY:**
-   text > role > data-testid > id > css > xpath
-   - text=<value> → Most stable
-   - role=<role>[name="<name>"] → Accessibility-first
+5. **LOCATORS:** use each step's locator exactly as given.
    - css=<selector> → Prefix RAW CSS selectors with `css=` (e.g. `css=#searchBox`, `css=.btn`).
      A bare `#` at the start of a variable value or argument is parsed as a Robot Framework
      comment and the locator becomes empty at runtime.
@@ -111,7 +108,7 @@ class BrowserLibraryContext(LibraryContext):
         Focuses on critical planning considerations without implementation details.
         """
         return """
-- AUTO-WAITING: Browser Library has built-in auto-waiting (no explicit wait steps needed)
+- AUTO-WAITING: Browser Library waits for each element before acting on it; plan a wait step only when the user asks for one
 - Supports: navigation, input, clicking, text extraction, file uploads
 - Modern web features: Shadow DOM, SPAs, iframes all supported
 - Focus on high-level test steps - implementation details handled by Code Assembler
@@ -218,7 +215,6 @@ Close Browser:
    start of a variable value is parsed as a Robot Framework comment and the locator becomes empty.
    NEVER add `css=` to a locator that already has a strategy prefix (`id=`, `xpath=`, `text=`,
    `role=`, `data-testid=`) — use it as-is; `css=id=searchBox` is not valid CSS and fails
-6. Text and role selectors are preferred for stability
 
 **KEYWORD REFERENCE:**
 Common keywords: New Browser, New Context, New Page, Fill Text, Click, Get Text,

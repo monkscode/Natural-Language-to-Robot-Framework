@@ -52,9 +52,11 @@ from src.backend.crew_ai.robot_code_normalizer import (
     link_secret_fields,
     normalize_robot_code,
     remove_change_waits,
+    remove_row_click_guard,
     restore_secret_placeholders,
     warn_missing_option_locators,
     rewrite_empty_loop_checks,
+    rewrite_row_click_loops,
     rewrite_secret_fills,
     rewrite_select_text_reads,
     rewrite_should_be_true_messages,
@@ -105,7 +107,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → trailing-empty-line strip → trailing-JSON-artifact strip →
             rewrite_visibility_checks_to_wait → link_secret_fields → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -223,6 +225,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # Same place as the visibility rewrite, for the same reason: every repair
     # round passes through here too. After the empty-loop guard, a `Should Be True` on a bare
     # `$name` gets a `msg=` cell that shows the value it checked (Robot shows none for `$name`).
+    # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
+    # row was clicked (#222); after the message rule so every rule above sees the code as before.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
     # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
@@ -236,6 +240,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
                           ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
+                          ("rewrite_row_click_loops", rewrite_row_click_loops),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:
             robot_code = rewrite(robot_code)
@@ -711,13 +716,15 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                 try:
                     # The repair LLM is handed the test WITHOUT the two change-wait
                     # lines (it would edit, copy or "fix" them); the pair goes back
-                    # below. Only when marks exist: no marks, no pair of ours.
+                    # below. Only when marks exist: no marks, no pair of ours. The three row-click guard
+                    # lines go always; the chain in extract_and_normalize_robot_code puts them back (#222).
                     # Typed secrets reach it as `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere
                     # (check lines, Variables rows, locators) it sees as is. Only names, never values (#131);
                     # the rewrite in extract_and_normalize_robot_code puts the typing form back.
                     task_output, attempt_usage, attempt_guardrails = repair_robot_code(
                         run_id,
-                        restore_secret_placeholders(remove_change_waits(code) if change_waits else code),
+                        restore_secret_placeholders(
+                            remove_row_click_guard(remove_change_waits(code) if change_waits else code)),
                         last_result["errors"], model_provider, model_name,
                     )
                     # Count the repair cost as soon as it is known, before

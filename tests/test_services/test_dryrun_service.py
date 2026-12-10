@@ -843,10 +843,13 @@ class TestExtractAndNormalize:
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_should_be_true_messages", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("rewrite_row_click_loops", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_secret_fills", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
     ], ids=["select read rewrite raises", "typed value rewrite raises", "text check rewrite raises",
-            "empty loop rewrite raises", "should-be-true message rewrite raises", "secret fill rewrite raises"])
+            "empty loop rewrite raises", "should-be-true message rewrite raises", "row click rewrite raises",
+            "secret fill rewrite raises"])
     def test_a_read_rewrite_that_raises_leaves_the_code_to_the_rest_of_cleanup(
             self, caplog, failing, raw, still_rewritten):
         with (patch.object(ds, failing, side_effect=RuntimeError("unexpected")),
@@ -889,6 +892,32 @@ class TestExtractAndNormalize:
                 "msg=''undefined' not in $delivery_text' should be true. delivery_text: ${delivery_text}") in out
         assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out)) == out
 
+    def test_a_row_click_loop_fails_when_no_row_was_clicked_on_every_round(self):
+        raw = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n"
+               "    New Page    https://example.com/\n"
+               "    @{rows}=    Get Elements    css=tbody tr\n"
+               "    FOR    ${row}    IN    @{rows}\n"
+               "        ${text}=    Get Text    ${row}\n"
+               '        IF    "1000000001" in $text\n'
+               "            Click    ${row} >> css=a[href*='edit']\n"
+               "            BREAK\n"
+               "        END\n"
+               "    END\n"
+               "    Close Browser")
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw=raw))
+        assert ("    ${nlrf_row_clicked}=    Set Variable    ${False}\n"
+                "    FOR    ${row}    IN    @{rows}\n") in out
+        assert ("            Click    ${row} >> css=a[href*='edit']\n"
+                "            ${nlrf_row_clicked}=    Set Variable    ${True}\n"
+                "            BREAK\n") in out
+        # one message only: the Should Be True message rewrite leaves a line that already has one
+        assert ("    END\n    END\n"
+                "    Should Be True    $nlrf_row_clicked    msg=No row matched, so the requested click never ran\n"
+                "    Close Browser") in out
+        assert "Library    Browser    timeout=30s" in out
+        # a repair round passes the same cleanup again and must change nothing
+        assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out)) == out
+
     def test_the_secret_rewrite_runs_last_in_the_chain(self):
         calls = []
 
@@ -896,7 +925,8 @@ class TestExtractAndNormalize:
             return lambda code: calls.append(name) or code
 
         names = ("rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
-                 "rewrite_empty_loop_checks", "rewrite_should_be_true_messages", "rewrite_secret_fills")
+                 "rewrite_empty_loop_checks", "rewrite_should_be_true_messages", "rewrite_row_click_loops",
+                 "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
             ds.extract_and_normalize_robot_code(self._task_output(raw=self._SECRET_RAW))
         assert calls == list(names)
@@ -1181,6 +1211,47 @@ class TestRepairLlmIsHandedTheTestWithoutThePair:
         assert [c.args[1] for c in mock_repair.call_args_list] == [_CW_BASE, first]
         assert all(c.args[1].count("Wait Until Keyword Succeeds") == 0 for c in mock_repair.call_args_list)
         assert out["code"].count(_CW_WAIT) == 1
+
+
+class TestRepairLlmIsHandedTheTestWithoutTheRowClickGuard:
+    """#222: the repair LLM never sees the three row-click guard lines (always, with or without change waits); the
+    chain puts them back on the repaired code, and that is what the gate re-checks."""
+
+    _BARE = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Test Cases ***\nT\n"
+             "    New Page    https://example.com/records\n"
+             "    @{rows}=    Get Elements    css=tbody tr\n"
+             "    FOR    ${row}    IN    @{rows}\n"
+             "        ${text}=    Get Text    ${row}\n"
+             '        IF    "1000000001" in $text\n'
+             "            Click    ${row} >> css=a.edit\n"
+             "            BREAK\n"
+             "        END\n"
+             "    END\n"
+             "    Close Browser")
+    _FAIL = {"passed": False, "errors": "bad kw", "exit_code": 1}
+    _PASS = {"passed": True, "errors": "", "exit_code": 0}
+
+    def test_the_repair_gets_the_code_without_the_guard_and_the_repaired_code_comes_back_guarded(self):
+        from src.backend.crew_ai.robot_code_normalizer import rewrite_row_click_loops
+
+        guarded = rewrite_row_click_loops(self._BARE)
+        assert guarded != self._BARE  # control: there is a guard to hide
+        repaired_raw = self._BARE.replace("    Close Browser", "    Log    repaired\n    Close Browser")
+        settings = MagicMock(DRYRUN_ENABLED=True, MAX_DRYRUN_FIXES=2, DRYRUN_TIMEOUT=120)
+        task_output = MagicMock(pydantic=None, json_dict=None, raw=repaired_raw)
+        with patch.object(ds, "settings", settings), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code",
+                          return_value=(task_output, {"llm_calls": 1, "cost": 0.001}, {})) as mock_repair:
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = [self._FAIL, self._PASS]
+            out = ds.validate_and_repair("rid", guarded, "gemini", "m", None)
+        assert mock_rc.dryrun.call_args_list[0].args[1] == guarded
+        assert mock_repair.call_args.args[1] == self._BARE
+        assert out["code"] == rewrite_row_click_loops(repaired_raw)
+        assert out["code"].count("Should Be True    $nlrf_row_clicked") == 1
+        assert mock_rc.dryrun.call_args_list[1].args[1] == out["code"]
+        assert out["dryrun_status"] == "passed"
 
 
 _SF_CODE = (

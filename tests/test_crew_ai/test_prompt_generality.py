@@ -79,3 +79,20 @@ class TestSearchEnterRule:
     def test_exception_reaches_composed_description(self):
         desc = _capture_plan_description()
         assert "explicitly asks to click" in desc
+
+
+class TestPlannerMissionStaysExplicitOnly:
+    """#223: the "junior test engineer" mission and the "log in" sentence
+    (add navigate / username / password / submit steps) told the planner to
+    add steps the user never asked for, against the explicit-only rules."""
+
+    def test_mission_asks_for_a_step_by_step_plan_only(self):
+        desc = _capture_plan_description()
+        assert "decompose it into a step-by-step test plan.\n" in desc
+        assert "junior test engineer" not in desc
+
+    def test_explicitness_principle_drops_the_log_in_expansion(self):
+        desc = _capture_plan_description()
+        assert ("1.  **Explicitness:** Your plan must be explicit. "
+                "Do not assume any prior context.\n") in desc
+        assert 'If a user says "log in"' not in desc

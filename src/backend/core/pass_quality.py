@@ -63,7 +63,8 @@ and EMPTY_TEST.
 
 Referenced by: bench/gate_hollow.py (the bench gate's hollow registry),
 api/history_endpoints.py (the History detail's suggestions, via pass_suggestions),
-crew_ai/robot_code_normalizer.py (the text-check rewrite, via check_pass_quality and norm_locator),
+crew_ai/robot_code_normalizer.py (the text-check rewrite, via check_pass_quality and norm_locator; the row-click
+rewrite, via the ROW_CLICK_* lines it writes),
 crew_ai/optimization/feedback_loop.py and services/workflow_service.py (the learning gate and
 the hint-attribution gate, via hollow_shapes).
 Depends on: bisect, re, dataclasses. Standard library only: importing this module must
@@ -252,6 +253,14 @@ _RUNNING_KEYWORDS = ("repeatkeyword", "waituntilkeywordsucceeds", "registerkeywo
 # name, which can match any) can change what they do.
 _SELECT_RULE_KEYWORDS = ("selectoptionsby", "gettext", "shouldcontain", "setvariable", "runkeywordandignoreerror",
                          "waituntilkeywordsucceeds")
+# The three lines robot_code_normalizer.rewrite_row_click_loops writes (#222), cell by cell: a flag before a row loop,
+# set after the row's Click, asserted after the loop. The checker never reads them, so a rewritten test is judged
+# exactly as its original for any query; a line that differs in any cell is read as usual.
+ROW_CLICK_FLAG = "nlrf_row_clicked"
+ROW_CLICK_FLAG_OFF = (f"${{{ROW_CLICK_FLAG}}}=", "Set Variable", "${False}")
+ROW_CLICK_FLAG_ON = (f"${{{ROW_CLICK_FLAG}}}=", "Set Variable", "${True}")
+ROW_CLICK_CHECK = ("Should Be True", f"${ROW_CLICK_FLAG}", "msg=No row matched, so the requested click never ran")
+ROW_CLICK_LINES = frozenset({ROW_CLICK_FLAG_OFF, ROW_CLICK_FLAG_ON, ROW_CLICK_CHECK})
 
 
 @dataclass(frozen=True)
@@ -365,7 +374,8 @@ def _unfollowable_line(section: str, raw: str, cells: list[str], after_name: boo
 
 
 def _parse(code: str, unread: list[str] | None = None) -> tuple[dict[str, str], list[_Statement]]:
-    """(variables, statements of every test case and user keyword body, in order).
+    """(variables, statements of every test case and user keyword body, in order), without the three row-click
+    guard lines (`ROW_CLICK_LINES`), matched on all their cells after any `...` continuation.
 
     `unread`, when given, receives the class of each line the select rule cannot follow (`_unfollowable_line`, and a
     `Test Template` / `Task Template` setting).
@@ -417,6 +427,8 @@ def _parse(code: str, unread: list[str] | None = None) -> tuple[dict[str, str], 
         statements.append((body, last))
     parsed = []
     for body, cells in statements:
+        if tuple(cells) in ROW_CLICK_LINES:
+            continue  # the framework's own row-click guard: never the test's step
         assigned: list[str] = []
         i = 0
         while i < len(cells) - 1 and _ASSIGN.match(cells[i]):
