@@ -833,7 +833,7 @@ When the user asks to repeat actions until the page shows a text ("click Next un
 --- FINAL OUTPUT RULES ---
 1.  You MUST respond with ONLY valid JSON in this exact format: {"steps": [...]}
 2.  The "steps" array contains objects, each representing a single test step with keys: "step_description", "element_description", "value", and "keyword".
-3.  For validation steps, use "Should Be True" keyword with a "condition_expression" key.
+3.  A check that text contains, only has or says the user's words is a `Get Text` step on the element that shows the text (on many rows: the rows), with the words in 'value'. Use "Should Be True" with a "condition_expression" key only for numbers, counts, comparisons (more than, less than, equal to a value) and text that must NOT contain the words.
 4.  The keys `condition_type`, `condition_value`, `loop_type`, and `loop_source` are OPTIONAL and should only be included for steps with conditional logic or loops.
 5.  If the query names no website (no URL and no site name), do not choose one: plan no step that opens a page.
 6.  **MOST CRITICAL**: DO NOT add popup dismissal, cookie consent, or any steps not explicitly mentioned in user query. The browser automation handles these automatically.
