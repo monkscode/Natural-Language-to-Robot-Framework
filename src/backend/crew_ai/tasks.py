@@ -480,14 +480,14 @@ class RobotTasks:
                 "Your output MUST be pure JSON — do NOT echo, copy, or reproduce any Robot Framework code from those blocks.\n"
             )
         description = f"""{planner_hints}
-            Your mission is to act as an expert Test Automation Planner. You must analyze a user's natural language query and decompose it into a comprehensive, step-by-step test plan that a junior test engineer could follow.
+            Your mission is to act as an expert Test Automation Planner. You must analyze a user's natural language query and decompose it into a step-by-step test plan.
 
             The user query is: "{query}"
 
             {PromptComponents.EXPLICIT_ELEMENTS_ONLY_RULES}
 
             --- CORE PRINCIPLES ---
-            1.  **Explicitness:** Your plan must be explicit. Do not assume any prior context. If a user says "log in", you must include steps for navigating to the login page, entering the username, entering the password, and clicking the submit button.
+            1.  **Explicitness:** Your plan must be explicit. Do not assume any prior context.
             2.  **Decomposition:** Break down complex actions into smaller, single-action steps. For example, "search for a product and add it to the cart" should be multiple steps: "Input text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
             3.  **Keyword Precision:** Use the most appropriate Robot Framework keyword for each action.
             4.  **User Intent Only:** ONLY create steps for what the user explicitly asked for.

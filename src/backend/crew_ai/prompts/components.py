@@ -220,7 +220,7 @@ When you encounter a step with keyword 'Should Be True' and a 'condition_express
 *Input Step:*
 `{"keyword": "Should Be True", "condition_expression": "${float(product_price.replace('₹', '').replace(',', '')) < 9999}"}`
 *Output Code:*
-`    ${price_numeric}=    Evaluate    float('${product_price}'.replace('₹', '').replace(',', ''))`
+`    ${price_numeric}=    Evaluate    float($product_price.replace('₹', '').replace(',', ''))`
 `    Should Be True    ${price_numeric} < 9999`
 """
 
@@ -254,7 +254,7 @@ Step 3: {"keyword": "Should Contain", "value": "expected_text"}
     @{elements}=    Get Elements    ${rows_locator}
     FOR    ${element}    IN    @{elements}
         ${text}=    Get Text    ${element}
-        Exit For Loop If    len($text.strip()) == 0
+        Continue For Loop If    len($text.strip()) == 0
         Should Contain    ${text}    expected_text    ignore_case=True
     END
 ```
@@ -263,7 +263,7 @@ Step 3: {"keyword": "Should Contain", "value": "expected_text"}
 Text from web elements often contains newlines and whitespace. AVOID Python expressions with string literals:
 - ❌ WRONG: `Continue For Loop If    '${text}' == ''`  (breaks with newlines)
 - ❌ WRONG: `Should Be True    'X' in '${text}'`  (breaks with newlines)
-- ✅ CORRECT: `Exit For Loop If    len($text.strip()) == 0`  (uses $var for Python object)
+- ✅ CORRECT: `Continue For Loop If    len($text.strip()) == 0`  (uses $var for Python object)
 - ✅ CORRECT: `Should Contain    ${text}    expected_text    ignore_case=True`
 
 **NOTE:** Use `$variable` (no curly braces) to pass variable as Python object, allowing `.strip()` method.
@@ -290,7 +290,7 @@ Resolve by CARDINALITY, not by the keyword the planner happened to write:
 |---|---|
 | `Get Text` (read them all) | `Get Elements` + FOR loop, `Get Text ${element}` inside |
 | `Get Attribute` (read them all) | `Get Elements` + FOR loop, `Get Attribute ${element}` inside |
-| `Click` (act on ONE of many) | narrow the locator to the intended row first, THEN `Click` |
+| `Click` (act on ONE of many) | use the locator EXACTLY as given — never narrow, filter or loop over it to find the row |
 | `Get Element Count` | use it AS-IS — it takes a many-match selector by design |
 
 Use the `Get Elements` + FOR pattern shown above for the read cases. `Get
@@ -313,7 +313,7 @@ is — it just sends Browser hunting for one and fails with
 
 **Key Rules:**
 1. Use `@{variable}` (list notation) for Get Elements return value
-2. Exit on empty/whitespace: `Exit For Loop If    len($text.strip()) == 0`
+2. Skip an empty/whitespace item and keep looping: `Continue For Loop If    len($text.strip()) == 0`
 3. Use `Should Contain` with `ignore_case=True` for text validation (NOT `Should Be True 'X' in 'Y'`)
 4. Use `${element}` as the loop variable inside FOR
 5. On `element_type: "collection"`, pick the keyword by cardinality (table above)
@@ -870,6 +870,4 @@ Your task: Generate Robot Framework code and return as JSON.
 - Thinking text ('Thought:', 'I will', etc.)
 - Text before/after the JSON
 
-**CORRECT Example:**
-{"code": "*** Settings ***\\nLibrary    Browser\\n\\n*** Variables ***\\n${browser}    chromium\\n\\n*** Test Cases ***\\nGenerated Test\\n    New Browser    ${browser}    headless=True\\n    Close Browser"}
 """

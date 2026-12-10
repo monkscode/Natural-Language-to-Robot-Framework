@@ -137,6 +137,30 @@ class TestBrowserLibraryContext:
         assert "TOM SELECT INTERACTION" not in ctx_str
         assert "tomselect" not in ctx_str
 
+    def test_core_rules_use_each_locator_exactly_as_given(self, ctx):
+        """#223: a locator ranking (text > role > ...) contradicted "copy the
+        locator exactly"; the css= prefix lines below it stay."""
+        rules = ctx.core_rules
+        assert "5. **LOCATORS:** use each step's locator exactly as given." in rules.splitlines()
+        assert "LOCATOR PRIORITY" not in rules
+        assert "text > role" not in rules
+        assert "- css=<selector> → Prefix RAW CSS selectors with `css=`" in rules
+
+    def test_repair_context_ranks_no_selector_kind(self, ctx):
+        """#223: "Text and role selectors are preferred" contradicted rule 5's
+        "use it as-is" in the repair call's prompt."""
+        ctx_str = ctx.code_assembly_context
+        assert "is not valid CSS and fails\n\n**KEYWORD REFERENCE:**" in ctx_str
+        assert "Text and role selectors are preferred" not in ctx_str
+
+    def test_planning_rules_plan_a_wait_only_when_asked(self, ctx):
+        """#223: "no explicit wait steps needed" contradicted the planner's
+        "wait until X appears" wait step."""
+        lines = ctx.planning_rules.splitlines()
+        assert ("- AUTO-WAITING: Browser Library waits for each element before acting on it; "
+                "plan a wait step only when the user asks for one") in lines
+        assert "no explicit wait steps needed" not in ctx.planning_rules
+
     def test_get_full_context_planner(self, ctx):
         context = ctx.get_full_context("planner")
         assert isinstance(context, str)

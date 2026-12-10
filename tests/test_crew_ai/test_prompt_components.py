@@ -517,3 +517,53 @@ class TestAssemblerComparesIgnoreCase:
         mentions = [ln for ln in lines if "ignore_case=True" in ln]
         assert len(mentions) == 5
         assert sum("    ignore_case=True" in ln for ln in mentions) == 3
+
+
+_SKIP_BLANK = "Continue For Loop If    len($text.strip()) == 0"
+
+
+class TestAssemblerRulesDoNotContradict:
+    """#222 / #223: a rule that contradicted another rule of the same call.
+
+    Stopping the loop at the first blank item ended a check loop at a blank
+    row, so the rows after it were never checked: the loop now skips it."""
+
+    def test_loop_example_skips_a_blank_item(self):
+        lines = PromptComponents.LOOP_HANDLING.splitlines()
+        assert "        " + _SKIP_BLANK in lines
+        assert "        Exit For Loop If    len($text.strip()) == 0" not in lines
+
+    def test_newline_safe_correct_line_skips_a_blank_item(self):
+        lines = PromptComponents.LOOP_HANDLING.splitlines()
+        assert f"- ✅ CORRECT: `{_SKIP_BLANK}`  (uses $var for Python object)" in lines
+        assert not any("✅ CORRECT: `Exit For Loop If" in ln for ln in lines)
+
+    def test_key_rule_2_skips_a_blank_item(self):
+        lines = PromptComponents.LOOP_HANDLING.splitlines()
+        assert f"2. Skip an empty/whitespace item and keep looping: `{_SKIP_BLANK}`" in lines
+        assert not any(ln.startswith("2. Exit on empty/whitespace") for ln in lines)
+
+    def test_no_loop_text_stops_the_loop(self):
+        assert "Exit For Loop If" not in PromptComponents.LOOP_HANDLING
+
+    def test_click_on_a_collection_uses_the_locator_exactly(self):
+        """Narrowing the locator contradicted "copy every locator exactly"."""
+        lines = PromptComponents.LOOP_HANDLING.splitlines()
+        assert ("| `Click` (act on ONE of many) | use the locator EXACTLY as given — "
+                "never narrow, filter or loop over it to find the row |") in lines
+        assert "narrow the locator to the intended row first" not in PromptComponents.LOOP_HANDLING
+
+    def test_price_example_passes_the_variable_unquoted(self):
+        """Quoting '${var}' in Evaluate contradicted the newline-safe rule."""
+        lines = PromptComponents.VALIDATION_RULES.splitlines()
+        assert ("`    ${price_numeric}=    Evaluate    "
+                "float($product_price.replace('₹', '').replace(',', ''))`") in lines
+        assert "'${product_price}'" not in PromptComponents.VALIDATION_RULES
+
+    def test_output_rules_carry_no_example_without_new_context(self):
+        """The example opened a page with no New Context, against "New Context
+        is REQUIRED"; the format line stays."""
+        rules = PromptComponents.ASSEMBLY_OUTPUT_RULES
+        assert '{"code": "*** Settings ***\\nLibrary    Browser\\n..."}' in rules
+        assert "**CORRECT Example:**" not in rules
+        assert "New Browser" not in rules
