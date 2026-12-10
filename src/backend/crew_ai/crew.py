@@ -152,7 +152,7 @@ NO_SITE_MESSAGE = (
 # A search-engine home host; the captured group is the word a query uses to ask for that engine.
 _ENGINE_HOME_RE = re.compile(
     r"(?:www\.)?(?:(google)\.[a-z]{2,3}(?:\.[a-z]{2})?|(bing|duckduckgo)\.com|(?:search\.)?(yahoo)\.com)")
-# Only these paths on an engine host are an engine page: www.google.com/gmail/ or /maps is a site the user named.
+# Only an engine's front or results page counts; www.google.com/gmail/ or /maps is an app page, not a search page.
 _ENGINE_PAGE_PATHS = frozenset({"", "/search", "/html"})
 
 

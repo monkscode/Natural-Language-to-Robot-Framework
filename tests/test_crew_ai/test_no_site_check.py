@@ -7,7 +7,8 @@ stops right after the planner, before identify_elements, with NO_SITE_MESSAGE.
 
 Covers:
   - names_no_site() on the owner's 12 cases (query, plan, expected), plus a
-    scheme-less engine home the planner can emit ("www.google.com")
+    scheme-less engine home the planner can emit ("www.google.com"); engine
+    paths other than the front/results pages (/gmail, /maps) do not stop
   - run_crew raises NoSiteNamedError with the exact message and never calls
     identify_elements or the assembler
 
