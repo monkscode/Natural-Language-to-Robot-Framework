@@ -25,6 +25,7 @@ Every job the old agent did is a mechanical rule, ported here as code:
   - secret fields (#166): each plan typing step on a found field, with the
     NAME of an exact `{{NAME}}` value, also travels BESIDE the steps as
     `secret_fields` (secret_fields) for robot_code_normalizer.link_secret_fields
+  - secret typing keywords: a plan Fill Secret / Type Secret step is typed as Fill Text / Type Text (plain_typing_keyword, #229)
 
 Steps arriving from crew._extract_plan_steps are PlanOutput-validated
 (fail-fast, pre-browser); merge_locators additionally filters each step to
@@ -233,6 +234,25 @@ def _preceding_scheme(prefix: str) -> str | None:
 
 def _normalize_keyword(keyword: str | None) -> str:
     return " ".join((keyword or "").split()).lower()
+
+
+# Browser's Fill/Type Secret takes only a stored secret ($var the test sets, or an env reference), never the plan's
+# plain value; stored org secrets enter as `{{NAME}}` and `rewrite_secret_fills` makes their Fill Secret line itself (#229).
+_PLAIN_TYPING = {"fill secret": "Fill Text", "type secret": "Type Text"}
+
+
+def plain_typing_keyword(keyword: str | None) -> str | None:
+    """`Fill Text` for a Fill Secret keyword, `Type Text` for Type Secret (any spacing / case), else None."""
+    return _PLAIN_TYPING.get(_normalize_keyword(keyword))
+
+
+def _type_plan_secrets_as_text(dict_steps: list[dict[str, Any]]) -> None:
+    """Swap each Fill/Type Secret step's keyword for plain_typing_keyword's answer, in place; nothing else changes."""
+    for step in dict_steps:
+        if plain := plain_typing_keyword(step.get("keyword")):
+            logger.info("Plan step keyword %r typed as %r: a plan value is never a stored secret (#229) "
+                        "(signal: plan-secret-keyword-plain)", step["keyword"], plain)
+            step["keyword"] = plain
 
 
 def _as_dict(step: Any) -> dict[str, Any]:
@@ -1294,6 +1314,7 @@ def identify_elements(
             logger.exception("identify_elements progress callback failed (ignored)")
 
     dict_steps = [_as_dict(s) for s in steps]
+    _type_plan_secrets_as_text(dict_steps)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
     elements, step_element_ids = build_elements(dict_steps)

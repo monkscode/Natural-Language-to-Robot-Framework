@@ -44,6 +44,7 @@ from src.backend.crew_ai.element_identification import (
     not_found_entries,
     not_found_lines,
     not_found_notice,
+    plain_typing_keyword,
     rewrite_form_description,
     robot_cell,
     secret_fields,
@@ -2579,6 +2580,97 @@ def test_identify_elements_returns_the_fields_beside_the_steps():
                                   "locator_mapping": {"elem_1": _mapping_entry(locator="id=password")}})
     assert result["secret_fields"] == (("id=password", "PW"),)
     assert result["steps"][1]["value"] == "{{PW}}"  # the steps themselves are unchanged
+
+
+# ─── #229: a plan Fill Secret / Type Secret step is typed as Fill Text / Type Text ──
+
+_PLAIN_SIGNAL = "(signal: plan-secret-keyword-plain)"
+
+
+def _plain_signal(old, new):
+    return (f"Plan step keyword {old!r} typed as {new!r}: a plan value is never a stored secret (#229) "
+            f"{_PLAIN_SIGNAL}")
+
+
+def _typing_run(steps, caplog):
+    """identify_elements with a runner that finds element n at `id=f<n>`; no user, so no stored-value lookup."""
+    structlog.contextvars.clear_contextvars()
+    sent = []
+
+    def run_tool(elements, url, user_query):
+        sent.append(elements)
+        return {"status": "success", "locator_mapping": {
+            e["id"]: _mapping_entry(locator=f"id=f{n}") for n, e in enumerate(elements, 1)}}
+
+    with caplog.at_level(logging.INFO, logger=_EI_LOGGER):
+        result = identify_elements(steps, "type it on https://example.com", run_tool=run_tool)
+    signals = [r.getMessage() for r in caplog.records if r.name == _EI_LOGGER and _PLAIN_SIGNAL in r.getMessage()]
+    return result, sent, signals
+
+
+@pytest.mark.parametrize("keyword,expected", [
+    ("Fill Secret", "Fill Text"), ("Type Secret", "Type Text"), ("fill  SECRET", "Fill Text"),
+    (None, None), ("", None), ("Fill Text", None), ("Type Text", None), ("Input Password", None),
+])
+def test_plain_typing_keyword(keyword, expected):
+    assert plain_typing_keyword(keyword) == expected
+
+
+def test_a_fill_secret_step_with_a_plain_value_is_typed_as_fill_text(caplog):
+    step = _step("Fill Secret", description="password field", value="secret_sauce",
+                 loop_type="FOR", loop_source="rows")
+    result, sent, signals = _typing_run([OPEN, step, CLOSE], caplog)
+    typed = result["steps"][1]
+    assert {key: typed[key] for key in step} == {**step, "keyword": "Fill Text"}  # nothing else changes
+    assert [e["action"] for e in sent[0]] == ["input"]  # browser-service is asked the same as before
+    assert signals == [_plain_signal("Fill Secret", "Fill Text")]
+
+
+def test_a_type_secret_step_is_typed_as_type_text(caplog):
+    result, _, signals = _typing_run(
+        [OPEN, _step("Type Secret", description="password field", value="secret_sauce"), CLOSE], caplog)
+    assert result["steps"][1]["keyword"] == "Type Text"
+    assert result["steps"][1]["value"] == "secret_sauce"
+    assert signals == [_plain_signal("Type Secret", "Type Text")]
+
+
+def test_a_fill_secret_step_naming_a_stored_secret_still_yields_its_secret_field(caplog):
+    result, _, signals = _typing_run(
+        [OPEN, _step("Fill Secret", description="password field", value="{{PWD}}"), CLOSE], caplog)
+    assert result["steps"][1]["keyword"] == "Fill Text"
+    assert result["steps"][1]["value"] == "{{PWD}}"
+    assert result["secret_fields"] == (("id=f1", "PWD"),)
+    assert signals == [_plain_signal("Fill Secret", "Fill Text")]
+
+
+def test_a_spacing_and_case_variant_is_typed_as_fill_text(caplog):
+    result, _, signals = _typing_run(
+        [OPEN, _step("fill  SECRET", description="password field", value="secret_sauce"), CLOSE], caplog)
+    assert result["steps"][1]["keyword"] == "Fill Text"
+    assert signals == [_plain_signal("fill  SECRET", "Fill Text")]
+
+
+def test_plain_typing_steps_are_left_alone_and_log_nothing(caplog):
+    steps = [OPEN, _step("Fill Text", description="user field", value="standard_user"),
+             _step("Input Text", description="search box", value="shoes"),
+             _step("Type Text", description="note field", value="hello"), CLOSE]
+    result, _, signals = _typing_run(steps, caplog)
+    assert [s["keyword"] for s in result["steps"]] == [
+        "Open Browser", "Fill Text", "Input Text", "Type Text", "Close Browser"]
+    assert signals == []
+
+
+def test_a_planned_step_model_is_typed_too(caplog):
+    from src.backend.crew_ai.tasks import PlannedStep
+    steps = [
+        PlannedStep(step_description="open", keyword="Open Browser", value="https://example.com"),
+        PlannedStep(step_description="type", keyword="Fill Secret",
+                    element_description="password field", value="secret_sauce"),
+    ]
+    result, _, signals = _typing_run(steps, caplog)
+    assert result["steps"][1]["keyword"] == "Fill Text"
+    assert result["steps"][1]["value"] == "secret_sauce"
+    assert signals == [_plain_signal("Fill Secret", "Fill Text")]
 
 
 class TestRobotCell:
