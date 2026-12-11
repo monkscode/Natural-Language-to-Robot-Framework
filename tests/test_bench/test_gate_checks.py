@@ -433,7 +433,7 @@ class TestOneLine:
         assert one_line_share(pretty) == len('{"code":"a    b\\n c"}') / len(pretty)
 
     def test_escaped_quotes_and_backslashes_stay_inside_the_string(self):
-        obj = {"s": 'say "hi" \\\\ x'}
+        obj = {"s": 'say "hi there" \\'}
         pretty = json.dumps(obj, indent=4)
         assert one_line_share(pretty) == len(json.dumps(obj, separators=(",", ":"))) / len(pretty)
 

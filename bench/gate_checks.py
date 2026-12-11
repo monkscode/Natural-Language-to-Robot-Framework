@@ -26,7 +26,7 @@ Gates (each a GateLine; PASS / FAIL / CANNOT):
   (the CSV carries only crewai + browser-use sums): the SUM of per-query medians,
   candidate vs baseline, must not grow more than crewai prompt +10%, crewai
   completion +15%, browser-use prompt +5%, browser-use completion +15% (the
-  same-code noise measured on 3 same-code pairs is 3.2 / 4.7 / 0.5 / 4.3%, about
+  same-code noise measured on 3 same-code pairs is 3.2 / 4.7 (billed) / 0.5 / 4.3%, about
   3x, 3x, 10x and 3.5x below each limit). crewai completion is counted with each JSON
   answer's whitespace outside strings removed (billed tokens x one-line / actual
   characters, crewai_completion_one_line), because gemini-3.8-flash pretty-prints the
@@ -58,6 +58,7 @@ import json
 import re
 import statistics
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
@@ -246,7 +247,7 @@ def _metrics_data(run: Run) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _values(runs: list[Run], key: str, read=None) -> dict[str, list[float]]:
+def _values(runs: list[Run], key: str, read: Callable[[Run], float | None] | None = None) -> dict[str, list[float]]:
     groups: dict[str, list[float]] = {}
     for run in runs:
         value = read(run) if read else coerce(_metrics_data(run).get(key))
@@ -330,8 +331,9 @@ def token_lines(base_runs: list[Run], cand_slots: list[Slot]) -> list[GateLine]:
             continue
         text = f"{pct:+.1f}% (limit +{limit:g}%): {sums}"
         if read:   # the same paired queries as billed; a query has a one-line value only where it has a billed one
-            raw_base = sum(statistics.median(_values(base_runs, key)[q]) for q in paired)
-            raw_cand = sum(statistics.median(_values(cand_runs, key)[q]) for q in paired)
+            billed_base, billed_cand = _values(base_runs, key), _values(cand_runs, key)
+            raw_base = sum(statistics.median(billed_base[q]) for q in paired)
+            raw_cand = sum(statistics.median(billed_cand[q]) for q in paired)
             text += (f"; as billed, answer whitespace counted: {(raw_cand - raw_base) * 100 / raw_base:+.1f}% "
                      f"({raw_base:,.0f} -> {raw_cand:,.0f})")
         lines.append(GateLine(f"TOKENS {label}", "PASS" if pct <= limit else "FAIL", text, details))
