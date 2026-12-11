@@ -332,7 +332,7 @@ class TestTokens:
         edge = {("q02", r): {"tokens": {**TOKENS, "crewai_completion_tokens": v}}
                 for r, v in ((1, 400), (2, 500), (3, 400))}
         line = token_lines(runs_of(tmp_path, "base", capture_kw=edge), slots_of(tmp_path))[1]
-        assert line.text.endswith("over 10 queries") and not line.details
+        assert "over 10 queries; as billed" in line.text and not line.details   # crewai completion ends with the billed figure
 
     def test_one_zeroed_baseline_run_makes_the_query_jumpy_without_crashing(self, tmp_path):
         zeroed = {("q03", 1): {"tokens": {**TOKENS, "crewai_prompt_tokens": 0}}}   # median stays 8,000
@@ -466,5 +466,42 @@ class TestCrewaiCompletionOneLine:
         assert crewai_completion_one_line(self._run(tmp_path, tokens={})) is None
 
     def test_never_below_zero(self, tmp_path):
-        traces = [{**PLANNER_ROW, "completion_tokens": 900, "response_text": self.PRETTY}]
-        assert crewai_completion_one_line(self._run(tmp_path, traces=traces)) >= 0.0
+        # the trace bills 5,000 for an answer the metrics count as 500: more is removed than the run holds
+        traces = [{**PLANNER_ROW, "completion_tokens": 5000, "response_text": self.PRETTY}]
+        assert crewai_completion_one_line(self._run(tmp_path, traces=traces)) == 0.0
+
+
+class TestCrewaiCompletionGatedOnOneLine:
+    """token_lines gates crewai completion on the one-line value and prints the billed figure beside it."""
+    PRETTY = json.dumps(OBJ, indent=2)
+    EVERY = [(f"q{i:02d}", r) for i in range(1, 11) for r in (1, 2, 3)]
+
+    @staticmethod
+    def _cap(planner_text, planner_tokens, billed):
+        planner = {**PLANNER_ROW, "completion_tokens": planner_tokens, "response_text": planner_text}
+        assembler = {**ASSEMBLER_ROW, "completion_tokens": 300, "response_text": COMPACT}
+        return {"tokens": {**TOKENS, "crewai_completion_tokens": billed}, "traces": [ROOT_ROW, planner, assembler]}
+
+    def _lines(self, tmp_path, cand):
+        base = {k: self._cap(COMPACT, 200, 500) for k in self.EVERY}
+        return token_lines(runs_of(tmp_path, "base", capture_kw=base),
+                           slots_of(tmp_path, capture_kw={k: cand for k in self.EVERY}))[1]
+
+    def test_the_same_answers_pretty_printed_pass_and_the_billed_rise_is_shown(self, tmp_path):
+        billed_planner = round(200 * len(self.PRETTY) / len(COMPACT))   # the model bills for the indent
+        line = self._lines(tmp_path, self._cap(self.PRETTY, billed_planner, 300 + billed_planner))
+        assert line.status == "PASS"
+        assert abs(float(line.text.split("%")[0])) <= 0.2   # rounding of the billed count only
+        raw_pct = (300 + billed_planner - 500) * 100 / 500
+        assert line.text.endswith(f"; as billed, answer whitespace counted: {raw_pct:+.1f}% "
+                                  f"(5,000 -> {10 * (300 + billed_planner):,})")
+        assert raw_pct > 15   # as billed it would have failed
+
+    def test_hidden_thinking_on_a_compact_answer_still_fails(self, tmp_path):
+        line = self._lines(tmp_path, self._cap(COMPACT, 700, 1000))   # +500 billed, same text
+        assert line.status == "FAIL" and line.text.startswith("+100.0% (limit +15%)")
+        assert line.text.endswith("; as billed, answer whitespace counted: +100.0% (5,000 -> 10,000)")
+
+    def test_the_other_families_print_no_billed_figure(self, tmp_path):
+        lines = token_lines(runs_of(tmp_path, "base"), slots_of(tmp_path))
+        assert [("as billed" in line.text) for line in lines] == [False, True, False, False]

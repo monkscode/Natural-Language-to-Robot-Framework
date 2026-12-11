@@ -27,7 +27,10 @@ Gates (each a GateLine; PASS / FAIL / CANNOT):
   candidate vs baseline, must not grow more than crewai prompt +10%, crewai
   completion +15%, browser-use prompt +5%, browser-use completion +15% (the
   same-code noise measured on 3 same-code pairs is 3.2 / 4.7 / 0.5 / 4.3%, about
-  3x, 3x, 10x and 3.5x below each limit). A query
+  3x, 3x, 10x and 3.5x below each limit). crewai completion is counted with each JSON
+  answer's whitespace outside strings removed (billed tokens x one-line / actual
+  characters, crewai_completion_one_line), because gemini-3.8-flash pretty-prints the
+  same answer on unchanged code; the billed figure is printed beside it. A query
   whose baseline median is 0, or that has no value on one side, is listed and left
   out of the sum. So is a CANDIDATE median of 0 against a non-zero baseline: a
   zeroed token accumulator, never a saving (owner, 2026-09-29; the false pass
@@ -243,10 +246,10 @@ def _metrics_data(run: Run) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _values(runs: list[Run], key: str) -> dict[str, list[float]]:
+def _values(runs: list[Run], key: str, read=None) -> dict[str, list[float]]:
     groups: dict[str, list[float]] = {}
     for run in runs:
-        value = coerce(_metrics_data(run).get(key))
+        value = read(run) if read else coerce(_metrics_data(run).get(key))
         if value is not None:
             groups.setdefault(run.query_id, []).append(value)
     return groups
@@ -290,9 +293,10 @@ def token_lines(base_runs: list[Run], cand_slots: list[Slot]) -> list[GateLine]:
     cand_runs = [s.current for s in cand_slots]
     lines = []
     for label, key, limit in TOKEN_FAMILIES:
-        base_values = _values(base_runs, key)
+        read = crewai_completion_one_line if key == "crewai_completion_tokens" else None
+        base_values = _values(base_runs, key, read)
         base = {q: statistics.median(v) for q, v in base_values.items()}
-        cand = {q: statistics.median(v) for q, v in _values(cand_runs, key).items()}
+        cand = {q: statistics.median(v) for q, v in _values(cand_runs, key, read).items()}
         every = {r.query_id for r in base_runs} | {r.query_id for r in cand_runs}
         zero = sorted(q for q in base if base[q] == 0)
         jumpy = sorted(q for q in base if base[q] != 0 and _jumpy(base_values[q]))
@@ -325,6 +329,11 @@ def token_lines(base_runs: list[Run], cand_slots: list[Slot]) -> list[GateLine]:
                 f"measurement until shown otherwise (a genuine saving needs a new baseline): {sums}"), details))
             continue
         text = f"{pct:+.1f}% (limit +{limit:g}%): {sums}"
+        if read:   # the same paired queries as billed; a query has a one-line value only where it has a billed one
+            raw_base = sum(statistics.median(_values(base_runs, key)[q]) for q in paired)
+            raw_cand = sum(statistics.median(_values(cand_runs, key)[q]) for q in paired)
+            text += (f"; as billed, answer whitespace counted: {(raw_cand - raw_base) * 100 / raw_base:+.1f}% "
+                     f"({raw_base:,.0f} -> {raw_cand:,.0f})")
         lines.append(GateLine(f"TOKENS {label}", "PASS" if pct <= limit else "FAIL", text, details))
     return lines
 
