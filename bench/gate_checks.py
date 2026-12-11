@@ -31,8 +31,9 @@ Gates (each a GateLine; PASS / FAIL / CANNOT):
   answer's whitespace outside strings removed (billed tokens x one-line / actual
   characters, crewai_completion_one_line; no other call is adjusted, and only when the
   run's trace rows add up to its billed total, else the billed value, and the runs that
-  fell back are listed), because gemini-3.8-flash pretty-prints the same answer on
-  unchanged code; the billed figure is printed beside it, on the CANNOT line too. A query
+  fell back are listed; a run whose rows carry no per-call counts keeps the billed value
+  unlisted), because gemini-3.8-flash pretty-prints the same answer on unchanged code;
+  the billed figure is printed beside it, on the CANNOT line too. A query
   whose baseline median is 0, or that has no value on one side, is listed and left
   out of the sum. So is a CANDIDATE median of 0 against a non-zero baseline: a
   zeroed token accumulator, never a saving (owner, 2026-09-29; the false pass
