@@ -27,11 +27,12 @@ Gates (each a GateLine; PASS / FAIL / CANNOT):
   candidate vs baseline, must not grow more than crewai prompt +10%, crewai
   completion +15%, browser-use prompt +5%, browser-use completion +15% (the
   same-code noise measured on 3 same-code pairs is 3.2 / 4.7 (billed) / 0.5 / 4.3%, about
-  3x, 3x, 10x and 3.5x below each limit). crewai completion is counted with each JSON
+  3x, 3x, 10x and 3.5x below each limit). crewai completion is counted with each PLANNER
   answer's whitespace outside strings removed (billed tokens x one-line / actual
-  characters, crewai_completion_one_line, and only when the run's trace rows add up to
-  its billed total), because gemini-3.8-flash pretty-prints the same answer on unchanged
-  code; the billed figure is printed beside it, on the CANNOT line too. A query
+  characters, crewai_completion_one_line; no other call is adjusted, and only when the
+  run's trace rows add up to its billed total, else the billed value, and the runs that
+  fell back are listed), because gemini-3.8-flash pretty-prints the same answer on
+  unchanged code; the billed figure is printed beside it, on the CANNOT line too. A query
   whose baseline median is 0, or that has no value on one side, is listed and left
   out of the sum. So is a CANDIDATE median of 0 against a non-zero baseline: a
   zeroed token accumulator, never a saving (owner, 2026-09-29; the false pass
@@ -271,25 +272,47 @@ def one_line_share(text: object) -> float:
     return sum(len(m) for m in _ONE_LINE_TOKEN.findall(text)) / len(text)
 
 
-def crewai_completion_one_line(run: Run) -> float | None:
-    """crewai_completion_tokens with each JSON answer's whitespace share taken out of its call's billed tokens.
+def _planner_whitespace(run: Run, raw: float) -> float | None:
+    """Tokens that each PLANNER answer's whitespace outside strings accounts for; None if the rows do not add up.
 
-    Only when the run's trace rows add up to its billed total (the sum of completion_tokens over every row that
-    has one, JSON or not); a call that was traced but never billed (a repair kickoff that raised) makes the
-    populations differ, and the billed value is returned.
+    Planner calls run on the shared wrapper and crewai adds each call's usage as it returns. Every other row
+    (assembler, repair, converter, a malformed prompt) is never adjusted: a repair call is billed only when the
+    repair returns, so a failed one leaves an unbilled trace. The rows add up when completion_tokens summed over
+    every row that has one (JSON or not) equals the billed total; a run whose rows carry none has nothing to remove.
     """
-    raw = coerce(_metrics_data(run).get("crewai_completion_tokens"))
-    if raw is None:
-        return None
     traced = removed = 0.0
     for trace in _load_list(run.capture / "llm_traces.json"):
         if not isinstance(trace, dict):
             continue
         tokens = coerce(trace.get("completion_tokens"))
-        if tokens is not None:
-            traced += tokens
+        if tokens is None:
+            continue
+        traced += tokens
+        if _is_planner(trace):
             removed += tokens * (1 - one_line_share(trace.get("response_text")))
-    return max(raw - removed, 0.0) if traced == raw else raw
+    return removed if traced in (0, raw) else None
+
+
+def crewai_completion_one_line(run: Run) -> float | None:
+    """crewai_completion_tokens with each planner answer's whitespace share taken out of its call's billed tokens.
+
+    Only when the run's trace rows add up to its billed total; otherwise the billed value (see _planner_whitespace).
+    """
+    raw = coerce(_metrics_data(run).get("crewai_completion_tokens"))
+    if raw is None:
+        return None
+    removed = _planner_whitespace(run, raw)
+    return raw if removed is None else max(raw - removed, 0.0)
+
+
+def _billed_kept(runs: list[Run]) -> list[str]:
+    """Labels of the runs whose billed crewai completion was kept because their trace rows do not add up to it."""
+    kept = []
+    for run in runs:
+        raw = coerce(_metrics_data(run).get("crewai_completion_tokens"))
+        if raw is not None and _planner_whitespace(run, raw) is None:
+            kept.append(run.label)
+    return kept
 
 
 def _jumpy(values: list[float]) -> bool:
@@ -321,6 +344,9 @@ def token_lines(base_runs: list[Run], cand_slots: list[Slot]) -> list[GateLine]:
                            f"not in the sum: {q} {lo:,.0f}..{hi:,.0f} -> {after}")
         details += [f"candidate median 0, not in the sum: {q} {base[q]:,.0f} -> 0" for q in cand_zero]
         details += [f"no value on one side, not in the sum: {q}" for q in unpaired]
+        kept = _billed_kept(base_runs + cand_runs) if read else []
+        if kept:
+            details.append(f"billed value kept, trace rows do not add up to it: {', '.join(kept)}")
         if not paired:
             lines.append(GateLine(f"TOKENS {label}", "CANNOT", "no query has a value on both sides", details))
             continue

@@ -553,3 +553,81 @@ class TestLostMeasurementShowsTheBilledFigure:
         line = token_lines(runs_of(tmp_path, "base"), slots_of(tmp_path, capture_kw=cap))[0]
         assert line.status == "CANNOT"
         assert "as billed" not in line.text
+
+
+def _row(system_content, tokens, answer, **kw):
+    """A trace row whose first message is a system prompt (the shape of PLANNER_ROW / ASSEMBLER_ROW)."""
+    prompt_text = json.dumps([{"role": "system", "content": system_content}, {"role": "user", "content": "x"}])
+    return {"id": "x", "name": "gemini-3.8-flash.litellm", "start_time_ns": 400, "prompt_text": prompt_text,
+            "completion_tokens": tokens, "response_text": answer, **kw}
+
+
+class TestOnlyPlannerAnswersAreAdjusted:
+    """Planner calls are billed as they return; a repair call's trace can exist without its tokens being billed."""
+    PRETTY = json.dumps(OBJ, indent=2)
+    SHARE = len(COMPACT) / len(PRETTY)
+
+    def _run(self, tmp_path, traces) -> Run:
+        return Run({}, "t", write_capture(tmp_path / "bench" / "runs", wf_id("t", "q01", 1), traces=traces))
+
+    def _planner(self):
+        return {**PLANNER_ROW, "completion_tokens": 200, "response_text": self.PRETTY}
+
+    def _expected(self):
+        return pytest.approx(500 - 200 * (1 - self.SHARE))
+
+    def test_an_unbilled_repair_that_mirrors_a_lost_billed_trace_is_not_adjusted(self, tmp_path):
+        # the billed assembler's trace was lost; a failed repair left an unbilled trace of the same size
+        repair = {**ASSEMBLER_ROW, "id": "r1", "completion_tokens": 300, "response_text": self.PRETTY}
+        assert crewai_completion_one_line(self._run(tmp_path, [self._planner(), repair])) == self._expected()
+
+    def test_a_converter_row_is_not_adjusted(self, tmp_path):
+        converter = _row("Format your final answer according to the following OpenAPI schema: {...}", 300,
+                         self.PRETTY)
+        assert crewai_completion_one_line(self._run(tmp_path, [self._planner(), converter])) == self._expected()
+
+    @pytest.mark.parametrize("prompt_text", [
+        "null", "not json", "", None,
+        json.dumps([{"role": "user", "content": "You are Test Automation Planner. ..."}, {"role": "user", "content": "x"}]),
+    ])
+    def test_a_row_whose_prompt_is_not_a_system_first_planner_prompt_is_not_adjusted(self, tmp_path, prompt_text):
+        odd = {"id": "o", "start_time_ns": 400, "prompt_text": prompt_text, "completion_tokens": 300,
+               "response_text": self.PRETTY}
+        assert crewai_completion_one_line(self._run(tmp_path, [self._planner(), odd])) == self._expected()
+
+
+class TestFallbackRunsAreListed:
+    EVERY = [(f"q{i:02d}", r) for i in range(1, 11) for r in (1, 2, 3)]
+
+    def _line(self, tmp_path, base_kw=None, cand_kw=None):
+        base, cand = runs_of(tmp_path, "base", capture_kw=base_kw), slots_of(tmp_path, capture_kw=cand_kw)
+        return token_lines(base, cand)[1], base, [s.current for s in cand]
+
+    @staticmethod
+    def _traced(tokens_in_traces, billed=500):
+        planner = {**PLANNER_ROW, "completion_tokens": tokens_in_traces, "response_text": COMPACT}
+        return {"tokens": {**TOKENS, "crewai_completion_tokens": billed}, "traces": [ROOT_ROW, planner]}
+
+    def test_a_candidate_run_whose_rows_do_not_add_up_is_named_once(self, tmp_path):
+        # 200 traced against 500 billed: the billed value is kept
+        line, _, cand = self._line(tmp_path, cand_kw={("q03", 2): self._traced(200)})
+        run = next(r for r in cand if (r.query_id, r.row.get("repeat")) == ("q03", "2"))
+        assert [d for d in line.details if d.startswith("billed value kept")] == [
+            f"billed value kept, trace rows do not add up to it: {run.label}"]
+
+    def test_baseline_runs_come_first(self, tmp_path):
+        line, base, cand = self._line(tmp_path, base_kw={("q01", 1): self._traced(200)},
+                                      cand_kw={("q03", 2): self._traced(200)})
+        names = [next(r for r in base if r.query_id == "q01" and r.row.get("repeat") == "1").label,
+                 next(r for r in cand if r.query_id == "q03" and r.row.get("repeat") == "2").label]
+        assert [d for d in line.details if d.startswith("billed value kept")] == [
+            f"billed value kept, trace rows do not add up to it: {', '.join(names)}"]
+
+    def test_runs_whose_rows_add_up_get_no_line(self, tmp_path):
+        every = {k: self._traced(500) for k in self.EVERY}
+        line, _, _ = self._line(tmp_path, base_kw=every, cand_kw=every)
+        assert not any(d.startswith("billed value kept") for d in line.details)
+
+    def test_runs_with_no_per_call_tokens_in_their_traces_get_no_line(self, tmp_path):
+        line, _, _ = self._line(tmp_path)   # the default fixture traces carry no completion_tokens
+        assert not any(d.startswith("billed value kept") for d in line.details)
