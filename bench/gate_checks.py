@@ -252,6 +252,35 @@ def _values(runs: list[Run], key: str) -> dict[str, list[float]]:
     return groups
 
 
+_ONE_LINE_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[^\s"]+')
+
+
+def one_line_share(text: object) -> float:
+    """Length of a JSON answer written on one line (strings kept whole) over its actual length; 1.0 if not JSON."""
+    if not isinstance(text, str) or not text:
+        return 1.0
+    try:
+        json.loads(text)
+    except ValueError:
+        return 1.0
+    return sum(len(m) for m in _ONE_LINE_TOKEN.findall(text)) / len(text)
+
+
+def crewai_completion_one_line(run: Run) -> float | None:
+    """crewai_completion_tokens with each JSON answer's whitespace share taken out of its call's billed tokens."""
+    raw = coerce(_metrics_data(run).get("crewai_completion_tokens"))
+    if raw is None:
+        return None
+    removed = 0.0
+    for trace in _load_list(run.capture / "llm_traces.json"):
+        if not isinstance(trace, dict):
+            continue
+        tokens = coerce(trace.get("completion_tokens"))
+        if tokens is not None and isinstance(trace.get("response_text"), str):
+            removed += tokens * (1 - one_line_share(trace["response_text"]))
+    return max(raw - removed, 0.0)
+
+
 def _jumpy(values: list[float]) -> bool:
     """The runs spread more than JUMPY_SPREAD_PCT: max > 1.25 x min (multiplied, so exactly 25% is not)."""
     return len(values) > 1 and max(values) * 100 > min(values) * (100 + JUMPY_SPREAD_PCT)

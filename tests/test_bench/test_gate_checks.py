@@ -7,8 +7,10 @@ import pytest
 
 from bench.gate_checks import (
     bench_window,
+    crewai_completion_one_line,
     flake_line,
     locator_line,
+    one_line_share,
     planner_state,
     reported_cost_lines,
     salvage_line,
@@ -16,7 +18,7 @@ from bench.gate_checks import (
     token_lines,
     window_line,
 )
-from bench.gate_inputs import PASSED, build_slots, load_runs
+from bench.gate_inputs import PASSED, Run, build_slots, load_runs
 from tests.test_bench.gate_fixtures import (
     ASSEMBLER_ROW,
     PLANNER_ROW,
@@ -408,3 +410,61 @@ class TestWindow:
 
     def test_no_logs_is_not_checked(self, tmp_path):
         assert "no application.log" in window_line(runs_of(tmp_path, "c"), tmp_path / "nologs", IST).text
+
+
+OBJ = {"steps": [{"step_description": "Open", "keyword": "New Page", "args": ["https://a.example", 5]}, {"k": None}]}
+COMPACT = json.dumps(OBJ, separators=(",", ":"))
+
+
+class TestOneLine:
+    def test_compact_json_is_unchanged(self):
+        assert one_line_share(COMPACT) == 1.0
+
+    def test_indented_json_shrinks_to_the_compact_length(self):
+        pretty = json.dumps(OBJ, indent=2)
+        assert one_line_share(pretty) == len(COMPACT) / len(pretty)
+
+    def test_spaced_one_line_form_shrinks_too(self):
+        spaced = json.dumps(OBJ)
+        assert one_line_share(spaced) == len(COMPACT) / len(spaced)
+
+    def test_whitespace_inside_a_string_is_kept(self):
+        pretty = json.dumps({"code": "a    b\n c"}, indent=2)
+        assert one_line_share(pretty) == len('{"code":"a    b\\n c"}') / len(pretty)
+
+    def test_escaped_quotes_and_backslashes_stay_inside_the_string(self):
+        obj = {"s": 'say "hi" \\\\ x'}
+        pretty = json.dumps(obj, indent=4)
+        assert one_line_share(pretty) == len(json.dumps(obj, separators=(",", ":"))) / len(pretty)
+
+    @pytest.mark.parametrize("text", [
+        "I will now plan the steps.", "```json\n" + json.dumps(OBJ, indent=2) + "\n```",
+        json.dumps(OBJ, indent=2)[:-3], None, 5, ""])
+    def test_not_one_whole_json_document_is_1(self, text):
+        assert one_line_share(text) == 1.0
+
+
+class TestCrewaiCompletionOneLine:
+    PRETTY = json.dumps(OBJ, indent=2)
+
+    def _run(self, tmp_path, **kw) -> Run:
+        return Run({}, "t", write_capture(tmp_path / "bench" / "runs", wf_id("t", "q01", 1), **kw))
+
+    def test_only_the_pretty_row_is_reduced(self, tmp_path):
+        s = len(COMPACT) / len(self.PRETTY)
+        traces = [ROOT_ROW, {**PLANNER_ROW, "completion_tokens": 200, "response_text": self.PRETTY},
+                  {**ASSEMBLER_ROW, "completion_tokens": 300, "response_text": COMPACT}]
+        assert crewai_completion_one_line(self._run(tmp_path, traces=traces)) == pytest.approx(500 - 200 * (1 - s))
+
+    def test_rows_without_completion_tokens_remove_nothing(self, tmp_path):
+        assert crewai_completion_one_line(self._run(tmp_path)) == 500
+
+    def test_missing_traces_file_removes_nothing(self, tmp_path):
+        assert crewai_completion_one_line(self._run(tmp_path, skip=("llm_traces.json",))) == 500
+
+    def test_no_workflow_metrics_is_none(self, tmp_path):
+        assert crewai_completion_one_line(self._run(tmp_path, tokens={})) is None
+
+    def test_never_below_zero(self, tmp_path):
+        traces = [{**PLANNER_ROW, "completion_tokens": 900, "response_text": self.PRETTY}]
+        assert crewai_completion_one_line(self._run(tmp_path, traces=traces)) >= 0.0
