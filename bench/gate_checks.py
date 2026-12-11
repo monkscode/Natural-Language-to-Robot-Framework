@@ -29,8 +29,9 @@ Gates (each a GateLine; PASS / FAIL / CANNOT):
   same-code noise measured on 3 same-code pairs is 3.2 / 4.7 (billed) / 0.5 / 4.3%, about
   3x, 3x, 10x and 3.5x below each limit). crewai completion is counted with each JSON
   answer's whitespace outside strings removed (billed tokens x one-line / actual
-  characters, crewai_completion_one_line), because gemini-3.8-flash pretty-prints the
-  same answer on unchanged code; the billed figure is printed beside it. A query
+  characters, crewai_completion_one_line, and only when the run's trace rows add up to
+  its billed total), because gemini-3.8-flash pretty-prints the same answer on unchanged
+  code; the billed figure is printed beside it, on the CANNOT line too. A query
   whose baseline median is 0, or that has no value on one side, is listed and left
   out of the sum. So is a CANDIDATE median of 0 against a non-zero baseline: a
   zeroed token accumulator, never a saving (owner, 2026-09-29; the false pass
@@ -271,18 +272,24 @@ def one_line_share(text: object) -> float:
 
 
 def crewai_completion_one_line(run: Run) -> float | None:
-    """crewai_completion_tokens with each JSON answer's whitespace share taken out of its call's billed tokens."""
+    """crewai_completion_tokens with each JSON answer's whitespace share taken out of its call's billed tokens.
+
+    Only when the run's trace rows add up to its billed total (the sum of completion_tokens over every row that
+    has one, JSON or not); a call that was traced but never billed (a repair kickoff that raised) makes the
+    populations differ, and the billed value is returned.
+    """
     raw = coerce(_metrics_data(run).get("crewai_completion_tokens"))
     if raw is None:
         return None
-    removed = 0.0
+    traced = removed = 0.0
     for trace in _load_list(run.capture / "llm_traces.json"):
         if not isinstance(trace, dict):
             continue
         tokens = coerce(trace.get("completion_tokens"))
-        if tokens is not None and isinstance(trace.get("response_text"), str):
-            removed += tokens * (1 - one_line_share(trace["response_text"]))
-    return max(raw - removed, 0.0)
+        if tokens is not None:
+            traced += tokens
+            removed += tokens * (1 - one_line_share(trace.get("response_text")))
+    return max(raw - removed, 0.0) if traced == raw else raw
 
 
 def _jumpy(values: list[float]) -> bool:
@@ -324,18 +331,19 @@ def token_lines(base_runs: list[Run], cand_slots: list[Slot]) -> list[GateLine]:
             if abs(move) > LISTED_MOVE_PCT:
                 details.append(f"listed, not gated: {q} {base[q]:,.0f} -> {cand[q]:,.0f} ({move:+.1f}%)")
         sums = f"sum of per-query medians {s_base:,.0f} -> {s_cand:,.0f} over {len(paired)} queries"
-        if s_cand * 100 < s_base * (100 - LOST_DROP_PCT):   # multiply first: exactly -25% is not a drop
-            lines.append(GateLine(f"TOKENS {label}", "CANNOT", (
-                f"{pct:+.1f}%: summed medians fell more than {LOST_DROP_PCT:g}% below the baseline — a lost "
-                f"measurement until shown otherwise (a genuine saving needs a new baseline): {sums}"), details))
-            continue
-        text = f"{pct:+.1f}% (limit +{limit:g}%): {sums}"
+        billed = ""
         if read:   # the same paired queries as billed; a query has a one-line value only where it has a billed one
             billed_base, billed_cand = _values(base_runs, key), _values(cand_runs, key)
             raw_base = sum(statistics.median(billed_base[q]) for q in paired)
             raw_cand = sum(statistics.median(billed_cand[q]) for q in paired)
-            text += (f"; as billed, answer whitespace counted: {(raw_cand - raw_base) * 100 / raw_base:+.1f}% "
-                     f"({raw_base:,.0f} -> {raw_cand:,.0f})")
+            billed = (f"; as billed, answer whitespace counted: {(raw_cand - raw_base) * 100 / raw_base:+.1f}% "
+                      f"({raw_base:,.0f} -> {raw_cand:,.0f})")
+        if s_cand * 100 < s_base * (100 - LOST_DROP_PCT):   # multiply first: exactly -25% is not a drop
+            lines.append(GateLine(f"TOKENS {label}", "CANNOT", (
+                f"{pct:+.1f}%: summed medians fell more than {LOST_DROP_PCT:g}% below the baseline — a lost "
+                f"measurement until shown otherwise (a genuine saving needs a new baseline): {sums}{billed}"), details))
+            continue
+        text = f"{pct:+.1f}% (limit +{limit:g}%): {sums}{billed}"
         lines.append(GateLine(f"TOKENS {label}", "PASS" if pct <= limit else "FAIL", text, details))
     return lines
 

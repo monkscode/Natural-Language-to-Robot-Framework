@@ -332,7 +332,8 @@ class TestTokens:
         edge = {("q02", r): {"tokens": {**TOKENS, "crewai_completion_tokens": v}}
                 for r, v in ((1, 400), (2, 500), (3, 400))}
         line = token_lines(runs_of(tmp_path, "base", capture_kw=edge), slots_of(tmp_path))[1]
-        assert "over 10 queries; as billed" in line.text and not line.details   # crewai completion ends with the billed figure
+        assert "over 10 queries; as billed" in line.text   # crewai completion ends with the billed figure
+        assert not line.details
 
     def test_one_zeroed_baseline_run_makes_the_query_jumpy_without_crashing(self, tmp_path):
         zeroed = {("q03", 1): {"tokens": {**TOKENS, "crewai_prompt_tokens": 0}}}   # median stays 8,000
@@ -465,10 +466,10 @@ class TestCrewaiCompletionOneLine:
     def test_no_workflow_metrics_is_none(self, tmp_path):
         assert crewai_completion_one_line(self._run(tmp_path, tokens={})) is None
 
-    def test_never_below_zero(self, tmp_path):
-        # the trace bills 5,000 for an answer the metrics count as 500: more is removed than the run holds
+    def test_trace_rows_that_do_not_add_up_to_the_billed_total_give_the_billed_value(self, tmp_path):
+        # the trace bills 5,000 for an answer the metrics count as 500: the populations differ, so nothing is removed
         traces = [{**PLANNER_ROW, "completion_tokens": 5000, "response_text": self.PRETTY}]
-        assert crewai_completion_one_line(self._run(tmp_path, traces=traces)) == 0.0
+        assert crewai_completion_one_line(self._run(tmp_path, traces=traces)) == 500
 
 
 class TestCrewaiCompletionGatedOnOneLine:
@@ -499,9 +500,56 @@ class TestCrewaiCompletionGatedOnOneLine:
 
     def test_hidden_thinking_on_a_compact_answer_still_fails(self, tmp_path):
         line = self._lines(tmp_path, self._cap(COMPACT, 700, 1000))   # +500 billed, same text
-        assert line.status == "FAIL" and line.text.startswith("+100.0% (limit +15%)")
+        assert line.status == "FAIL"
+        assert line.text.startswith("+100.0% (limit +15%)")
         assert line.text.endswith("; as billed, answer whitespace counted: +100.0% (5,000 -> 10,000)")
 
     def test_the_other_families_print_no_billed_figure(self, tmp_path):
         lines = token_lines(runs_of(tmp_path, "base"), slots_of(tmp_path))
         assert [("as billed" in line.text) for line in lines] == [False, True, False, False]
+
+
+class TestCrewaiCompletionOneLineNeedsMatchingPopulations:
+    """Subtract only when the run's trace rows add up to its billed total; otherwise the billed value (refuse by default)."""
+    PRETTY = json.dumps(OBJ, indent=2)
+
+    def _run(self, tmp_path, traces) -> Run:
+        return Run({}, "t", write_capture(tmp_path / "bench" / "runs", wf_id("t", "q01", 1), traces=traces))
+
+    def test_a_traced_call_the_billed_total_never_counted_removes_nothing(self, tmp_path):
+        # a repair call whose kickoff raised: its row is in llm_traces, its tokens are not in crewai_completion_tokens
+        traces = [{**PLANNER_ROW, "completion_tokens": 200, "response_text": self.PRETTY},
+                  {**ASSEMBLER_ROW, "completion_tokens": 300, "response_text": COMPACT},
+                  {**ASSEMBLER_ROW, "id": "a2", "completion_tokens": 400, "response_text": self.PRETTY}]
+        assert crewai_completion_one_line(self._run(tmp_path, traces)) == 500
+
+    def test_a_non_json_row_is_still_a_billed_call(self, tmp_path):
+        s = len(COMPACT) / len(self.PRETTY)
+        traces = [{**PLANNER_ROW, "completion_tokens": 200, "response_text": self.PRETTY},
+                  {**ASSEMBLER_ROW, "completion_tokens": 300, "response_text": "def a():\n    pass"}]
+        assert crewai_completion_one_line(self._run(tmp_path, traces)) == pytest.approx(500 - 200 * (1 - s))
+
+    def test_a_row_with_no_response_text_is_still_a_billed_call(self, tmp_path):
+        s = len(COMPACT) / len(self.PRETTY)
+        traces = [{**PLANNER_ROW, "completion_tokens": 200, "response_text": self.PRETTY},
+                  {**ASSEMBLER_ROW, "completion_tokens": 300, "response_text": None}]
+        assert crewai_completion_one_line(self._run(tmp_path, traces)) == pytest.approx(500 - 200 * (1 - s))
+
+
+class TestLostMeasurementShowsTheBilledFigure:
+    def test_the_crewai_completion_cannot_line_carries_the_billed_suffix(self, tmp_path):
+        every = [(f"q{i:02d}", r) for i in range(1, 11) for r in (1, 2, 3)]
+        planner = {**PLANNER_ROW, "completion_tokens": 100, "response_text": json.dumps(OBJ, indent=2)}
+        cand = {k: {"tokens": {**TOKENS, "crewai_completion_tokens": 100}, "traces": [ROOT_ROW, planner]}
+                for k in every}   # 500 -> 100 billed: the one-line sum falls far below the baseline
+        lines = token_lines(runs_of(tmp_path, "base"), slots_of(tmp_path, capture_kw=cand))
+        assert lines[1].status == "CANNOT"
+        assert lines[1].text.endswith("; as billed, answer whitespace counted: -80.0% (5,000 -> 1,000)")
+        assert [line.status for line in lines] == ["PASS", "CANNOT", "PASS", "PASS"]
+
+    def test_another_family_cannot_text_has_no_billed_suffix(self, tmp_path):
+        cap = {(q, r): {"tokens": {**TOKENS, "crewai_prompt_tokens": 4800}}
+               for q in [f"q{i:02d}" for i in range(1, 11)] for r in (1, 2, 3)}
+        line = token_lines(runs_of(tmp_path, "base"), slots_of(tmp_path, capture_kw=cap))[0]
+        assert line.status == "CANNOT"
+        assert "as billed" not in line.text
