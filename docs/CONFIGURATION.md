@@ -62,9 +62,7 @@ ONLINE_MODEL=gemini-3.8-flash
 **Available Models:**
 - `gemini-3.8-flash` - the default, and the only one with current benchmark evidence
 - `gemini-3.5-flash` - works; no longer benched (it was the benched model until 2026-10-01)
-- `gemini-2.5-flash` - cheaper; never benched here
-- `gemini-2.0-flash` - faster, slightly less capable
-- `gemini-1.5-pro` - more powerful, slower
+- `gemini-2.5-flash` - cheaper; never benched here; LiteLLM 1.105.3 marks it deprecated on Vertex from 2026-10-20 (still listed for Google AI Studio)
 
 **Recommendation:** keep `gemini-3.8-flash`. Since 2026-10-01 it is the model
 the bench gate's baseline is measured on. Figures dated before that, including

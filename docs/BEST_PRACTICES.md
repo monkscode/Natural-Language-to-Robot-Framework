@@ -139,8 +139,9 @@ ONLINE_MODEL=gemini-2.5-flash
 
 **For accuracy:**
 ```env
-ONLINE_MODEL=gemini-1.5-pro-latest
+ONLINE_MODEL=gemini-3.8-flash
 ```
+This is the default, and the model the bench measures.
 
 **For privacy:**
 ```env
