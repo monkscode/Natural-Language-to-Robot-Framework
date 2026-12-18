@@ -132,11 +132,6 @@ robot_tests/
 
 ### Model Selection
 
-**For speed:**
-```env
-ONLINE_MODEL=gemini-2.5-flash
-```
-
 **For accuracy:**
 ```env
 ONLINE_MODEL=gemini-3.8-flash

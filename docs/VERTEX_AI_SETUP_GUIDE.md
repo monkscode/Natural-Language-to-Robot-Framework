@@ -159,7 +159,7 @@ client = genai.Client(
 
 try:
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents="Explain how Service Accounts work in Google Cloud.",
     )
     print(response.text)

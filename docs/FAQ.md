@@ -127,7 +127,6 @@ Ensure your CI environment has Docker and all required dependencies.
 
 ### Can I speed up test generation?
 Yes:
-- Use faster AI models (gemini-2.5-flash)
 - Simplify your test queries
 - Ensure good network connectivity
 
