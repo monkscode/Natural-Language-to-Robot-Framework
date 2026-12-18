@@ -62,7 +62,7 @@ ONLINE_MODEL=gemini-3.8-flash
 **Available Models:**
 - `gemini-3.8-flash` - the default, and the only one with current benchmark evidence
 - `gemini-3.5-flash` - works; no longer benched (it was the benched model until 2026-10-01)
-- `gemini-2.5-flash` - cheaper; never benched here; LiteLLM 1.105.3 marks it deprecated on Vertex from 2026-10-20 (still listed for Google AI Studio)
+- `gemini-2.5-flash` - retired on Vertex AI on 2026-10-20 (Google's model versions page names gemini-3.8-flash as its replacement); not for new setups
 
 **Recommendation:** keep `gemini-3.8-flash`. Since 2026-10-01 it is the model
 the bench gate's baseline is measured on. Figures dated before that, including
@@ -615,14 +615,14 @@ Set environment variables in your CI/CD platform:
 env:
   MODEL_PROVIDER: gemini
   GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-  ONLINE_MODEL: gemini-2.5-flash
+  ONLINE_MODEL: gemini-3.8-flash
 ```
 
 **GitLab CI:**
 ```yaml
 variables:
   MODEL_PROVIDER: "gemini"
-  ONLINE_MODEL: "gemini-2.5-flash"
+  ONLINE_MODEL: "gemini-3.8-flash"
 ```
 
 ## Security Best Practices
