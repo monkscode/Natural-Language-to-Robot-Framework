@@ -62,7 +62,7 @@ function stubClipboard() {
 function stubDownload() {
   let parts: unknown[] | null = null
   let anchor: HTMLAnchorElement | null = null
-  vi.stubGlobal('Blob', vi.fn().mockImplementation((p: unknown[]) => { parts = p; return {} }))
+  vi.stubGlobal('Blob', vi.fn().mockImplementation(function (p: unknown[]) { parts = p; return {} }))
   URL.createObjectURL = vi.fn(() => 'blob:mock-url') as typeof URL.createObjectURL
   URL.revokeObjectURL = vi.fn()
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { anchor = this })
