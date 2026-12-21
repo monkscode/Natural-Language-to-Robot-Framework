@@ -31,7 +31,7 @@
  */
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 
 vi.mock('@/auth/AuthContext', () => ({ useAuth: vi.fn() }))
 vi.mock('@/components/history/RunGroupsContext', () => ({ useRunGroups: vi.fn() }))
@@ -755,7 +755,7 @@ function stubClipboard() {
 function stubDownload() {
   let parts: unknown[] | null = null
   let anchor: HTMLAnchorElement | null = null
-  vi.stubGlobal('Blob', vi.fn().mockImplementation((p: unknown[]) => { parts = p; return {} }))
+  vi.stubGlobal('Blob', vi.fn().mockImplementation(function (p: unknown[]) { parts = p; return {} }))
   URL.createObjectURL = vi.fn(() => 'blob:mock-url') as typeof URL.createObjectURL
   URL.revokeObjectURL = vi.fn()
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { anchor = this })
@@ -781,7 +781,7 @@ function setupList(runs: unknown[], opts: {
   // stops TypeScript checking every group fixture in this file.
   groups?: ReturnType<typeof useRunGroups>['groups']; ungroupedCount?: number
   groupFilter?: string | null; groupsError?: string; isAdmin?: boolean
-  assignRuns?: ReturnType<typeof vi.fn>
+  assignRuns?: Mock
 } = {}) {
   mockUseAuth.mockReturnValue({
     user: { id: 'u-me', email: 'me@x.com', display_name: 'Me', role: 'user', status: 'active' },
