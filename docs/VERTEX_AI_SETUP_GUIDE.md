@@ -13,10 +13,10 @@ Before interacting with Vertex AI, you need the Google Cloud CLI installed:
    ```bash
    gcloud init
    ```
-   *Log in with your Google account and select your active project (e.g., `project-1434b01c-dc17-4123-ba3`).*
+   *Log in with your Google account and select your active project (e.g., `YOUR_PROJECT_ID`).*
 3. **Enable Vertex AI API:** Ensure the API is active for your project:
    ```bash
-   gcloud services enable aiplatform.googleapis.com --project=project-1434b01c-dc17-4123-ba3
+   gcloud services enable aiplatform.googleapis.com --project=YOUR_PROJECT_ID
    ```
 
 ---
@@ -42,14 +42,14 @@ To avoid manual logins inside Docker containers, you need a dedicated **Service 
 ```bash
 gcloud iam service-accounts create vertex-ai-sa \
     --display-name="Vertex AI Service Account" \
-    --project=project-1434b01c-dc17-4123-ba3
+    --project=YOUR_PROJECT_ID
 ```
 
 **Step 3.2: Grant Permissions**
 Give the account the required `roles/aiplatform.user` role:
 ```bash
-gcloud projects add-iam-policy-binding project-1434b01c-dc17-4123-ba3 \
-    --member="serviceAccount:vertex-ai-sa@project-1434b01c-dc17-4123-ba3.iam.gserviceaccount.com" \
+gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
+    --member="serviceAccount:vertex-ai-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com" \
     --role="roles/aiplatform.user"
 ```
 
@@ -73,20 +73,20 @@ First, find out the Organization ID your project belongs to, and verify your cur
 gcloud config get-value account
 
 # Find the parent Organization ID of your project
-gcloud projects describe project-1434b01c-dc17-4123-ba3
-# Look for the 'parent.id' value in the output (e.g., 396743985220)
+gcloud projects describe YOUR_PROJECT_ID
+# Look for the 'parent.id' value in the output (e.g., YOUR_ORG_ID)
 ```
 
 **Step 4.2: Verify your Current Organization Permissions (Optional)**
 You can verify why you are blocked in the console by listing the IAM policy of the organization and seeing that `roles/orgpolicy.policyAdmin` is missing for your email:
 ```bash
-gcloud organizations get-iam-policy 396743985220
+gcloud organizations get-iam-policy YOUR_ORG_ID
 ```
 
 **Step 4.3: Grant Yourself Organization Policy Admin Role**
 Elevate your own user account so you have the authority to edit the policy. Replace the email and Org ID with yours. *(Note: You must be an Organization Admin/Owner at the top level to assign this role to yourself).*
 ```bash
-gcloud organizations add-iam-policy-binding 396743985220 \
+gcloud organizations add-iam-policy-binding YOUR_ORG_ID \
     --member="user:YOUR_EMAIL@gmail.com" \
     --role="roles/orgpolicy.policyAdmin"
 ```
@@ -95,12 +95,20 @@ gcloud organizations add-iam-policy-binding 396743985220 \
 Now that you have the correct permissions, use the CLI to turn off the security lock at both the Organization and Project levels:
 ```bash
 # Disable at Org Level
-gcloud resource-manager org-policies disable-enforce constraints/iam.disableServiceAccountKeyCreation --organization=396743985220
+gcloud resource-manager org-policies disable-enforce constraints/iam.disableServiceAccountKeyCreation --organization=YOUR_ORG_ID
 
 # Disable at Project Level
-gcloud resource-manager org-policies disable-enforce constraints/iam.disableServiceAccountKeyCreation --project=project-1434b01c-dc17-4123-ba3
+gcloud resource-manager org-policies disable-enforce constraints/iam.disableServiceAccountKeyCreation --project=YOUR_PROJECT_ID
 ```
 *Note: Wait 2-3 minutes for the policy change to propagate across Google's global servers before proceeding.*
+
+**Tested on a new personal Gmail account (Dec 2026):** the project sat under an organization Google created automatically for the account, and the key command failed with `constraints/iam.disableServiceAccountKeyCreation`. Steps 4.3 and the **project-level** command in 4.4 were enough; the organization-level command was not needed. If you are the only user of the account, prefer that narrower change.
+
+### Good to know before you start (Dec 2026)
+
+- **Console sign-in needs 2-step verification.** Since 3 Oct 2026 Google Cloud blocks the web console for an account without it, and new accounts may also face an identity-verification step. The `gcloud` commands in this guide are not affected, so you can finish the whole setup from the terminal.
+- **The free trial can ask for a prepayment.** In India a new trial may require a one-time prepayment (Rs 3,000 was shown) before the trial credit is added. Google states it is refundable if you close the Cloud billing account. After you close it, Google emails the amount and a UPI or card refund window.
+- **Closing a billing account turns Vertex off.** Billing is disabled on every project linked to it, so move `VERTEXAI_PROJECT` and `credentials.json` to the new project and restart first. The `gcloud billing projects describe <project>` command shows `billingEnabled`.
 
 ---
 
@@ -109,8 +117,8 @@ gcloud resource-manager org-policies disable-enforce constraints/iam.disableServ
 Once the policy block is removed, generate your permanent `credentials.json` file:
 ```bash
 gcloud iam service-accounts keys create credentials.json \
-    --iam-account=vertex-ai-sa@project-1434b01c-dc17-4123-ba3.iam.gserviceaccount.com \
-    --project=project-1434b01c-dc17-4123-ba3
+    --iam-account=vertex-ai-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \
+    --project=YOUR_PROJECT_ID
 ```
 * **Lifespan:** This JSON key will work indefinitely ("until infinity"). It never requires a manual refresh or re-login.
 * **⚠️ MASSIVE SECURITY WARNING:** Do not **EVER** commit this file to Git. Malicious bots scrape GitHub for these JSON files to steal compute resources. **Immediately add `credentials.json` to your `.gitignore`.**
@@ -153,7 +161,7 @@ from google import genai
 # Authentication is handled automatically via VERTEXAI_CREDENTIALS (LiteLLM) or ADC
 client = genai.Client(
     vertexai=True,
-    project="project-1434b01c-dc17-4123-ba3",
+    project="YOUR_PROJECT_ID",
     location="asia-south1"  # "asia-south1" maps to Mumbai, India
 )
 
