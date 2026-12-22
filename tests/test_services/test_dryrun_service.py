@@ -845,11 +845,13 @@ class TestExtractAndNormalize:
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_row_click_loops", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("rewrite_first_go_to", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_secret_fills", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
     ], ids=["select read rewrite raises", "typed value rewrite raises", "text check rewrite raises",
             "empty loop rewrite raises", "should-be-true message rewrite raises", "row click rewrite raises",
-            "secret fill rewrite raises"])
+            "first page rewrite raises", "secret fill rewrite raises"])
     def test_a_read_rewrite_that_raises_leaves_the_code_to_the_rest_of_cleanup(
             self, caplog, failing, raw, still_rewritten):
         with (patch.object(ds, failing, side_effect=RuntimeError("unexpected")),
@@ -926,7 +928,7 @@ class TestExtractAndNormalize:
 
         names = ("rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
                  "rewrite_empty_loop_checks", "rewrite_should_be_true_messages", "rewrite_row_click_loops",
-                 "rewrite_secret_fills")
+                 "rewrite_first_go_to", "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
             ds.extract_and_normalize_robot_code(self._task_output(raw=self._SECRET_RAW))
         assert calls == list(names)

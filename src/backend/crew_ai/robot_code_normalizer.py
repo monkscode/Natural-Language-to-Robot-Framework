@@ -1887,6 +1887,52 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# First page: `New Context` opens no page, so a `Go To` right after it always
+# fails. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+_FIRST_PAGE_GUARD = ("New Context", "Go To", "New Page")
+
+
+def _first_go_to_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number of each `Go To` on a context without a page -> that line as `New Page`."""
+    rewrites = {}
+    for test in suite.tests:
+        if test.name_row_template or any(
+                step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
+            continue
+        for context, step in zip(test.steps, test.steps[1:]):
+            if (context.keyword == "new context" and context.prefix in _BROWSER_PREFIXES
+                    and step.keyword == "go to" and step.prefix in _BROWSER_PREFIXES
+                    and len(step.args) == 1 and not step.assigns and not step.continued
+                    # a line the reader drops can open the page
+                    and not any(_line_content(line).strip() for line in suite.lines[context.line_no + 1:step.line_no])
+                    and not _is_continued_below(suite.lines, step.line_no)):
+                rewrites[step.line_no] = _rebuild(step, "New Page")
+    return rewrites
+
+
+def rewrite_first_go_to(robot_code: str) -> str:
+    """Turn `Go To    <url>` into `New Page    <url>` when the step right before it is `New Context`.
+
+    A new context holds no page and `Go To` needs one: the test always fails with "No page open.". Only that pair in a
+    test body is rewritten (blank and comment lines may sit between). Left alone: any other step between, a second
+    argument (`New Page` takes no timeout), an assignment (`Go To` returns the HTTP status), a continued line, a
+    templated test, a user keyword's body, and files that hold a `TRY` or define one of the three keywords.
+    """
+    squashed = re.sub(_SPACE_UNDERSCORE, "", robot_code.lower())
+    if "newcontext" not in squashed or "goto" not in squashed or "language:" in squashed:
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(
+        robot_code, suite, _first_go_to_rewrites(suite), _FIRST_PAGE_GUARD,
+        "First page normalizer", "Go To step(s)", "New Page (signal: first-page)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Row clicks (#222): a FOR over rows whose IF clicks the matching row and then
 # breaks passes when no row matches. Runs on the shared suite reader above.
 # ---------------------------------------------------------------------------
