@@ -5,6 +5,7 @@ This module provides a single CleanedLLMWrapper that works for all providers:
 - Gemini  models (Google AI Studio): model="gemini/gemini-2.5-flash"   (prefix added by get_llm())
 - Vertex  models (Google Cloud):     model="vertex_ai/gemini-2.5-flash" (prefix added by get_llm())
 - Local   models (Ollama):           model="ollama/<model_name>"         (prefix added by get_llm())
+- OpenRouter models:                 model="openrouter/<org>/<model>"    (prefix added by get_llm())
 
 Callers always pass bare model names (e.g. "gemini-2.5-flash") via ONLINE_MODEL.
 get_llm() derives the LiteLLM-routable string based on MODEL_PROVIDER.
@@ -633,8 +634,9 @@ class CleanedLLMWrapper(LLM):
         # plan into one step (probe, 45 calls each: 16 folded or timed out raw, 0 strict, p = 6.0e-6).
         # shortcut: remove when litellm ships a fix — BerriAI/litellm#34943 (PR #38255)
         # Gemini family only, read on the routed string: Vertex also serves Claude / Llama / Mistral, which litellm converts its own way.
+        # Every OpenRouter route too: OpenAI-style strict json_schema needs every field required.
         if (isinstance(schema, type) and issubclass(schema, BaseModel)
-                and (self.model.startswith("gemini/")
+                and (self.model.startswith(("gemini/", "openrouter/"))
                      or (self.model.startswith("vertex_ai/") and "gemini" in self.model.lower()))):
             try:
                 from litellm.utils import type_to_response_format_param
@@ -862,16 +864,17 @@ def get_llm(model_provider: str, model_name: str, api_key: Optional[str] = None,
       provider factory entirely — no provider SDK needs to be installed)
     - Cleans 'Action: tool_name` extra text' → 'Action: tool_name'
     - Cleans 'Action Input: prefix {...}' → 'Action Input: {...}'
-    - Cloud (vertex/gemini): per-try timeouts of 1x/2x/4x LLM_REQUEST_TIMEOUT_S and wrapper-owned retries (provider_retry.py); local: LiteLLM's num_retries=3 and no timeout
+    - Cloud (vertex/gemini/openrouter): per-try timeouts of 1x/2x/4x LLM_REQUEST_TIMEOUT_S and wrapper-owned retries (provider_retry.py); local: LiteLLM's num_retries=3 and no timeout
     - Tracks all responses via self._monitor (per-instance, never shared across workflows)
 
     Args:
         model_provider: "gemini" for Google AI Studio, "vertex" for Vertex AI,
-                        "local" for Ollama. Any other value raises ValueError.
+                        "local" for Ollama, "openrouter" for OpenRouter. Any other value raises ValueError.
         model_name: Bare model name without provider prefix (e.g. "gemini-2.5-flash",
                     "qwen2.5-coder:14b"). The provider prefix is prepended here.
         api_key: API key for Gemini models (optional, falls back to GEMINI_API_KEY
-                 env var). Not used for Vertex AI or local Ollama models.
+                 env var) or OpenRouter (falls back to OPENROUTER_API_KEY).
+                 Not used for Vertex AI or local Ollama models.
         response_format: Optional Pydantic model class for provider-enforced
                  structured output (Task 22). Forwarded to the wrapper ONLY
                  when LiteLLM's capability table says the routed model supports
@@ -883,7 +886,7 @@ def get_llm(model_provider: str, model_name: str, api_key: Optional[str] = None,
         CleanedLLMWrapper instance ready for use with CrewAI agents
 
     Raises:
-        ValueError: If model_provider is not one of: "gemini", "vertex", "local".
+        ValueError: If model_provider is not one of: "gemini", "vertex", "local", "openrouter".
     """
     # Provider→prefix routing and Ollama api_base resolution live in
     # llm_provider_routing.py so the same logic is reused by the learning
@@ -977,6 +980,21 @@ def get_llm(model_provider: str, model_name: str, api_key: Optional[str] = None,
         llm.additional_params.update(
             resolve_thinking_kwargs(model_provider, routed_model)
         )
+        return llm
+
+    if model_provider == "openrouter":
+        # OpenAI-compatible; LiteLLM builds the body (litellm/llms/openrouter/chat/transformation.py).
+        logger.info(f"🧹 Creating CleanedLLMWrapper for OpenRouter model: {routed_model}")
+        llm = CleanedLLMWrapper(
+            api_key=api_key or os.getenv("OPENROUTER_API_KEY"),
+            model=routed_model,
+            num_retries=0,    # The wrapper retries (W5) — see the vertex branch.
+            is_litellm=True,
+            **schema_kwargs,
+        )
+        llm._provider_retry = ProviderRetryPolicy(settings.LLM_REQUEST_TIMEOUT_S)
+        # OPENROUTER_MODEL_SETTINGS' body and omit from the one shared rule (additional_params: see the vertex branch).
+        llm.additional_params.update(resolve_thinking_kwargs(model_provider, routed_model))
         return llm
 
     # model_provider == "gemini" — Google AI Studio.

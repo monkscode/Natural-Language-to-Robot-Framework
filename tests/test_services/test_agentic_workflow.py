@@ -810,6 +810,17 @@ class TestWorkflowCompletionPaths:
         mock_run_crew.assert_not_called()
         assert any(e.get("status") == "error" for e in events)
 
+    def test_openrouter_missing_api_key_yields_early_error(self):
+        """A gemini key does not stand in for the OpenRouter one."""
+        with patch("src.backend.services.workflow_service.run_crew") as mock_run_crew, \
+             patch.dict(os.environ, {"GEMINI_API_KEY": "test"}, clear=True):
+            from src.backend.services.workflow_service import run_agentic_workflow
+            events = list(run_agentic_workflow("query", "openrouter", "qwen/qwen3.8-flash"))
+
+        mock_run_crew.assert_not_called()
+        error = next(e for e in events if e.get("status") == "error")
+        assert error["message"] == "OPENROUTER_API_KEY not found."
+
     def test_hint_metadata_stored_in_cache_during_generation(self):
         """When run_crew returns hint_metadata, it is placed in _hint_metadata_cache.
 

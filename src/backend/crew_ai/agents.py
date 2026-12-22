@@ -23,7 +23,7 @@ class RobotAgents:
         Initialize Robot Framework agents.
 
         Args:
-            model_provider: "local", "gemini", or "vertex"
+            model_provider: "local", "gemini", "vertex" or "openrouter"
             model_name: Model identifier
             library_context: LibraryContext instance (optional, for dynamic keyword knowledge)
             assembler_context: Context for the Code Assembler (optional):

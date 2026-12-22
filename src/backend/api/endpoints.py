@@ -57,6 +57,8 @@ async def generate_test_only(query: Query, user: dict | None = Depends(require_u
 
     if model_provider == "gemini" and not settings.GEMINI_API_KEY:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY environment variable is not set.")
+    if model_provider == "openrouter" and not settings.OPENROUTER_API_KEY:
+        raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY environment variable is not set.")
 
     logging.info(f"[GENERATE ONLY] Using {model_provider} model provider: {model_name}")
 
@@ -312,6 +314,8 @@ async def generate_and_run_streaming(query: Query, user: dict | None = Depends(r
 
     if model_provider == "gemini" and not settings.GEMINI_API_KEY:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY environment variable is not set.")
+    if model_provider == "openrouter" and not settings.OPENROUTER_API_KEY:
+        raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY environment variable is not set.")
 
     logging.info(f"[GENERATE AND RUN] Using {model_provider} model provider: {model_name}")
 

@@ -126,6 +126,12 @@ class TestSettingsValidators:
         s = self._make_settings({"MODEL_PROVIDER": "vertex"})
         assert s.MODEL_PROVIDER == "vertex"
 
+    def test_model_provider_accepts_openrouter(self):
+        """OpenRouter (plan s1221-1): the key is optional at load, refused per request when unset."""
+        s = self._make_settings({"MODEL_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "k"})
+        assert s.MODEL_PROVIDER == "openrouter"
+        assert s.OPENROUTER_API_KEY == "k"
+
     def test_model_provider_rejects_online(self):
         """Verify the removed 'online' value is rejected by the validator."""
         with pytest.raises(ValidationError):

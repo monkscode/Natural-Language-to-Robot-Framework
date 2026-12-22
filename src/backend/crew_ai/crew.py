@@ -250,7 +250,7 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
 
     Args:
         query: User's natural language test description
-        model_provider: "local", "gemini", or "vertex"
+        model_provider: "local", "gemini", "vertex" or "openrouter"
         model_name: Model identifier
         workflow_id: Unique workflow identifier for metrics tracking
 

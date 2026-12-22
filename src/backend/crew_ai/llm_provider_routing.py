@@ -14,7 +14,8 @@ Scope (deliberately narrow):
   natively).
 - Resolve the Vertex thinking guard, which is a fact about the provider and
   model family rather than about any one caller, so every LiteLLM call site
-  gets it from the same place.
+  gets it from the same place; likewise OpenRouter's per-run settings
+  (OPENROUTER_MODEL_SETTINGS), parsed here and nowhere else.
 
 What this module does NOT own — those are call-site policy, not routing:
 - Timeout / retry behavior (agents are long-running; triggers are snappy)
@@ -24,9 +25,10 @@ What this module does NOT own — those are call-site policy, not routing:
   responses expected by trigger detection).
 
 Referenced by: cleaned_llm_wrapper.get_llm(), learning_config conflict
-detection helpers.
+detection helpers, core/config.py (OPENROUTER_MODEL_SETTINGS at startup).
 """
 
+import json
 import os
 
 
@@ -37,6 +39,9 @@ PROVIDER_PREFIXES: dict[str, str] = {
     "gemini": "gemini",
     "vertex": "vertex_ai",
     "local":  "ollama",
+    # OpenRouter ids keep their own org slash: "qwen/qwen3.8-flash"
+    # routes to "openrouter/qwen/qwen3.8-flash".
+    "openrouter": "openrouter",
 }
 
 _DEFAULT_PROVIDER = "gemini"
@@ -84,6 +89,43 @@ def resolve_completion_kwargs(provider: str) -> dict:
     return {}
 
 
+def parse_openrouter_model_settings(raw: str) -> dict:
+    """OPENROUTER_MODEL_SETTINGS (plan v3) as {"body", "omit", "point_unit"}; empty = the defaults.
+
+    body goes into every OpenRouter request as it is, omit names request fields
+    never to send, point_unit is browser-service's (only checked here). Raises
+    ValueError on anything else; Settings calls this, so a bad value stops the start.
+    """
+    def refuse(why: str) -> ValueError:
+        return ValueError(f"OPENROUTER_MODEL_SETTINGS: {why}")
+
+    try:
+        value = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise refuse(f"not valid JSON ({exc})") from exc
+    if not isinstance(value, dict):
+        raise refuse("must be a JSON object")
+    if unknown := sorted(value.keys() - {"body", "omit", "point_unit"}):
+        raise refuse(f"unknown key {unknown}; allowed: body, omit, point_unit")
+
+    body, omit, point_unit = value.get("body", {}), value.get("omit", []), value.get("point_unit", "grid")
+    if not isinstance(body, dict) or not isinstance(body.get("provider", {}), dict):
+        raise refuse("body and body.provider must be JSON objects")
+    # A host that drops response_format would otherwise answer free text.
+    provider = {"require_parameters": True, **body.get("provider", {})}
+    if provider["require_parameters"] is not True:
+        raise refuse("body.provider.require_parameters must be true")
+    body = {**body, "provider": provider}
+    if not isinstance(omit, list) or not all(isinstance(field, str) for field in omit):
+        raise refuse("omit must be a list of field names")
+    # LiteLLM always writes these four, and body fields are sent as they are.
+    if kept := sorted(set(omit) & {"model", "messages", "stream", "usage", *body}):
+        raise refuse(f"omit cannot name {kept}: always sent, or set in body")
+    if point_unit not in ("grid", "pixel"):
+        raise refuse(f"point_unit must be 'grid' or 'pixel', got {point_unit!r}")
+    return {"body": body, "omit": omit, "point_unit": point_unit}
+
+
 def resolve_thinking_kwargs(provider: str, routed_model: str) -> dict:
     """Vertex thinking guard — one rule, every LiteLLM call site.
 
@@ -121,7 +163,17 @@ def resolve_thinking_kwargs(provider: str, routed_model: str) -> dict:
     'gemini' from the stripped prefix and would attach the guard to a Claude
     endpoint. Measured 2026-08-03; pinned by
     test_family_check_reads_the_routed_string_not_the_bare_name.
+
+    OpenRouter (plan v3): the thinking level, the hosts and
+    provider.require_parameters come from OPENROUTER_MODEL_SETTINGS, not from a
+    model table. The body travels as extra_body, which LiteLLM 1.105.3 merges
+    into the request untouched; additional_drop_params is its per-call "do not
+    send this field" (crewai adds `stop`, conflict detection `temperature`).
+    Pinned on the wire by tests/test_crew_ai/test_openrouter_provider.py.
     """
     if provider == "vertex" and "gemini" in routed_model.lower():
         return {"thinkingConfig": {"thinkingBudget": 0}}
+    if provider == "openrouter":
+        model_settings = parse_openrouter_model_settings(os.getenv("OPENROUTER_MODEL_SETTINGS", ""))
+        return {"extra_body": model_settings["body"], "additional_drop_params": model_settings["omit"]}
     return {}

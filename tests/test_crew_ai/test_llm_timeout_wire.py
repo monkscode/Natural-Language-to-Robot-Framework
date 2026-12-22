@@ -98,6 +98,16 @@ def test_vertex_timeout_cuts_a_hung_request_on_every_try(hung_server):
         _assert_three_growing_tries(llm, accepted)
 
 
+def test_openrouter_timeout_cuts_a_hung_request_on_every_try(hung_server):
+    from src.backend.crew_ai.cleaned_llm_wrapper import get_llm
+
+    base_url, accepted = hung_server
+    with _settings(), patch.dict(os.environ, {"OPENROUTER_API_KEY": "fake-key"}):
+        llm = get_llm("openrouter", "qwen/qwen3.8-flash")
+        llm.api_base = base_url
+        _assert_three_growing_tries(llm, accepted)
+
+
 def test_timeout_reaches_the_socket_through_a_real_crew_with_output_pydantic(hung_server):
     """The agent-executor path: crewai maps task.output_pydantic onto response_model
     and, unless the wrapper strips it, reroutes the call through instructor, which
@@ -142,12 +152,12 @@ def test_local_sends_no_timeout_and_keeps_litellm_retries():
     assert seen[0]["num_retries"] == 3
 
 
-@pytest.mark.parametrize("provider", ["gemini", "vertex"])
+@pytest.mark.parametrize("provider", ["gemini", "vertex", "openrouter"])
 def test_cloud_wrappers_get_the_policy_and_no_litellm_retries(provider):
     from src.backend.crew_ai.cleaned_llm_wrapper import get_llm
 
     with _settings(), patch.dict(os.environ, {"GEMINI_API_KEY": "k", "VERTEXAI_PROJECT": "p",
-                                             "VERTEXAI_LOCATION": "global"}):
+                                             "VERTEXAI_LOCATION": "global", "OPENROUTER_API_KEY": "k"}):
         llm = get_llm(provider, "gemini-3.5-flash")
     assert llm._provider_retry == ProviderRetryPolicy(BASE_S)
     assert llm.additional_params["num_retries"] == 0

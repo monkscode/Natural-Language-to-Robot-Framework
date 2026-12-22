@@ -685,7 +685,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
     
     Args:
         natural_language_query: User's test description
-        model_provider: "local", "gemini", or "vertex"
+        model_provider: "local", "gemini", "vertex" or "openrouter"
         model_name: Model identifier
     """
     logging.info("--- Starting CrewAI Workflow with Vision Integration ---")
@@ -721,6 +721,13 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         if not os.getenv("GEMINI_API_KEY"):
             logging.error("Orchestrator: GEMINI_API_KEY not found for gemini provider.")
             yield {"status": "error", "message": "GEMINI_API_KEY not found.",
+                   "workflow_id": workflow_id}
+            return
+
+    elif model_provider == "openrouter":
+        if not os.getenv("OPENROUTER_API_KEY"):
+            logging.error("Orchestrator: OPENROUTER_API_KEY not found for openrouter provider.")
+            yield {"status": "error", "message": "OPENROUTER_API_KEY not found.",
                    "workflow_id": workflow_id}
             return
 

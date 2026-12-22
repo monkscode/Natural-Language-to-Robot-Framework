@@ -20,6 +20,11 @@ pinned_model_entries.json, refresh the existing entries from the same download,
 set pinned_on to that day, and update test_the_pin_file_holds_both_models_entries.
 A model we run but never pinned is reported by the ERROR line, not silently.
 
+OpenRouter (plan s1221-1): LiteLLM lists none of the ids we test under
+openrouter/, so without a pin get_llm drops response_format. Those entries are
+ours, written from OpenRouter's model list (each names its own source and date),
+and using them is the normal state: logged at INFO, not as a failed download.
+
 Referenced by:
     - src/backend/crew_ai/cleaned_llm_wrapper.py (get_llm, before the schema gate)
     - src/backend/main.py (startup_event, once for the configured model)
@@ -40,7 +45,7 @@ import litellm
 logger = logging.getLogger(__name__)
 
 PINNED_FILE = Path(__file__).with_name("pinned_model_entries.json")
-_CLOUD_PROVIDERS = frozenset({"vertex", "gemini"})
+_CLOUD_PROVIDERS = frozenset({"vertex", "gemini", "openrouter"})
 _checked: set[str] = set()
 _lock = threading.Lock()
 
@@ -82,12 +87,16 @@ def ensure_model_entry(model_provider: str, routed_model: str) -> None:
                 if entries:
                     # model_cost was edited in place: drop LiteLLM's cached lookups (they hold the price-0 answer)
                     litellm.utils._invalidate_model_cost_lowercase_map()
-                    logger.warning(
-                        "LiteLLM's model list has no entry for %s (most likely its download from GitHub "
-                        "failed when litellm was imported). Using our copy of its entries, pinned on %s; "
-                        "their prices may be out of date.",
-                        routed_model, pinned["pinned_on"],
-                    )
+                    if model_provider == "openrouter":
+                        logger.info("LiteLLM lists no %s; using our pinned entry (its price may be out of date).",
+                                    routed_model)
+                    else:
+                        logger.warning(
+                            "LiteLLM's model list has no entry for %s (most likely its download from GitHub "
+                            "failed when litellm was imported). Using our copy of its entries, pinned on %s; "
+                            "their prices may be out of date.",
+                            routed_model, pinned["pinned_on"],
+                        )
             problems = []
             if not litellm.utils.supports_response_schema(model=routed_model):
                 problems.append("the planner and the assembler run WITHOUT schema enforcement")

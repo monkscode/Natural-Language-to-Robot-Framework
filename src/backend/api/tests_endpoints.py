@@ -543,6 +543,9 @@ def create_test_version(
     if model_provider == "gemini" and not settings.GEMINI_API_KEY:
         raise HTTPException(
             500, "GEMINI_API_KEY environment variable is not set.")
+    if model_provider == "openrouter" and not settings.OPENROUTER_API_KEY:
+        raise HTTPException(
+            500, "OPENROUTER_API_KEY environment variable is not set.")
 
     request.state.audit_detail = {"mode": body.mode}
     return StreamingResponse(
