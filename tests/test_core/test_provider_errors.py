@@ -7,12 +7,15 @@ first-run mistake — rendered ~15 lines of google.rpc.ErrorInfo in the UI with 
 mention of which setting was wrong or where to fix it.
 """
 import json
+from types import SimpleNamespace
 
 import litellm
 import pytest
+from crewai.utilities.agent_utils import is_context_length_exceeded
 
 from src.backend.core.provider_errors import friendly_setup_error, friendly_provider_error
-from src.backend.crew_ai.provider_retry import RetryReport, attach_report
+from src.backend.crew_ai.provider_retry import RetryReport, attach_report, cut_answer_error
+from src.backend.crew_ai.tasks import assembly_output_guardrail
 
 # --- verbatim captures -------------------------------------------------------
 
@@ -136,6 +139,26 @@ class TestPassthrough:
         msg = friendly_setup_error(Exception(leaky))
         assert msg is not None
         assert "AIzaSy" not in msg
+
+
+class TestACutAnswer:
+    """The length limit (cut_answer_error) and a JSON that never closes (the assembler's guardrail) read the same."""
+
+    @pytest.mark.parametrize("exc", [
+        cut_answer_error("vertex_ai/gemini-3.8-flash"),
+        Exception("Task failed guardrail validation after 1 retries. Last error: "
+                  + assembly_output_guardrail(SimpleNamespace(raw='{"code": "*** Settings ***'))[1]),
+    ], ids=["the length limit", "a JSON that never closes"])
+    @pytest.mark.parametrize("provider", ["vertex", "gemini", "local", "openrouter", None])
+    def test_one_plain_sentence_with_something_to_do(self, exc, provider):
+        msg = friendly_setup_error(exc, provider)
+        assert msg.startswith("The AI model stopped in the middle of its answer")
+        assert "Try again" in msg and "another model in src/backend/.env" in msg
+        assert "no content" not in msg and "empty" not in msg and "litellm" not in msg
+
+    def test_crewai_does_not_take_it_for_a_full_context_window(self):
+        # agent_executor.py summarises the conversation and asks again when is_context_length_exceeded says so.
+        assert not is_context_length_exceeded(cut_answer_error("vertex_ai/gemini-3.8-flash"))
 
 
 class TestGoogleAiStudioDailyQuota:

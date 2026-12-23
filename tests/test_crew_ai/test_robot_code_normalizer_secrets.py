@@ -361,6 +361,13 @@ LINKED = [
     ("a wrong env name on the field", "",
      ["Fill Secret    id=p    %PW"], (("id=p", "PW"),),
      ["    Fill Secret    id=p    %NLRF_SECRET_PW\n"], ["%PW\n"]),
+    # `\#p` is what normalize_robot_code writes for a `#p` that is also read as a text
+    ("a locator row with an escaped #", "${p}    \\#p",
+     ["Fill Text    ${p}    guess", "Should Be True    $p != ''"], (("id=p", "PW"),),
+     ["${p}    \\#p\n", "    Fill Secret    ${p}    %NLRF_SECRET_PW\n"], ["guess"]),
+    ("a Set Variable with an escaped #", "",
+     ["${p}=    Set Variable    \\#p", "Fill Text    ${p}    guess"], (("id=p", "PW"),),
+     ["    Fill Secret    ${p}    %NLRF_SECRET_PW\n"], ["guess"]),
 ]
 
 # (label, variables, steps, fields): the file comes back unchanged
@@ -376,6 +383,7 @@ UNTOUCHED = [
      ["Fill Text    xpath=//PLACEHOLDER_FOR_elem_2    guess"], ()),
     ("a hand-written Fill Secret on another field", "",
      ["Fill Secret    id=other    %OTHER_ENV"], (("id=p", "PW"),)),
+    ("a locator row with another escape", "${p}    \\\\#p", ["Fill Text    ${p}    guess"], (("id=p", "PW"),)),
     ("already linked", "", ["Fill Secret    id=p    %NLRF_SECRET_PW"], (("id=p", "PW"),)),
 ]
 
@@ -496,3 +504,26 @@ def test_the_real_chain_swaps_every_leftover_and_is_stable(rows, body, fields, t
     assert [line.split("%NLRF_SECRET_")[1] for line in typing] == typed and all("%{" not in line for line in typing)
     again = extract_and_normalize_robot_code(MagicMock(pydantic=MagicMock(code=out), json_dict=None, raw=None), fields)
     assert again == out
+
+
+@pytest.mark.parametrize("rows, body", [
+    ("${pw}    #pw\n", ["Fill Text    ${pw}    hunter2", "Should Be True    $pw != ''"]),
+    ("${pw}    #pw\n", ["Fill Text    ${pw}    hunter2", "Should Not Be Equal    ${pw}    ${EMPTY}"]),
+    ("", ["${pw}=    Set Variable    #pw", "Fill Text    ${pw}    hunter2", "Should Be True    $pw != ''"]),
+], ids=["read in an expression", "compared as a text", "set in the test"])
+@pytest.mark.parametrize("field", ["#pw", "id=pw", "css=#pw"])
+def test_a_hash_locator_that_is_also_read_as_a_text_still_types_the_secret(rows, body, field, caplog):
+    from types import SimpleNamespace
+
+    from src.backend.services.dryrun_service import extract_and_normalize_robot_code
+
+    def chain(code):
+        return extract_and_normalize_robot_code(SimpleNamespace(pydantic=SimpleNamespace(code=code)), ((field, "SHOP_PW"),))
+
+    with caplog.at_level(logging.DEBUG):
+        out = chain(_suite(*body, variables=rows))
+        assert "    Fill Secret    ${pw}    %NLRF_SECRET_SHOP_PW\n" in out
+        assert "hunter2" not in out
+        assert chain(out) == out
+    assert "secret-field-linked" in caplog.text
+    assert "hunter2" not in caplog.text

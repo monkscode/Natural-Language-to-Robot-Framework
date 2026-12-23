@@ -17,14 +17,17 @@ Two problems motivate this pass:
 This module deterministically prefixes bare CSS selectors (`#id`, `.class`, or combined
 forms like `#id.active`, `.btn.primary`, `#id[attr='v']`) with `css=` — but ONLY at
 cell positions that are actually locator arguments. Non-locator data such as tag
-values, assertion values, or the text argument of `Fill Text` is never rewritten.
+values, assertion values, or the text argument of `Fill Text` never gets a `css=`.
 
 Scope rules (conservative: no rewrite beats a wrong rewrite):
     - Keyword calls: rewrite only the arg positions declared in _LOCATOR_KEYWORDS.
       Unknown keywords cause the line to be left untouched.
-    - Variable declarations (assignment prefix with no recognized keyword): rewrite
-      any bare-CSS cell after the assignment. Matches the common pattern
-      `${SEARCH}    #searchBox` in *** Variables *** sections.
+    - Variable declarations (assignment prefix with no recognized keyword):
+      `css=` when the variable is plainly a locator (its name, or used as one
+      and never as a text), else `\\#`, which is right as a text and as a locator.
+      Matches the common pattern `${SEARCH}    #searchBox` in *** Variables *** sections.
+    - A text that starts with `#` where the keyword cannot do without it
+      (`Should Contain    ${x}    #1234`): `\\#`, or Robot drops it as a comment.
     - Setting markers ([Tags], [Documentation], ...): always skipped.
     - Full-line comments and `...` continuations: preserved verbatim.
 
@@ -32,12 +35,12 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies nine smaller deterministic rules defined
+The same cleanup step also applies twelve smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
-`rewrite_visibility_checks_to_wait`, `rewrite_select_text_reads`,
-`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_empty_loop_checks`,
-`rewrite_should_be_true_messages` and `rewrite_row_click_loops`.
-The org-secret rules have their own section: `link_secret_fields` (first in that step, #166),
+`rewrite_visibility_checks_to_wait`, `rewrite_keyword_names`, `rewrite_select_text_reads`,
+`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `rewrite_empty_loop_checks`,
+`rewrite_should_be_true_messages`, `rewrite_row_click_loops` and `rewrite_opening`.
+The org-secret rules have their own section: `link_secret_fields` (right after the keyword names, #166),
 `rewrite_secret_fills` (last, #131), `restore_secret_placeholders` (for the repair LLM) and
 `typed_secret_names` (the workflow's secret-not-typed signal).
 
@@ -63,12 +66,17 @@ Depends on:
         (check_pass_quality, norm_locator, the ROW_CLICK_* guard lines — standard library only)
 """
 
+import ast
+import builtins
 import io
 import logging
 import re
+import sys
 import tokenize
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import pairwise
+from keyword import iskeyword
 
 from src.backend.core.pass_quality import (
     ROW_CLICK_CHECK,
@@ -91,6 +99,10 @@ logger = logging.getLogger(__name__)
 # start-of-cell anchoring avoids that and still rejects comments like `# note`
 # (space after `#` fails the second-char test).
 _BARE_CSS_RE = re.compile(r"^[#.][A-Za-z_]")
+# A value Robot would read as a comment (`# words` after a space is one).
+_HASH_VALUE_RE = re.compile(r"#\S")
+# A variable name that says the value is a locator.
+_LOCATOR_NAME_RE = re.compile(r"locator|selector|xpath|css|(?:^|[_ ])loc(?:$|[_ ])", re.IGNORECASE)
 
 # Robot Framework cell boundary: two-or-more spaces, or one-or-more tabs (a lone
 # tab is a valid RF separator — see the tab-separated-cells test). Possessive
@@ -191,6 +203,8 @@ _LOCATOR_KEYWORDS: dict[str, tuple[int, ...]] = {
     "mouse out": (0,),
     "submit form": (0,),
     "choose file": (0,),
+    "upload file": (0,),
+    "set input files": (0,),
     "clear element text": (0,),
     "scroll element into view": (0,),
     "wait until element is visible": (0,),
@@ -205,12 +219,31 @@ _LOCATOR_KEYWORDS: dict[str, tuple[int, ...]] = {
     "element should contain": (0,),
     "element should not contain": (0,),
     "element should not be visible": (0,),
+    "element text should be": (0,),
+    "page should contain element": (0,),
+    "page should not contain element": (0,),
     "get webelement": (0,),
     "get webelements": (0,),
     "get element attribute": (0,),
     # Two-locator keywords
     "drag and drop": (0, 1),
 }
+# Keywords that fail without their first two arguments: a `#…` cell there is a text, not a comment.
+_TWO_TEXT_KEYWORDS = frozenset({
+    "fill text", _TYPE_TEXT, "input text", "element should contain", "element should not contain",
+    "element text should be", *(f"should {check}" for check in (
+        "contain", "not contain", "be equal", "not be equal", "be equal as strings", "not be equal as strings",
+        "start with", "not start with", "end with", "not end with", "match", "not match", "match regexp",
+        "not match regexp")),
+})
+# Calls that are whole with one value: a `#…` cell after it is a comment. In every other call it stays a value, because
+# a lost one can make a check pass on a broken page (`Split String    ${x}    #order`).
+_ONE_VALUE_KEYWORDS = re.compile(r"set variable|evaluate|get length|convert to .+")
+# The Browser assertion operators that compare with a text.
+_ASSERTION_OPERATORS = frozenset({
+    "==", "equal", "equals", "should be", "!=", "inequal", "should not be", "*=", "contains", "not contains",
+    "^=", "starts", "should start with", "$=", "ends", "should end with", "matches",
+})
 
 
 # Browser Library's import default is `timeout=10s` (verified against the runner
@@ -728,8 +761,8 @@ _VARIABLE_ENTRY_RE = re.compile(r"([$@&])\{([^{}]+)\}\s*=?")
 _ASSIGNED_NAME_RE = re.compile(r"[$@&]\{([^}]+)\}")
 # `id=x` and `css=#x` name the same element when x is a plain CSS identifier (no
 # `.`: `css=#a.b` is id `a` with class `b`, `id=a.b` is id `a.b`). A bare `#x` is
-# not listed: Robot reads a cell starting with `#` as a comment, and
-# normalize_robot_code has already turned every locator `#x` into `css=#x`.
+# not listed: normalize_robot_code turns a locator `#x` into `css=#x`, and
+# _canon_locator does the same for one it left as `\#x` (also read as a text).
 _ID_LOCATOR_RE = re.compile(r"(?:id=|css=#)([A-Za-z_][\w-]*)")
 
 
@@ -747,10 +780,11 @@ def _keyword_prefix(cell: str) -> str:
 
 
 def _canon_locator(value: str | None) -> str | None:
-    """A resolved locator in a form where `id=x` and `css=#x` compare equal."""
+    """A resolved locator in a form where `id=x`, `css=#x` and `#x` compare equal."""
     if value is None:
         return None
     text = value.strip()
+    text = f"css={text}" if text.startswith("#") else text
     match = _ID_LOCATOR_RE.fullmatch(text)
     return f"id={match.group(1)}" if match else text
 
@@ -778,7 +812,12 @@ def _resolve(cell: str, state: dict[str, str | None]) -> str | None:
     match = _SCALAR_CELL_RE.fullmatch(cell)
     if match:
         return state.get(_canon_variable(match.group(1)))
-    return None if _ANY_VARIABLE_RE.search(cell) else cell
+    return None if _ANY_VARIABLE_RE.search(cell) else _without_hash_escape(cell)
+
+
+def _without_hash_escape(cell: str) -> str:
+    """`#x` for the `\\#x` that normalize_robot_code writes: what the keyword gets."""
+    return cell[1:] if cell.startswith("\\#") else cell
 
 
 @dataclass
@@ -805,6 +844,7 @@ class _Test:
     line_nos: list[int]
     followable: bool = True
     name_row_template: bool = False
+    name_row_step: bool = False
 
 
 @dataclass
@@ -889,7 +929,7 @@ def _read_variable(line: str, variables: dict[str, str | None], last: str | None
     if not match:
         return None
     name = _canon_variable(match.group(2).split(":", 1)[0])
-    values = cells[1:]
+    values = [_without_hash_escape(cell) for cell in cells[1:]]
     if name in variables or match.group(1) != "$" or ":" in match.group(2):
         variables[name] = None  # defined twice, or not one plain scalar: which value `${x}` has is unknown
     elif not values:
@@ -962,12 +1002,14 @@ def _parse_suite(robot_code: str) -> _Suite | None:
                     if current is not None:
                         current.followable = False  # Robot continues the previous step with it, even unindented
                         if not current.steps:
+                            current.name_row_step = True
                             current.name_row_template |= _holds_template(content[1:])  # it continues the name row
                     continue
                 current = _Test(steps=[], line_nos=[])
                 tests.append(current)
                 if len(content) > 1:
                     current.followable = False  # Robot runs the rest of a test-name line as its first step
+                    current.name_row_step = True
                     current.name_row_template = _holds_template(content[1:])
                 continue
             if current is None:
@@ -978,6 +1020,7 @@ def _parse_suite(robot_code: str) -> _Suite | None:
                     current.steps[-1].continued = True
                 else:
                     current.followable = False  # it continues the test-name line: Robot runs it as the first step
+                    current.name_row_step = True
                     current.name_row_template |= _holds_template(content[1:])
                 continue
             step = _parse_step(line_no, line, eol)
@@ -1050,6 +1093,162 @@ def _apply_rewrites(robot_code: str, suite: _Suite, rewrites: dict[int, str],
     for line_no, text in rewrites.items():
         lines[line_no] = text
     logger.info(f"{label}: rewrote {count} {noun} to {target}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Keyword names: a model that copies SeleniumLibrary names gets the Browser
+# keyword with the same meaning. First in the chain, so every rewrite below
+# (the org-secret ones above all) reads Browser names only.
+# ---------------------------------------------------------------------------
+
+# Old name (lower case, no spaces) -> the Browser call: a number is that argument of the old call, a text is a new cell.
+# Only calls that mean the same argument by argument; the rest stays for `robot --dryrun` to refuse.
+_OLD_CALLS: dict[str, tuple[str | int, ...]] = {
+    **dict.fromkeys(("clickelement", "clickbutton", "clicklink", "clickimage"), ("Click", 0)),
+    **dict.fromkeys(("inputtext", "inputpassword"), ("Fill Text", 0, 1)),
+    **dict.fromkeys(("choosefile", "uploadfile", "setinputfiles"), ("Upload File By Selector", 0, 1)),
+    "clearelementtext": ("Clear Text", 0),
+    "selectcheckbox": ("Check Checkbox", 0),
+    "unselectcheckbox": ("Uncheck Checkbox", 0),
+    "selectfromlistbylabel": ("Select Options By", 0, "label", 1),
+    "selectfromlistbyvalue": ("Select Options By", 0, "value", 1),
+    "selectfromlistbyindex": ("Select Options By", 0, "index", 1),
+    "mouseover": ("Hover", 0),
+    "scrollelementintoview": ("Scroll To Element", 0),
+    "getwebelement": ("Get Element", 0),
+    "getwebelements": ("Get Elements", 0),
+    "getlocation": ("Get Url",),
+    "reloadpage": ("Reload",),
+    "closeallbrowsers": ("Close Browser", "ALL"),
+    **{name: ("Wait For Elements State", 0, state) for name, state in {
+        "elementshouldbevisible": "visible", "waituntilelementisvisible": "visible",
+        "elementshouldnotbevisible": "hidden", "waituntilelementisnotvisible": "hidden",
+        "elementshouldbeenabled": "enabled", "waituntilelementisenabled": "enabled",
+        "elementshouldbedisabled": "disabled",
+        "pageshouldcontainelement": "attached", "waituntilpagecontainselement": "attached",
+        "pageshouldnotcontainelement": "detached", "waituntilpagedoesnotcontainelement": "detached",
+    }.items()},
+    "elementshouldcontain": ("Get Text", 0, "contains", 1),
+    "elementshouldnotcontain": ("Get Text", 0, "not contains", 1),
+    "elementtextshouldbe": ("Get Text", 0, "==", 1),
+    "titleshouldbe": ("Get Title", "==", 0),
+    "locationshouldbe": ("Get Url", "==", 0),
+    "locationshouldcontain": ("Get Url", "contains", 0),
+}
+# An argument given by its SeleniumLibrary name: Browser's arguments have other names.
+_OLD_NAMED_ARGUMENT_RE = re.compile(
+    r"(?:locator|password|file_path|modifier|clear|expected|message|ignore_case|error|url|title)=")
+# `Click Button    Submit`: SeleniumLibrary looks for an id, a name or the words, Browser for a <Submit> tag.
+_BARE_WORDS_RE = re.compile(r"[A-Za-z][\w -]*")
+# A locator Browser cannot read (Playwright raises on each): a SeleniumLibrary strategy with `:`, or one that is no
+# Playwright engine (`name=q`). `id=`, `css=` and `xpath=` mean the same in both, in lower case only (`ID=q` raises).
+_SELENIUM_LOCATOR_RE = re.compile(
+    r"(?!(?:id|css|xpath)\s*=)(?i:id|name|identifier|class|tag|css|xpath|dom|link|partial ?link|data|jquery|sizzle|default)"
+    r"\s*[:=]")
+_STRING_KEYWORDS = frozenset({
+    "converttolowercase", "converttouppercase", "converttotitlecase", "encodestringtobytes", "decodebytestostring",
+    "formatstring", "getlinecount", "splittolines", "getline", "getlinescontainingstring", "getlinesmatchingpattern",
+    "getlinesmatchingregexp", "getregexpmatches", "replacestring", "replacestringusingregexp", "removestring",
+    "removestringusingregexp", "splitstring", "splitstringfromright", "splitstringtocharacters", "fetchfromleft",
+    "fetchfromright", "generaterandomstring", "getsubstring", "stripstring", "shouldbestring", "shouldnotbestring",
+    "shouldbeunicodestring", "shouldbebytestring", "shouldbelowercase", "shouldbeuppercase", "shouldbetitlecase",
+})
+# With any other import a keyword name may be that library's.
+_KNOWN_LIBRARIES = frozenset({
+    "Browser", "SeleniumLibrary", "BuiltIn", "Collections", "String", "DateTime", "OperatingSystem", "Process", "XML",
+    "Dialogs", "Screenshot",
+})
+
+
+def _squash(name: str) -> str:
+    return re.sub(_SPACE_UNDERSCORE, "", name.lower())
+
+
+def _replace_call(step: _Step, cells: list[str]) -> str:
+    """The step's line with the cells from its keyword to its last argument replaced; assignments, indent and a
+    trailing comment are kept."""
+    end = (step.arg_idx or [step.keyword_idx])[-1] + 1
+    separator = step.parts[step.keyword_idx + 1] if step.arg_idx else "    "
+    return "".join(step.parts[:step.keyword_idx]) + separator.join(cells) + "".join(step.parts[end:]) + step.eol
+
+
+def _is_templated(test: _Test) -> bool:
+    """Robot runs every row of a templated test as the template's arguments."""
+    return test.name_row_template or any(step.setting and _squash(step.keyword) == "[template]" for step in test.steps)
+
+
+def _line_cells(line: str) -> list[str]:
+    """A line's content cells, stripped."""
+    parts = _CELL_SPLIT_RE.split(line)
+    return [parts[i].strip() for i in _content_cells(parts)]
+
+
+def _old_call_line(step: _Step, resolved: list[str | None]) -> str | None:
+    """The step's line with the Browser call, or None when it is no old call or would change its meaning."""
+    call = _OLD_CALLS.get(_squash(step.keyword))
+    if call is None or step.prefix not in ("", "browser", "seleniumlibrary"):
+        return None
+    wanted = sum(isinstance(cell, int) for cell in call)
+    args, extra = step.args[:wanted], step.args[wanted:]
+    timeout = (len(extra) == 1 and _squash(step.keyword).startswith("waituntil")
+               and ("=" not in extra[0] or extra[0].startswith("timeout=")))
+    if (len(args) < wanted or (extra and not timeout) or any(_OLD_NAMED_ARGUMENT_RE.match(arg) for arg in args)
+            or any(arg.startswith("text=") for arg in args[1:])
+            or (len(call) > 1 and call[1] == 0 and (
+                _BARE_WORDS_RE.fullmatch(args[0]) or _SELENIUM_LOCATOR_RE.match(resolved[0] or "")))):
+        return None
+    cells = [args[cell] if isinstance(cell, int) else cell for cell in call]
+    return _replace_call(step, [("Browser." if step.prefix == "browser" else "") + cells[0], *cells[1:], *extra])
+
+
+def rewrite_keyword_names(robot_code: str) -> str:
+    """Write a SeleniumLibrary call as the Browser call with the same meaning (`Click Element    id=a` ->
+    `Click    id=a`), `Library    SeleniumLibrary` as `Library    Browser`, and import `String` when one of its
+    keywords is used.
+
+    The library of every generated test is Browser, so an old name fails `robot --dryrun` and costs a repair call.
+    `_OLD_CALLS` maps argument by argument. Left alone, for the dryrun to refuse: another number of arguments, an
+    argument given by its SeleniumLibrary name, bare words or a SeleniumLibrary strategy (`name=q`, `id:q`; also held by
+    a variable) as a locator, a name the table does not hold, a continued
+    line, a call inside a `Run Keyword …` or an inline IF, a user keyword's body, a templated test, and whole files that
+    hold `language:`, another library or a resource (the name may be theirs), a `TRY`, or their own keyword of the old
+    or the new name, or that the reader refuses. Idempotent.
+    """
+    if not robot_code or "language:" in robot_code.lower():
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    rows = [(line_no, _line_cells(suite.lines[line_no])) for line_no in suite.settings_line_nos]
+    imports = {cells[1]: line_no for line_no, cells in rows if cells[0].lower() == "library" and len(cells) > 1}
+    if not imports or not _KNOWN_LIBRARIES.issuperset(imports) or any(
+            cells[0].lower() in ("resource", "variables") for _, cells in rows):
+        return robot_code
+    rewrites, names = {}, set()
+    for test in suite.tests:
+        for step, resolved in () if _is_templated(test) else zip(test.steps, _follow(test, suite.variables)):
+            if step.setting or step.continued or _is_continued_below(suite.lines, step.line_no):
+                continue
+            line = _old_call_line(step, resolved)
+            if line is not None:
+                rewrites[step.line_no] = line
+                names |= {step.keyword, _OLD_CALLS[_squash(step.keyword)][0]}
+    for line_no, cells in rows:
+        if (cells[0].lower() == "library" and cells[1:2] == ["SeleniumLibrary"]
+                and not {"AS", "WITH NAME"} & set(cells) and not _is_continued_below(suite.lines, line_no)):
+            rewrites[line_no] = "Library    Browser" + ("\r" if suite.lines[line_no].endswith("\r") else "")
+    fixed = _apply_rewrites(robot_code, suite, rewrites, tuple(sorted(names)), "Keyword name normalizer",
+                            "SeleniumLibrary line(s)", "Browser (signal: keyword-names)")
+    used = {_squash(_canon_keyword(cell)) for line in suite.lines if line[:1].isspace()
+            for cell in _line_cells(line)} & _STRING_KEYWORDS
+    if "String" in imports or not used - _scan_file_guard(robot_code, tuple(used)).own_keywords:
+        return fixed
+    lines = fixed.split("\n")
+    first = min(imports.values())
+    eol = "\r" if lines[first].endswith("\r") else ""
+    lines[first] = f"Library    String{eol}\n{lines[first]}"
+    logger.info("Keyword name normalizer: imported String (signal: string-import)")
     return "\n".join(lines)
 
 
@@ -1389,7 +1588,7 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
     *** Variables *** entry through another variable, hold a scoped `Set …
     Variable`, `Import Variables`, `Import Resource`, `Set Selector Prefix` or
     `VAR` anywhere, hold a `$` that starts no variable, an escaped `\\${`, any
-    `%` or any backslash, or name Fill Secret or Type Secret in any cell (a
+    `%` or any backslash but a `\\#`'s, or name Fill Secret or Type Secret in any cell (a
     step, a wrapper's argument, a keyword definition or a setting; matched as
     Robot matches keyword names, case-folded, so any prefix counts: a library
     name or alias, a BDD word): Browser takes a secret as `$name`, `%NAME` or
@@ -1408,7 +1607,9 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
         return robot_code
     if "getattribute" not in re.sub(_SPACE_UNDERSCORE, "", robot_code.lower()):
         return robot_code
-    if _BARE_OR_ESCAPED_DOLLAR_RE.search(robot_code) or "%" in robot_code or "\\" in robot_code:
+    # `\#` is only the text `#` (normalize_robot_code writes it); a backslash before it stays a backslash here.
+    if (_BARE_OR_ESCAPED_DOLLAR_RE.search(robot_code) or "%" in robot_code
+            or "\\" in robot_code.replace("\\#", "#")):
         return robot_code  # a secret form ($name, %NAME) or a Robot escape that builds one: the read would log it
     if _names_secret_keyword(robot_code) or _SECRET_PLACEHOLDER_RE.search(robot_code):
         # Fill Secret / Type Secret, whatever its arguments — or a `{{NAME}}` placeholder that the secret rewrite
@@ -1619,6 +1820,248 @@ def rewrite_text_checks_whole_word(robot_code: str) -> str:
     return _apply_rewrites(
         robot_code, suite, rewrites, _TEXT_CHECK_GUARD,
         "Text check normalizer", "Should Contain line(s)", f"{_SHOULD_MATCH_REGEXP} (whole words, any letter case)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Check expressions: a page text in quotes, pasted in as code or read inside a
+# generator, and a regex whose backslash Robot eats. `robot --dryrun` sees none
+# of them. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+# Keywords (no spaces) whose first argument Robot evaluates as Python.
+_EXPRESSION_KEYWORDS = frozenset({
+    "shouldbetrue", "shouldnotbetrue", "evaluate", "if", "elseif", "while", "runkeywordif", "runkeywordunless",
+    "continueforloopif", "exitforloopif", "skipif", "passexecutionif", "setvariableif",
+})
+# Keywords whose second argument is a regular expression.
+_PATTERN_KEYWORDS = frozenset({
+    "shouldmatchregexp", "shouldnotmatchregexp", "getregexpmatches", "getlinesmatchingregexp",
+    "replacestringusingregexp", "removestringusingregexp",
+})
+_CHECK_EXPRESSION_GUARD = ("Get Text", "Get Title", "Get Url", "Should Be True", "Should Not Be True", "Evaluate",
+                           "Should Match Regexp", "Should Not Match Regexp", "Get Regexp Matches")
+# Reads that always return text -> the arguments of the plain read. Get Attribute returns None for a missing
+# attribute and Get Property a real True or number: '${x}' != 'None' means something there.
+_TEXT_READS = {"get text": 1, "get title": 0, "get url": 0}
+# One backslash before a character that is a regex escape: Robot drops it (`\d` reaches `re` as `d`). `\${x}` is Robot's
+# own escape and stays. In an expression that holds for a pattern only (`'\$12' in $x` is right as it is), and a line
+# break, a tab or a quote Robot has unescaped breaks every Python string.
+_REGEX_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[dDsSwWbBAZ0-9.()+*?\[\]{}/|^\-]|\$(?!\{))")
+_STRING_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[nt'\"])")
+# A string that holds one of these is a pattern, wherever it stands.
+_REGEX_CLASS_RE = re.compile(r"(?<!\\)\\[dDsSwW]")
+# A Python string that is nothing but one variable: `"$x"`, `'${x}'`.
+_QUOTED_VARIABLE_RE = re.compile(r"""('''|\"""|'|")\$(?:\{(\w+)\}|(\w+))\1""")
+_BRACED_NAME_RE = re.compile(r"\$\{(\w+)\}")
+# Places where only a text makes sense, so a `${x}` there never worked: `${x}.lower()`, `in ${x}`, `len(${x})`, and a
+# comparison with a quoted text. `${x} > 5` stays: a page text that is a number works as code.
+_TEXT_AFTER_RE = re.compile(r"\.\w+\(|\s*[!=]=\s*['\"]")
+_TEXT_BEFORE_RE = re.compile(r"(?:\bin\s+|\blen\(\s*|['\"]\s*[!=]=\s*)$")
+
+
+def _expression_tokens(expression: str) -> list[tokenize.TokenInfo] | None:
+    """The expression's Python tokens; None when it is no readable line of Python or holds an f-string."""
+    # Robot halves a doubled backslash before Python reads the text: `'Don\\'t'` is one string, of the same length here.
+    text = expression.replace("\\\\", "_\\")
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    clear = all(token.type != tokenize.FSTRING_START and text[token.start[1]:token.end[1]] == token.string
+                for token in tokens if token.string)
+    return tokens if clear else None
+
+
+def _replace_spans(text: str, edits: list[tuple[int, int, str]]) -> str:
+    for start, end, new in sorted(edits, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _text_variables(suite: _Suite, test: _Test) -> set[str]:
+    """The variables that hold a page text wherever the test reads them: every assignment in it is a plain read."""
+    texts, others = set(), set()
+    for step in test.steps:
+        plain = (step.scalar_assign and len(step.assigns) == 1 and step.prefix in _BROWSER_PREFIXES
+                 and _TEXT_READS.get(step.keyword) == len(step.args) and not _is_continued_below(suite.lines, step.line_no))
+        (texts if plain else others).update(step.assigns)
+        if _is_marker(step, "FOR"):
+            others.update(_canon_variable(name) for arg in step.args for name in _VARIABLE_REF_RE.findall(arg))
+    read = {step.line_no for step in test.steps}
+    dropped = [re.sub(r":[^{}]*\}", "}", suite.lines[n]) for n in test.line_nos if n not in read]  # `${x: int}=`
+    return {name for name in texts - others if not any(_mentions_variable(line, name) for line in dropped)}
+
+
+def _read_as_text(expression: str, texts: set[str]) -> str:
+    """The expression with every page-text variable written as `$name` where it is quoted, pasted in or a bare name."""
+    tokens = _expression_tokens(expression)
+    if tokens is None:
+        return expression
+    strings = [(token.start[1], token.end[1]) for token in tokens if token.type == tokenize.STRING]
+    edits = []
+    for match in _BRACED_NAME_RE.finditer(expression):
+        if (_canon_variable(match.group(1)) in texts and not any(a <= match.start() < b for a, b in strings)
+                and (_TEXT_AFTER_RE.match(expression, match.end()) or _TEXT_BEFORE_RE.search(expression[:match.start()]))):
+            edits.append((*match.span(), f"${match.group(1)}"))
+    bound, binding = set(), None
+    for token in tokens:  # `for d in`, `lambda d:`: the expression's own names
+        if token.string in ("for", "lambda"):
+            binding = {"for": "in", "lambda": ":"}[token.string]
+        elif token.string == binding:
+            binding = None
+        elif binding and token.type == tokenize.NAME:
+            bound.add(token.string)
+    for before, token, after, then in zip([None, *tokens], tokens, [*tokens[1:], None], [*tokens[2:], None, None]):
+        near = {other.type for other in (before, after) if other is not None}
+        quoted = _QUOTED_VARIABLE_RE.fullmatch(token.string) if token.type == tokenize.STRING else None
+        name = (quoted.group(2) or quoted.group(3)) if quoted else token.string
+        if _canon_variable(name) not in texts:
+            continue
+        if quoted:
+            clear = tokenize.STRING not in near
+        else:
+            # A builtin or a module of that name (`string`, `time`) means the variable only as `name.lower()`.
+            other_meaning = hasattr(builtins, name) or name in sys.stdlib_module_names
+            clear = (token.type == tokenize.NAME and name not in bound
+                     and (before is None or before.string not in (".", "$", "{")) and after.string not in ("=", "(")
+                     and (not other_meaning or (after.string == "." and hasattr(str, then.string))))
+        if clear:
+            edits.append((token.start[1], token.end[1], f"${name}"))
+    return _replace_spans(expression, edits)
+
+
+def _inner_scope_names(tree: ast.AST) -> set[str]:
+    """The names read in a lambda's body or in a comprehension (its first list excepted): there Python sees neither
+    Robot's variables nor the modules Robot imports by name."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Lambda):
+            parts = [node.body]
+        elif generators := getattr(node, "generators", None):
+            parts = [getattr(node, field) for field in ("elt", "key", "value") if hasattr(node, field)]
+            parts += [generators[0].target, *generators[0].ifs, *generators[1:]]
+        else:
+            continue
+        names |= {name.id for part in parts for name in ast.walk(part) if isinstance(name, ast.Name)}
+    return names
+
+
+def _bind_inner_names(expression: str, modules: str) -> str:
+    """`any(d in $x for d in [...])` -> `(lambda x: any(d in x for d in [...]))($x)`; unchanged when Python sees every
+    name where it stands. `modules` is the call's own `modules=` cell: Python sees those everywhere."""
+    tokens = _expression_tokens(expression)
+    if tokens is None:
+        return expression
+    reads = [(sign.start[1], name.end[1], name.string) for sign, name in pairwise(tokens)
+             if sign.string == "$" and name.type == tokenize.NAME]
+    python = _replace_spans(expression, [(a, b, f"RF_VAR_{name}") for a, b, name in reads] + [
+        (token.start[1], token.end[1], "''") for token in tokens if token.type == tokenize.STRING])
+    try:
+        tree = ast.parse(_BRACED_NAME_RE.sub("0", python).strip(), mode="eval")
+    except SyntaxError:
+        return expression
+    own = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    own |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+    inner = _inner_scope_names(tree) - own
+    imported = sys.stdlib_module_names - own - set(re.split(r"\W+", modules))
+    if not inner & imported and not any(name.startswith("RF_VAR_") for name in inner):
+        return expression
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    imports = sorted(names & imported)
+    taken = names | own | set(dir(builtins))
+    parameters: dict[str, str] = {}
+    for _, _, name in reads:
+        if name not in parameters:
+            parameter = name
+            while parameter in taken or iskeyword(parameter):
+                parameter += "_"
+            taken.add(parameter)
+            parameters[name] = parameter
+    body = _replace_spans(expression, [(a, b, parameters[name]) for a, b, name in reads])
+    return (f"(lambda {', '.join([*parameters.values(), *imports])}: {body})"
+            f"({', '.join([*(f'${name}' for name in parameters), *imports])})")
+
+
+def _double_escapes(expression: str) -> str:
+    """The backslashes Robot would drop doubled, inside the expression's strings."""
+    tokens = _expression_tokens(expression) or []
+    edits = []
+    for i, token in enumerate(tokens):
+        if token.type != tokenize.STRING:
+            continue
+        text = _STRING_ESCAPE_RE.sub(r"\\\\", expression[token.start[1]:token.end[1]])
+        call = [before.string for before in tokens[max(i - 4, 0):i]]
+        if ("r" in re.match(r"\w*", text).group().lower() or (call[:2] == ["re", "."] and call[-1] == "(")
+                or _REGEX_CLASS_RE.search(text)):
+            text = _REGEX_ESCAPE_RE.sub(r"\\\\", text)
+        edits.append((token.start[1], token.end[1], text))
+    return _replace_spans(expression, edits)
+
+
+def _pattern_index(step: _Step) -> int | None:
+    """Which argument of the step is a regular expression: a Should Match Regexp's second, a getter's after `matches`."""
+    if _squash(step.keyword) in _PATTERN_KEYWORDS:
+        return 1 if len(step.args) > 1 else None
+    if step.keyword.startswith("get ") and step.prefix in _BROWSER_PREFIXES and "matches" in step.args[:-1]:
+        return step.args.index("matches") + 1
+    return None
+
+
+def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number -> rewritten line, for every expression and pattern Robot would read as something else."""
+    rewrites = {}
+    patterns = []
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        texts = _text_variables(suite, test)
+        for step in test.steps:
+            if step.setting or step.continued or _is_continued_below(suite.lines, step.line_no) or not step.args:
+                continue
+            at, cell = _pattern_index(step), None
+            if at is not None:
+                cell = _REGEX_ESCAPE_RE.sub(r"\\\\", step.args[at])
+                if _SCALAR_CELL_RE.fullmatch(cell):
+                    patterns.append(_canon_variable(cell[2:-1]))
+            elif _squash(step.keyword) in _EXPRESSION_KEYWORDS and step.prefix in _BUILTIN_PREFIXES:
+                at = 0
+                modules = next((arg for arg in step.args if arg.startswith("modules=")), "")
+                cell = _double_escapes(_bind_inner_names(_read_as_text(step.args[0], texts), modules))
+            if cell is not None and cell != step.args[at]:
+                parts = list(step.parts)
+                parts[step.arg_idx[at]] = cell
+                rewrites[step.line_no] = "".join(parts) + step.eol
+    for name in set(patterns):  # a pattern the model put in a variable that is nothing else
+        rows = _definition_lines(suite, name)
+        uses = sum(_mentions_variable(line, name) for line in suite.lines)
+        if rows and uses == patterns.count(name) + len(rows):
+            doubled = {row: _REGEX_ESCAPE_RE.sub(r"\\\\", suite.lines[row]) for row in rows}
+            rewrites.update({row: line for row, line in doubled.items() if line != suite.lines[row]})
+    return rewrites
+
+
+def rewrite_check_expressions(robot_code: str) -> str:
+    """Write a check's Python expression and its regular expression so that Robot hands Python what the test means.
+
+    Three faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
+    `Get Text` / `Get Title` / `Get Url` read (always a text), except where noted:
+    - the variable in quotes, pasted in as code or without its sign (`"$x"`, `'${x}'`, `${x}.lower()`, `len(x)`)
+      becomes `$x`, the value itself: `'undefined' not in "$x"` compares with the two characters `$x` and always passes;
+    - any variable or module read inside a generator or a lambda, where Python cannot see it, is handed in through one
+      `(lambda x: …)($x)`;
+    - a single backslash of a regular expression is doubled (`\\d` reaches Python as `d`), also where a
+      variable used as a pattern only gets its value.
+    Left alone: a Get Attribute / Get Property value (it can be None, a number or a truth value), `${x} > 5`, a variable
+    inside a longer string, f-strings, a check inside `Run Keyword …` or a user keyword, a continued line, templated tests,
+    and files that hold a `TRY` or define one of the keywords. Idempotent.
+    """
+    suite = _parse_suite(robot_code or "")
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(
+        robot_code, suite, _check_expression_rewrites(suite), _CHECK_EXPRESSION_GUARD,
+        "Check expression normalizer", "check(s)", "the value the test means (signal: check-expression)",
     )
 
 
@@ -1887,48 +2330,226 @@ def rewrite_should_be_true_messages(robot_code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# First page: `New Context` opens no page, so a `Go To` right after it always
-# fails. Runs on the shared suite reader above.
+# Opening: the first page step of a test that has no page yet. `New Context`
+# opens none, `Open Browser` is a visible window (the runner has no display),
+# and a page without our context has the library's own small size.
+# Runs on the shared suite reader above.
 # ---------------------------------------------------------------------------
 
-_FIRST_PAGE_GUARD = ("New Context", "Go To", "New Page")
+_OPENING_GUARD = ("New Browser", "New Context", "New Page", "Open Browser", "Go To")
+_VIEWPORT = "viewport={'width': 1920, 'height': 1080}"
+# What a model calls a browser -> Browser's own names; any other name stays as it is written.
+_BROWSER_TYPES = {
+    "chromium": "chromium", "chrome": "chromium", "googlechrome": "chromium", "headlesschrome": "chromium",
+    "firefox": "firefox", "headlessfirefox": "firefox", "webkit": "webkit",
+}
+# These context options mean a device or a size the user asked for.
+_DEVICE_OPTIONS = frozenset({"isMobile", "hasTouch", "screen", "deviceScaleFactor", "defaultBrowserType"})
+_FALSE_WORDS = frozenset({"false", "no", "off", "0", "${false}"})
+# Steps that open no page. After any other step (a user keyword, a control structure) one may be open.
+_OPENS_NO_PAGE = frozenset({
+    "log", "log to console", "comment", "no operation", "sleep", "evaluate", "set variable", "create list",
+    "create dictionary", "catenate", "get time", "get current date", "convert date", "add time to date",
+    "subtract time from date", "generate random string", "set browser timeout", "set strict mode",
+    "set retry assertions for", "get device",
+})
+_ARGUMENT_NAME_RE = re.compile(r"([A-Za-z_]\w*)=(.*)")
 
 
-def _first_go_to_rewrites(suite: _Suite) -> dict[int, str]:
-    """line number of each `Go To` on a context without a page -> that line as `New Page`."""
+@dataclass(frozen=True)
+class _Opening:
+    """The first page step at a moment no page is open, and the browser / context it runs in: the step that made it,
+    True when a setup did, None when there is none."""
+
+    step: _Step
+    browser: _Step | bool | None
+    context: _Step | bool | None
+
+
+def _named_arguments(args: list[str], positions: tuple[str, ...]) -> dict[str, str] | None:
+    """The call's arguments by name, `positions` naming the positional ones; None when there are more of them."""
+    named: dict[str, str] = {}
+    for i, arg in enumerate(args):
+        match = _ARGUMENT_NAME_RE.fullmatch(arg)
+        if match is None and i >= len(positions):
+            return None
+        named[match.group(1) if match else positions[i]] = match.group(2) if match else arg
+    return named
+
+
+def _browser_type(cell: str, variables: dict[str, str | None]) -> str:
+    """`chrome` (or a variable holding it) as Browser's `chromium`; every other cell as it is."""
+    value = (_resolve(cell, variables) or "").lower()
+    return cell if _BROWSER_TYPES.get(value, value) == value else _BROWSER_TYPES[value]
+
+
+def _open_browser_arguments(step: _Step, variables: dict[str, str | None]) -> dict[str, str] | None:
+    """Open Browser's arguments by name, or None when one of them is not Browser's (`options=`, an alias).
+    `Open Browser    chromium` names a browser and no page: then there is no `url`."""
+    named = _named_arguments(step.args, ("url", "browser"))
+    if named is None or not {"url", "browser", "headless", "pause_on_failure", "bypassCSP"}.issuperset(named):
+        return None
+    if "browser" not in named and (_resolve(named.get("url", ""), variables) or "").lower() in _BROWSER_TYPES:
+        named["browser"] = named.pop("url")
+    return named
+
+
+def _setup_calls(suite: _Suite, test: _Test) -> list[list[str]]:
+    """The cells of the Suite Setup and of the test's own setup (or the shared Test Setup)."""
+    calls = {}
+    for line_no in suite.settings_line_nos:
+        cells = _line_cells(suite.lines[line_no])
+        if _squash(cells[0]) in ("suitesetup", "testsetup", "tasksetup"):
+            calls[_squash(cells[0]) == "suitesetup"] = cells[1:]
+    for step in test.steps:
+        if step.setting and _squash(step.keyword) == "[setup]":
+            calls[False] = step.args
+    return list(calls.values())
+
+
+def _find_openings(suite: _Suite, test: _Test) -> tuple[list[_Opening], bool]:
+    """The page steps that run while no page is open, and whether the test has one page and one context only."""
+    page = test.name_row_step or any(
+        cell.startswith("auto_closing_level=") for n in suite.settings_line_nos for cell in _line_cells(suite.lines[n]))
+    browser = context = None
+    for call in _setup_calls(suite, test):
+        keyword = _canon_keyword(call[0]) if call else ""
+        browser = browser or keyword == "new browser" or None
+        context = context or keyword == "new context" or None
+        page = page or keyword not in ("none", "new browser", "new context") and keyword not in _OPENS_NO_PAGE
+    read = {step.line_no for step in test.steps}
+    dropped = [n for n in test.line_nos if n not in read and not suite.lines[n].strip().startswith("...")]
+    openings, contexts, pages, resized, before = [], 0, 0, False, -1
+    for step in test.steps:
+        page = page or any(before < n < step.line_no for n in dropped)
+        before = step.line_no
+        if step.setting:
+            continue
+        keyword = step.keyword if step.prefix in _BROWSER_PREFIXES else ""
+        if keyword == "open browser":
+            named = _open_browser_arguments(step, suite.variables)
+            if named is not None and "url" not in named:
+                keyword = "new browser"
+        if keyword == "new context":
+            context, contexts, page = step, contexts + 1, False
+        elif keyword == "new browser":
+            browser = step
+        elif keyword in ("go to", "new page", "open browser"):
+            if not page:
+                openings.append(_Opening(step, browser, context))
+            elif keyword != "go to":
+                pages += 1
+            page = True
+        elif step.keyword not in _OPENS_NO_PAGE:
+            resized = resized or keyword == "set viewport size"
+            pages += keyword == "new persistent context"
+            page = True
+    return openings, len(openings) == 1 and contexts < 2 and not pages and not resized
+
+
+def _browser_line(step: _Step, variables: dict[str, str | None]) -> str:
+    """The step that makes the browser as a headless New Browser of the model's type."""
+    if step.keyword == "open browser":
+        kind = (_open_browser_arguments(step, variables) or {}).get("browser", "chromium")
+        return _replace_call(step, ["New Browser", _browser_type(kind, variables), "headless=True"])
+    cells = [step.parts[step.keyword_idx].strip()]
+    for i, arg in enumerate(step.args):
+        match = _ARGUMENT_NAME_RE.fullmatch(arg)
+        name, value = match.groups() if match else (("browser", "headless")[i] if i < 2 else "", arg)
+        if name == "headless" and (_resolve(value, variables) or value).lower() in _FALSE_WORDS:
+            value = "True"
+        elif name == "browser":
+            value = _browser_type(value, variables)
+        cells.append(f"{name}={value}" if match else value)
+    return _replace_call(step, cells)
+
+
+def _sized_context_line(step: _Step, variables: dict[str, str | None]) -> str | None:
+    """The New Context line with our size, or None when it has one, names a device, or cannot be read."""
+    named = _named_arguments(step.args, ())
+    if named is None or _DEVICE_OPTIONS & set(named):
+        return None
+    size = named.get("viewport")
+    if size is not None and (_resolve(size, variables) or size).lower() not in ("none", "${none}"):
+        return None
+    options = [arg for arg in step.args if not arg.startswith("viewport=")]
+    return _replace_call(step, [step.parts[step.keyword_idx].strip(), *options, _VIEWPORT])
+
+
+def _opening_lines(opening: _Opening, simple: bool, variables: dict[str, str | None]) -> str | None:
+    """The page step's line as New Page, with the browser and context it lacks above it; None = left alone."""
+    step, options, kind = opening.step, [], "chromium"
+    if step.keyword == "go to":
+        named = _named_arguments(step.args, ("url",))
+        if step.assigns or named is None or not {"url", "wait_until"}.issuperset(named) or "url" not in named:
+            return None  # New Page takes no timeout and returns no status
+        line = _rebuild(step, "New Page")
+    elif step.keyword == "open browser":
+        named = _open_browser_arguments(step, variables)
+        if step.assigns or not simple or named is None:
+            return None
+        kind = _browser_type(named.get("browser", kind), variables)
+        options = [f"bypassCSP={named['bypassCSP']}"] if "bypassCSP" in named else []
+        line = _replace_call(step, ["New Page", named["url"]])
+    else:
+        line = "".join(step.parts) + step.eol
+    if opening.context is not None:
+        return line
+    if not simple:
+        return None
+    above = [["New Context", _VIEWPORT, *options]]
+    if opening.browser is None:
+        above.insert(0, ["New Browser", kind, "headless=True"])
+    return "\n".join([*(step.parts[1] + "    ".join(cells) + step.eol for cells in above), line])
+
+
+def _opening_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number -> rewritten line(s), for the opening of every test."""
     rewrites = {}
     for test in suite.tests:
-        if test.name_row_template or any(
-                step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[template]" for step in test.steps):
+        if _is_templated(test):
             continue
-        for context, step in zip(test.steps, test.steps[1:]):
-            if (context.keyword == "new context" and context.prefix in _BROWSER_PREFIXES
-                    and step.keyword == "go to" and step.prefix in _BROWSER_PREFIXES
-                    and len(step.args) == 1 and not step.assigns and not step.continued
-                    # a line the reader drops can open the page
-                    and not any(_line_content(line).strip() for line in suite.lines[context.line_no + 1:step.line_no])
-                    and not _is_continued_below(suite.lines, step.line_no)):
-                rewrites[step.line_no] = _rebuild(step, "New Page")
+        openings, simple = _find_openings(suite, test)
+        for opening in openings:
+            step = opening.step
+            if step.continued or _is_continued_below(suite.lines, step.line_no):
+                continue
+            line = _opening_lines(opening, simple, suite.variables)
+            if line is None:
+                continue
+            found = {step.line_no: line}
+            for made, write in ((opening.browser, _browser_line), (opening.context, _sized_context_line)):
+                if simple and isinstance(made, _Step) and not made.continued and not _is_continued_below(
+                        suite.lines, made.line_no):
+                    found[made.line_no] = write(made, suite.variables)
+            rewrites.update({n: text for n, text in found.items() if text is not None and text != suite.lines[n]})
     return rewrites
 
 
-def rewrite_first_go_to(robot_code: str) -> str:
-    """Turn `Go To    <url>` into `New Page    <url>` when the step right before it is `New Context`.
+def rewrite_opening(robot_code: str) -> str:
+    """Write the first page step of a test without a page as New Browser headless, New Context 1920x1080, New Page.
 
-    A new context holds no page and `Go To` needs one: the test always fails with "No page open.". Only that pair in a
-    test body is rewritten (blank and comment lines may sit between). Left alone: any other step between, a second
-    argument (`New Page` takes no timeout), an assignment (`Go To` returns the HTTP status), a continued line, a
-    templated test, a user keyword's body, and files that hold a `TRY` or define one of the three keywords.
+    `Go To` needs an open page and a new context holds none, so `New Context`, `Go To` (or only `Go To`) always fails with
+    "No page open."; `Open Browser` opens a visible window and the runner has no display; a `New Page` without a
+    context runs at the library's own size, where many sites switch to a mobile layout. The `Go To` / `Open Browser`
+    becomes `New Page`, the missing `New Browser` / `New Context` lines are written above it, and the ones the model
+    wrote keep their browser type and options: only a visible browser becomes headless and a missing size is added.
+
+    A page opened in a Suite Setup, a Test Setup, a [Setup] or a keyword this reader does not know counts as open, so a
+    `Go To` after it stays. Left alone: a test with two pages or two contexts (there a `Go To` right after a context
+    is still written as `New Page`), a size or device the user asked for, an argument `New Page` or Browser does not take,
+    an assigned `Go To`, a continued line, a templated test, a page opened inside a user keyword's body, and files that
+    hold a `TRY`, keep pages open between tests (`auto_closing_level=`) or define one of the keywords. Idempotent.
     """
-    squashed = re.sub(_SPACE_UNDERSCORE, "", robot_code.lower())
-    if "newcontext" not in squashed or "goto" not in squashed or "language:" in squashed:
+    squashed = re.sub(_SPACE_UNDERSCORE, "", (robot_code or "").lower())
+    if not any(name in squashed for name in ("goto", "newpage", "openbrowser")) or "language:" in squashed:
         return robot_code
     suite = _parse_suite(robot_code)
     if suite is None:
         return robot_code
     return _apply_rewrites(
-        robot_code, suite, _first_go_to_rewrites(suite), _FIRST_PAGE_GUARD,
-        "First page normalizer", "Go To step(s)", "New Page (signal: first-page)",
+        robot_code, suite, _opening_rewrites(suite), _OPENING_GUARD,
+        "Opening normalizer", "line(s)", "New Browser headless, New Context 1920x1080, New Page (signal: first-page)",
     )
 
 
@@ -2745,7 +3366,7 @@ def rewrite_secret_fills(robot_code: str) -> str:
 def _field_key(locator: str) -> str:
     """A locator in the spelling the pipeline writes, where `id=x`, `css=#x` and `#x` compare equal and a
     leading `css=` is dropped."""
-    code = strip_redundant_css_prefix(normalize_robot_code("*** Variables ***\n${x}    " + locator.strip()))
+    code = strip_redundant_css_prefix(normalize_robot_code("*** Variables ***\n${x_locator}    " + locator.strip()))
     canon = _canon_locator(code.split("\n")[1].split("    ", 1)[1])
     return canon[4:] if canon.startswith("css=") else canon
 
@@ -2880,19 +3501,65 @@ def restore_secret_placeholders(robot_code: str) -> str:
     return _secret_step_edits(robot_code, _TEXT_FROM_SECRET, False, _secret_placeholder_cell)
 
 
+def _keyword_position(parts: list[str], cells: list[int]) -> int:
+    """How many assignment cells (`${x}=`) a line starts with: the next cell is its keyword, or a variable's value."""
+    first = 0
+    while first < len(cells) and _ASSIGN_PREFIX_RE.match(parts[cells[first]]):
+        first += 1
+    return first
+
+
+def _takes_text(keyword: str, i: int, before: str) -> bool:
+    """Whether argument `i` (after the cell `before`) of the call is a text it cannot do without."""
+    return (i < 2 and keyword in _TWO_TEXT_KEYWORDS) or (
+        i > 0 and keyword.startswith("get ") and before in _ASSERTION_OPERATORS)
+
+
+def _variable_uses(robot_code: str) -> tuple[set[str], set[str]]:
+    """The variables read where a known keyword takes a locator, and the ones read as a text or in an expression.
+    Any other place (a Log, a message, an unknown keyword) says nothing."""
+    locators, texts = set(), set()
+    for line in robot_code.split("\n"):
+        parts = _CELL_SPLIT_RE.split(line)
+        cells = _content_cells(parts)
+        at = _keyword_position(parts, cells)
+        keyword = _canon_keyword(parts[cells[at]]) if at < len(cells) else ""
+        for i, cell in enumerate(cells[at + 1:]):
+            names = {_canon_variable(name) for name in _VARIABLE_REF_RE.findall(parts[cell])}
+            if i in _LOCATOR_KEYWORDS.get(keyword, ()):
+                locators |= names
+            elif _takes_text(keyword, i, parts[cells[at + i]]) or (i == 0 and _squash(keyword) in _EXPRESSION_KEYWORDS):
+                texts |= names
+            texts |= {_canon_variable(name) for name in _EXPRESSION_VAR_RE.findall(parts[cell])}
+    return locators, texts
+
+
+def _stored_value(cell: str, name: str, locators: set[str], texts: set[str]) -> str:
+    """A variable's value: `css=#x` when the variable is plainly a locator, `\\#x` (right as a text and as a locator)
+    when it may be a text; a value that starts with `.` changes only when it is used as a locator."""
+    canon = _canon_variable(name)
+    plain = _LOCATOR_NAME_RE.search(name) or (canon in locators and canon not in texts)
+    if _BARE_CSS_RE.match(cell) and (plain or (cell.startswith(".") and canon in locators)):
+        return f"css={cell}"
+    return f"\\{cell}" if _HASH_VALUE_RE.match(cell) else cell
+
+
 def normalize_robot_code(robot_code: str) -> str:
     """
-    Prefix bare CSS selectors in Robot Framework code with `css=`.
+    Prefix bare CSS selectors in Robot Framework code with `css=`, and escape a text that starts with `#`.
 
-    Rewrites only cells that are actually locator arguments:
-      - Locator args of known keywords (per _LOCATOR_KEYWORDS)
-      - Values of variable declarations (`${X}    #foo` and `${x}=    <unknown-kw>    #foo`)
+    Rewrites only:
+      - Locator args of known keywords (per _LOCATOR_KEYWORDS): `#foo` / `.foo` get `css=`
+      - Values of variable declarations (`${X}    #foo`, `${x}=    Set Variable    #foo`): see _stored_value
+      - `#foo` in another call with an assignment (`${x}=    <unknown-kw>    #foo`): `\\#foo`, unless a value that
+        does not start with `#` stands before it in a call of _ONE_VALUE_KEYWORDS (then it is a comment)
+      - `#foo` where a keyword cannot do without a text (the text of `Fill Text`, a `Should …` check's two
+        texts, the text after a getter's assertion operator): `\\#foo`
 
     Leaves untouched:
-      - Non-locator args (e.g., the text arg of `Fill Text`)
       - Setting marker lines (`[Tags]`, `[Documentation]`, ...)
       - Assertion/log values (`Should Be Equal    ${v}    .NET`)
-      - Full-line comments and `...` continuations
+      - Full-line comments, trailing comments and `...` continuations
       - Custom/unknown keywords (conservative — no rewrite)
 
     Args:
@@ -2905,7 +3572,8 @@ def normalize_robot_code(robot_code: str) -> str:
     if not robot_code or ("#" not in robot_code and "." not in robot_code):
         return robot_code
 
-    rewrote = 0
+    locators, texts = _variable_uses(robot_code)
+    prefixed = escaped = 0
     out_lines = []
     for line in robot_code.split("\n"):
         stripped = line.lstrip()
@@ -2921,62 +3589,59 @@ def normalize_robot_code(robot_code: str) -> str:
             i for i, p in enumerate(parts)
             if p and not _CELL_SPLIT_RE.fullmatch(p)
         ]
-        if not cell_positions:
-            out_lines.append(line)
-            continue
-
-        first_cell = parts[cell_positions[0]]
-
         # Setting marker lines never contain locators.
-        if first_cell.lower() in _SETTING_MARKERS:
+        if not cell_positions or parts[cell_positions[0]].lower() in _SETTING_MARKERS:
             out_lines.append(line)
             continue
 
         # Walk past leading assignment cells to find the keyword cell.
-        keyword_pos_in_cells = 0
-        for k, ci in enumerate(cell_positions):
-            if _ASSIGN_PREFIX_RE.match(parts[ci]):
-                keyword_pos_in_cells = k + 1
-                continue
-            break
+        at = _keyword_position(parts, cell_positions)
+        keyword = _canon_keyword(parts[cell_positions[at]]) if at < len(cell_positions) else ""
+        args = cell_positions[at + 1:]
+        new = {}
 
         # --- Case A: recognized keyword call ---
-        if keyword_pos_in_cells < len(cell_positions):
-            keyword_cell = parts[cell_positions[keyword_pos_in_cells]]
-            locator_arg_positions = _LOCATOR_KEYWORDS.get(_canon_keyword(keyword_cell))
-            if locator_arg_positions is not None:
-                arg_cells_start = keyword_pos_in_cells + 1
-                for offset in locator_arg_positions:
-                    arg_pos = arg_cells_start + offset
-                    if arg_pos >= len(cell_positions):
-                        continue
-                    target_idx = cell_positions[arg_pos]
-                    cell = parts[target_idx]
-                    if _BARE_CSS_RE.match(cell):
-                        parts[target_idx] = f"css={cell}"
-                        rewrote += 1
-                out_lines.append("".join(parts))
-                continue
+        if keyword in _LOCATOR_KEYWORDS:
+            new = {args[i]: f"css={parts[args[i]]}" for i in _LOCATOR_KEYWORDS[keyword]
+                   if i < len(args) and _BARE_CSS_RE.match(parts[args[i]])}
 
         # --- Case B: variable declaration (assignment prefix, no known keyword) ---
         # Common in *** Variables *** sections: `${SEARCH}    #searchBox`.
-        # Also covers `${x}=    Set Variable    #foo` (Set Variable isn't in the
-        # allowlist, but the value being stored is a locator).
-        if keyword_pos_in_cells > 0:
-            for ci in cell_positions[keyword_pos_in_cells:]:
-                cell = parts[ci]
-                if _BARE_CSS_RE.match(cell):
-                    parts[ci] = f"css={cell}"
-                    rewrote += 1
-            out_lines.append("".join(parts))
-            continue
+        # Also covers `${x}=    Set Variable    #foo`. A scalar has one value: a later `#…` cell is a comment.
+        # So is a `#…` cell after another value of a call (`Set Variable    5    #five`), but not in a list.
+        elif at > 0:
+            name = _ASSIGNED_NAME_RE.match(parts[cell_positions[at - 1]]).group(1)
+            row = not line[:1].isspace()
+            values = cell_positions[at:] if row or keyword.startswith("#") else args
+            if row and line.startswith("$"):
+                values = values[:1]
+            elif not line.lstrip().startswith(("@", "&")) and _ONE_VALUE_KEYWORDS.fullmatch(keyword):
+                values = values[:next((n for n in range(1, len(values)) if parts[values[n]].startswith("#")
+                                       and not parts[values[n - 1]].startswith("#")), None)]
+            stored = row or keyword == "set variable" or keyword.startswith("#")
+            new = {i: _stored_value(parts[i], name, locators, texts) if stored
+                   else f"\\{parts[i]}" if _HASH_VALUE_RE.match(parts[i]) else parts[i] for i in values}
 
-        # --- Case C: unrecognized line (custom keyword or section header) ---
-        # Conservative: leave untouched. A custom user-defined keyword whose
-        # first arg is a locator will miss rewriting here, but that's safer
-        # than corrupting legitimate non-locator data.
-        out_lines.append(line)
+        # --- Case C: a text the keyword cannot do without: Robot would read `#…` as a comment ---
+        # Any other call is left untouched: a custom keyword whose first arg is a
+        # locator will miss rewriting here, but that's safer than corrupting
+        # legitimate non-locator data.
+        for i, arg in enumerate(args):
+            cell = new.get(arg, parts[arg])
+            if not cell.startswith("#"):
+                continue
+            if not _takes_text(keyword, i, parts[args[i - 1]]) or not _HASH_VALUE_RE.match(cell):
+                break  # a comment, and so is the rest of the line
+            new[arg] = f"\\{cell}"
 
-    if rewrote:
-        logger.info(f"Locator normalizer: prefixed {rewrote} bare CSS selector(s) with `css=`")
+        for i, cell in new.items():
+            prefixed += cell.startswith("css=") and cell != parts[i]
+            escaped += cell.startswith("\\#") and cell != parts[i]
+            parts[i] = cell
+        out_lines.append("".join(parts))
+
+    if prefixed:
+        logger.info(f"Locator normalizer: prefixed {prefixed} bare CSS selector(s) with `css=`")
+    if escaped:
+        logger.info(f"Locator normalizer: escaped {escaped} value(s) that start with `#` (signal: hash-value)")
     return "\n".join(out_lines)

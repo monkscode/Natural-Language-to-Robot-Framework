@@ -12,6 +12,7 @@ Every job the old agent did is a mechanical rule, ported here as code:
     FORM_ELEMENT_HANDLING exception (rewrite_form_description)
   - keyword→action mapping (action_for_keyword)
   - dedup by identical element_description (build_elements)
+  - the `group` mark: may an element's locator match several elements (_is_group)
   - user_query: the user's original query, verbatim (identify_elements)
   - merge: staple the FULL locator_mapping contract onto each step
     (merge_locators) — locator, element_type, dropdown/datepicker framework,
@@ -132,6 +133,21 @@ _LOCATE_ONLY_KEYWORDS = frozenset({
     # text; the visibility rewrite usually makes it a wait in the final test.
     "get element states",
 })
+
+# The `group` mark: may this element's locator match several elements? browser-service ships several matches only for
+# a group; without the mark (or the browser AI's own is_collection=true) its search goes on. It only ALLOWS many.
+_GROUP_KEYWORDS = frozenset({"get elements", "get element count", "get texts"})
+# The head words of a description end at the first of these: "book titles in the grid" -> "book titles". No "and": it
+# stands inside names ("Terms and Conditions heading").
+_HEAD_END_RE = re.compile(
+    r"(?<![\w-])(?:in|of|on|containing|with|for|from|inside|within|under|at|by|that|which|after|below|above|next|near|to"
+    r"|showing|displayed|where|matching)(?![\w-])|[(,:;'\"]", re.IGNORECASE)
+# One of many ("last row", "2nd items"), or a text that starts with a number ("3 items").
+_ONE_OF_MANY_RE = re.compile(
+    r"(?:the )?(?:first|last|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|single|\d+(?:st|nd|rd|th)?)\b")
+# shortcut: English plurals only ("status", "address", "analysis" are none); elsewhere browser-service's reply
+# "it matches 5" asks the browser AI, upgrade when plans come in another language.
+_PLURAL_RE = re.compile(r".*[^\ssui]s")
 
 # Dedup precedence: when several steps share one element, the element's action
 # is the highest-precedence one and the value comes from that winning step
@@ -540,8 +556,26 @@ def _mark_locate_only(element: dict[str, Any] | None, keyword: Any, created: boo
         element.pop("locate_only", None)
 
 
+def _is_for_step(step: dict[str, Any]) -> bool:
+    return str(step.get("loop_type") or "").strip().lower() == "for"
+
+
+def _is_group(step: dict[str, Any], loop_sources: set[str]) -> bool:
+    """Does this step mean several elements: a list or count keyword, what a FOR runs over, or plural head words?"""
+    description = (step.get("element_description") or "").strip()
+    if (_normalize_keyword(step.get("keyword")) in _GROUP_KEYWORDS or _is_for_step(step)
+            or description in loop_sources):
+        return True
+    end = _HEAD_END_RE.search(description)
+    head = (description[:end.start()] if end and end.start() else description).strip().lower()
+    return not _ONE_OF_MANY_RE.match(head) and _PLURAL_RE.fullmatch(head) is not None
+
+
 def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Build the batch-tool element specs from the plan.
+
+    Every element carries `group` (True | False, see _is_group; True when any step sharing it means several),
+    so browser-service can tell a plan without groups from an older NLRF that sends no mark.
 
     Returns (elements, step_element_ids) where step_element_ids maps a step's
     index in `steps` to the element id it resolved to. Locator-needing steps
@@ -567,6 +601,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     by_description: dict[str, dict[str, Any]] = {}
     step_element_ids: dict[int, str] = {}
     pending_navigation: str | None = None
+    loop_sources = {str(s.get("loop_source") or "").strip() for s in map(_as_dict, steps) if _is_for_step(s)} - {""}
 
     for index, raw_step in enumerate(steps):
         step = _as_dict(raw_step)
@@ -602,6 +637,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 "id": f"elem_{len(elements) + 1}",
                 "description": description,
                 "action": action,
+                "group": False,
             }
             _mark_locate_only(element, step.get("keyword"), created=True)
             if pending_navigation:
@@ -627,6 +663,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 element["action"] = action
                 element.pop("value", None)
                 _apply_action_value(element, action, value)
+
+        element["group"] = element["group"] or _is_group(step, loop_sources)
 
         # Consumed or deliberately dropped — either way it belonged to this
         # element and must not leak onto the next one.

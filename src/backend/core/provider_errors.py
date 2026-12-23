@@ -14,14 +14,14 @@ message — a wrong diagnosis is worse than a raw one.
 
 Referenced by: services/workflow_service.py.
 Depends on: core/secret_redaction.py, crew_ai/provider_retry.py (the retry
-report, the per-day quota test), litellm (exception classes), re.
+report, the per-day quota test, the cut-answer words), litellm (exception classes), re.
 """
 import re
 
 import litellm
 
 from src.backend.core.secret_redaction import redact_secrets
-from src.backend.crew_ai.provider_retry import names_per_day_quota, report_of
+from src.backend.crew_ai.provider_retry import CUT_ANSWER, names_per_day_quota, report_of
 
 _ENV_FILE = "src/backend/.env"
 
@@ -117,6 +117,14 @@ def _vertex_permission() -> str:
     )
 
 
+def _cut_answer() -> str:
+    return (
+        "The AI model stopped in the middle of its answer, and an unfinished answer is never "
+        "used. Try again. If it keeps happening, ask for fewer steps in one test, or set "
+        f"another model in {_ENV_FILE}."
+    )
+
+
 # A bare "429" substring is NOT a rate limit: run ids and token counts contain it
 # ("Workflow 429abc-...", "completion_tokens=4290"), and mislabelling those tells
 # the user to sit and wait while the real fault goes unmentioned. Require either
@@ -164,6 +172,7 @@ _RULES = (
     (names_per_day_quota, _daily_quota),
     (lambda t: bool(_RATE_LIMITED.search(t)), _rate_limited),
     (_is_vertex_permission, _vertex_permission),
+    (lambda t: CUT_ANSWER in t, _cut_answer),
 )
 
 

@@ -25,6 +25,7 @@ from bench.gate_inputs import (
     write_rerun_files,
 )
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
+from src.backend.crew_ai.provider_retry import cut_answer_error
 from tests.test_bench.gate_fixtures import (
     PINS,
     PROVIDER_503,
@@ -97,6 +98,7 @@ SETUP_SENTENCES = {
     "billing": lambda: friendly_setup_error(Exception("This API method requires billing to be enabled.")),
     "API disabled": lambda: friendly_setup_error(Exception('{"details": [{"reason": "SERVICE_DISABLED"}]}')),
     "IAM permission": lambda: friendly_setup_error(Exception("Permission 'aiplatform.endpoints.predict' denied")),
+    "cut answer": lambda: friendly_setup_error(cut_answer_error("vertex_ai/gemini-3.8-flash")),
 }
 
 

@@ -578,6 +578,7 @@ class TestBuildElements:
             "id": "elem_1",
             "description": "first product name in results list, not in sidebar",
             "action": "get_text",
+            "group": False,
         }]
 
     def test_input_value_included(self):
@@ -609,7 +610,7 @@ class TestBuildElements:
         assert len(elements) == 1
         assert elements[0] == {
             "id": "elem_1", "description": "search box",
-            "action": "input", "value": "shoes",
+            "action": "input", "group": False, "value": "shoes",
         }
         # Both steps map to the same element id.
         assert step_element_ids == {1: "elem_1", 2: "elem_1"}
@@ -687,6 +688,7 @@ class TestBuildElements:
             "id": "elem_1",
             "description": "Dashboard heading",
             "action": "get_text",  # unchanged: browser-service's prompts stay byte-identical
+            "group": keyword == "Get Element Count",
             "locate_only": True,
         }]
 
@@ -722,6 +724,73 @@ class TestBuildElements:
         ]
         elements, _ = build_elements(steps)
         assert elements[0]["locate_only"] is True
+
+    # ── group mark: may this element's locator match several elements? ───────
+
+    @pytest.mark.parametrize("keyword, description", [
+        ("Get Elements", "data row in the web table"),
+        ("get  element count", "product card"),
+        ("Get Texts", "book title"),
+        ("Get Text", "all book titles in the main product grid"),
+        ("Get Text", "the data rows (excluding the header) of the table"),
+        ("Get Text", "Rows"),
+        ("Click", "add-on checkboxes"),
+        ("Get Text", "sign-in links on the page"),  # the "in" of "sign-in" does not end the head words
+        ("Get Text", "book titles and prices"),
+    ])
+    def test_a_step_that_means_many_elements_is_marked(self, keyword, description):
+        elements, _ = build_elements([OPEN, _step(keyword, description=description)])
+        assert elements[0]["group"] is True
+
+    @pytest.mark.parametrize("description", [
+        "first product name in the search results",  # a plural after the head words
+        "first rows in the table", "the last results on the page", "third links in the menu", "the tenth cards",
+        "2nd items in the cart", "3 items in the cart",  # one of many, or a text that starts with a number
+        "Edit icon in the row for customer 55516",
+        "order status", "delivery address", "text of the analysis", "search button", "the list of products",
+        "'Settings' link",
+        "Terms and Conditions heading", "News and updates link",  # "and" stands inside a name
+    ])
+    def test_a_step_that_means_one_element_is_not_marked(self, description):
+        elements, _ = build_elements([OPEN, _step("Get Text", description=description)])
+        assert elements[0]["group"] is False
+
+    def test_the_elements_of_a_for_loop_are_marked_and_a_repeat_until_loop_is_not(self):
+        rows = _step("Get Text", description="the table body container")
+        body = {**_step("Should Contain", value="x"), "loop_type": "FOR", "loop_source": "the table body container "}
+        title = {**_step("Get Text", description="title of each book"), "loop_type": "for", "loop_source": "the grid"}
+        repeat = {**_step("Click", description="› arrow button"), "loop_type": "REPEAT"}
+        until = {**_step("Get Text", description="month label", value="May"), "loop_type": "UNTIL"}
+        elements, _ = build_elements([OPEN, rows, body, title, repeat, until])
+        assert [e["group"] for e in elements] == [True, True, False, False]
+
+    @pytest.mark.parametrize("many_first", [True, False])
+    def test_two_steps_on_one_element_are_a_group_when_one_of_them_is(self, many_first):
+        pair = [_step("Get Elements", description="table row"), _step("Get Text", description="table row", value="x")]
+        elements, _ = build_elements([OPEN, *(pair if many_first else reversed(pair))])
+        assert [e["group"] for e in elements] == [True]
+
+    def test_the_mark_reads_the_planners_words_not_the_form_rewrite(self):
+        elements, _ = build_elements([OPEN, _step("Click", description="all checkboxes in the filter list")])
+        assert elements[0]["description"].startswith("the checkbox INPUT element for")
+        assert elements[0]["group"] is True
+
+    def test_the_mark_reaches_the_http_call(self):
+        sent = {}
+
+        def post(url, json=None, **_):
+            sent.update(json)
+            raise tool.requests.exceptions.ConnectionError("stop here")
+
+        elements, _ = build_elements([OPEN, _step("Get Elements", description="table row"),
+                                      _step("Click", description="Save button")])
+        from tools import browser_use_tool as tool
+        with patch.object(tool.requests, "post", post), \
+                patch.object(tool.BatchBrowserUseTool, "_health_check_with_retry", return_value=True), \
+                patch.object(tool, "_breaker_allow", return_value=True), \
+                patch.object(tool, "_breaker_record_failure"):
+            tool.BatchBrowserUseTool()._run(elements=elements, url="https://shop.example.com")
+        assert [e["group"] for e in sent["elements"]] == [True, False]
 
 
 # ─── merge: stapling the full contract (port checklist #8) ───────────────────
@@ -1685,7 +1754,7 @@ class TestOrphanNavigation:
             _step("Click", description="cart icon"),
         ]
         elements, _ = build_elements(steps)
-        assert elements == [{"id": "elem_1", "description": "cart icon", "action": "click"}]
+        assert elements == [{"id": "elem_1", "description": "cart icon", "action": "click", "group": False}]
 
     def test_two_pre_element_navigations_are_both_skipped(self):
         """4.7% of captured plans open a browser AND navigate before the first
@@ -1798,6 +1867,7 @@ class TestOrphanNavigation:
             "id": "elem_2",
             "description": "customer search box",
             "action": "input",
+            "group": False,
             "value": "4727985745",
             "navigate_before": self.REPORT_URL,
         }

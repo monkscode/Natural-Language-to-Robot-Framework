@@ -55,8 +55,10 @@ from src.backend.crew_ai.robot_code_normalizer import (
     remove_row_click_guard,
     restore_secret_placeholders,
     warn_missing_option_locators,
+    rewrite_check_expressions,
     rewrite_empty_loop_checks,
-    rewrite_first_go_to,
+    rewrite_keyword_names,
+    rewrite_opening,
     rewrite_row_click_loops,
     rewrite_secret_fills,
     rewrite_select_text_reads,
@@ -106,9 +108,9 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
       Strategy 2 — output.json_dict['code']
       Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
-            Settings-block trim → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → link_secret_fields → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_first_go_to → rewrite_secret_fills → ensure_browser_timeout.
+            Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → rewrite_select_text_reads →
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -191,6 +193,14 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
         else:
             logger.error("❌ No Robot Framework sections found in output!")
 
+    # A Markdown fence that closes the file: Robot reads it, and any words after it, as more tests. Only when nothing
+    # after it can be test code (a cell separator, an indented or piped line, a section, a second block): cutting that
+    # would drop a check, and the test would pass.
+    if robot_code.startswith('***'):
+        code, *after = re.split(r'^[ \t]*```', robot_code, maxsplit=1, flags=re.MULTILINE)
+        if not (after and re.search(r'(?: {2}|\t)\S|\n(?: \S|\||\*\*\*|```)', after[0])):
+            robot_code = code
+
     # Step 2: Final cleanup - drop trailing empty lines
     lines = robot_code.split('\n')
     while lines and not lines[-1].strip():
@@ -199,6 +209,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
 
     # Step 3: Strip trailing JSON artifacts that may leak from LLM output
     json_trailing_patterns = [
+        '"""}',  # the code was written as a Python triple-quoted string
+        '"\n}',
         '"}',  # JSON closing brace with quote
     ]
     for pattern in json_trailing_patterns:
@@ -220,6 +232,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # Then a text check on a Get Text read becomes a whole-word, any-letter-case
     # Should Match Regexp — after the select rewrite, which must see the
     # select's Should Contain first.
+    # Then a check's expression or pattern that Robot hands Python as something else is repaired (before the two
+    # rules below, which read expressions).
     # Then the empty-loop guard: a positive check inside a FOR over a Get Elements
     # list gets one Should Not Be Empty line. It runs after those so that, on generation,
     # the rewrites above see the code exactly as they did before it existed.
@@ -228,22 +242,25 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # `$name` gets a `msg=` cell that shows the value it checked (Robot shows none for `$name`).
     # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
-    # Then a `Go To` right after `New Context` becomes the `New Page` it needs (no page is open there).
+    # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
     # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
     # (#131) and every other `{{NAME}}` becomes `%{NLRF_SECRET_NAME}`, after every rewrite
     # above has seen the placeholder form it reads.
-    # The very first: the field the plan typed a secret into is typed as that secret,
+    # The very first: SeleniumLibrary names become Browser's, so `Input Password` is a typing step for the next rule.
+    # Then the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
-    for name, rewrite in (("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
+    for name, rewrite in (("rewrite_keyword_names", rewrite_keyword_names),
+                          ("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
                           ("rewrite_select_text_reads", rewrite_select_text_reads),
                           ("rewrite_typed_value_reads", rewrite_typed_value_reads),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
+                          ("rewrite_check_expressions", rewrite_check_expressions),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
                           ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
-                          ("rewrite_first_go_to", rewrite_first_go_to),
+                          ("rewrite_opening", rewrite_opening),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:
             robot_code = rewrite(robot_code)

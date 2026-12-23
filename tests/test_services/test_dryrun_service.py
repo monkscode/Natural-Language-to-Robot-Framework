@@ -18,6 +18,7 @@ Covered (§5):
     was refactored out of
 """
 
+import json
 import logging
 import os
 import xml.etree.ElementTree as ET
@@ -379,6 +380,18 @@ class TestValidateAndRepair:
         expected = friendly_setup_error(err, "vertex")
         assert expected and "429" in expected  # the rule matched: a real sentence, not None
         assert out["message"] == expected
+
+    def test_a_repair_whose_answer_was_cut_still_delivers_and_says_so(self):
+        from src.backend.crew_ai.provider_retry import cut_answer_error
+        with patch.object(ds, "settings", self._settings(max_fixes=2)), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code", side_effect=cut_answer_error("m")) as repair:
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.return_value = {"passed": False, "errors": "bad kw", "exit_code": 1}
+            out = ds.validate_and_repair("rid", "code", "vertex", "m", None)
+        assert repair.call_count == 1
+        assert (out["dryrun_status"], out["code"], out["dryrun_errors"]) == ("failed", "code", "bad kw")
+        assert out["message"].startswith("The AI model stopped in the middle of its answer")
 
     def test_dryrun_infra_error_midloop_degrades_to_unverified(self):
         with patch.object(ds, "settings", self._settings()), \
@@ -845,13 +858,17 @@ class TestExtractAndNormalize:
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_row_click_loops", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
-        ("rewrite_first_go_to", _Q08_RAW,
+        ("rewrite_keyword_names", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("rewrite_check_expressions", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("rewrite_opening", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_secret_fills", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
     ], ids=["select read rewrite raises", "typed value rewrite raises", "text check rewrite raises",
             "empty loop rewrite raises", "should-be-true message rewrite raises", "row click rewrite raises",
-            "first page rewrite raises", "secret fill rewrite raises"])
+            "keyword name rewrite raises", "check expression rewrite raises", "opening rewrite raises", "secret fill rewrite raises"])
     def test_a_read_rewrite_that_raises_leaves_the_code_to_the_rest_of_cleanup(
             self, caplog, failing, raw, still_rewritten):
         with (patch.object(ds, failing, side_effect=RuntimeError("unexpected")),
@@ -926,17 +943,66 @@ class TestExtractAndNormalize:
         def spy(name):
             return lambda code: calls.append(name) or code
 
-        names = ("rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
-                 "rewrite_empty_loop_checks", "rewrite_should_be_true_messages", "rewrite_row_click_loops",
-                 "rewrite_first_go_to", "rewrite_secret_fills")
+        names = ("rewrite_keyword_names", "rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
+                 "rewrite_check_expressions", "rewrite_empty_loop_checks", "rewrite_should_be_true_messages",
+                 "rewrite_row_click_loops", "rewrite_opening", "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
             ds.extract_and_normalize_robot_code(self._task_output(raw=self._SECRET_RAW))
         assert calls == list(names)
 
-    def test_selenium_suite_untouched(self):
-        raw = "*** Settings ***\nLibrary    SeleniumLibrary\n*** Test Cases ***\nT\n    Log    hi"
+    def test_a_closing_markdown_fence_and_the_words_after_it_are_cut(self):
+        code = "*** Settings ***\nLibrary    Browser    timeout=30s\n*** Test Cases ***\nT\n    Log    hi"
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw="```robot\n" + code + "\n```\nThis test logs."))
+        assert out == code
+
+    @pytest.mark.parametrize("between, as_json", [
+        ("```\nThen the check:\n```robot\n", False),
+        ("```\n", False),
+        ("```\nThe check:\n", False),
+        ("```\nThen the check:\n```robot\n", True),
+    ], ids=["a second block", "a stray fence", "a block closed early", "a second block inside the JSON"])
+    def test_a_check_after_a_fence_is_never_cut(self, between, as_json):
+        code = ("*** Settings ***\nLibrary    Browser\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
+                "    ${x}=    Get Text    id=a\n" + between + "    Should Contain    ${x}    Saved\n```\n")
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw=json.dumps({"code": code}) if as_json else code))
+        assert "    ${x}=    Get Text    id=a\n```" in out  # the fence stays too, so the file fails and is repaired
+        assert "    Should Contain    ${x}    Saved" in out
+
+    @pytest.mark.parametrize("after", [
+        "Then add this line:\nShould Contain    ${x}    Saved",
+        "Then add:\n- Should Contain    ${x}    Saved",
+        "Then add `Should Contain    ${x}    Saved` to it.",
+        "~~~\nShould Contain    ${x}    Saved\n~~~",
+        "| Should Contain | ${x} | Saved |",
+    ], ids=["at column 0", "a list item", "inside a sentence", "another fence", "pipes"])
+    def test_a_check_after_a_fence_that_is_not_indented_is_never_cut(self, after):
+        code = ("*** Settings ***\nLibrary    Browser\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
+                "    ${x}=    Get Text    id=a\n```\n" + after)
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw=code))
+        assert "\n```\n" in out and "Saved" in out
+
+    def test_a_second_section_after_a_fence_is_never_cut(self):
+        raw = "*** Settings ***\nLibrary    Browser\n```\n```robot\n*** Test Cases ***\nT\n    Log    hi\n```"
+        assert "    Log    hi" in ds.extract_and_normalize_robot_code(self._task_output(raw=raw))
+
+    @pytest.mark.parametrize("after", ["```", "```  \nHope this helps.\n\nIt logs.", "``` That is the test.\n", '```"}',
+                                       "```\n- It opens the page.\n- It logs hi."])
+    def test_a_fence_with_only_words_after_it_is_cut(self, after):
+        code = "*** Settings ***\nLibrary    Browser    timeout=30s\n*** Test Cases ***\nT\n    Log    hi"
+        assert ds.extract_and_normalize_robot_code(self._task_output(raw=code + "\n" + after)) == code
+
+    def test_an_answer_without_a_section_is_not_emptied_by_the_fence_cut(self):
+        assert ds.extract_and_normalize_robot_code(self._task_output(raw="```robot\nLog    hi\n```")).startswith("```")
+
+    def test_a_selenium_suite_becomes_a_browser_suite_on_every_round(self):
+        raw = ("*** Settings ***\nLibrary    SeleniumLibrary\n*** Test Cases ***\nT\n"
+               "    Open Browser    https://x.test    chrome\n    Click Element    id=go")
         out = ds.extract_and_normalize_robot_code(self._task_output(raw=raw))
-        assert "timeout=" not in out
+        assert out == ("*** Settings ***\nLibrary    Browser    timeout=30s\n*** Test Cases ***\nT\n"
+                       "    New Browser    chromium    headless=True\n"
+                       "    New Context    viewport={'width': 1920, 'height': 1080}\n"
+                       "    New Page    https://x.test\n    Click    id=go")
+        assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out)) == out
 
 
 # ---------------------------------------------------------------------------
@@ -958,6 +1024,7 @@ _CW_HEAD = (
     "*** Test Cases ***\n"
     "Generated Test\n"
     "    New Browser    chromium    headless=True\n"
+    "    New Context    viewport={'width': 1920, 'height': 1080}\n"
     "    New Page    ${url}\n"
     "    Click    ${btn_locator}\n"
     "    ${total}=    Get Text    ${total_locator}\n"
@@ -1220,6 +1287,8 @@ class TestRepairLlmIsHandedTheTestWithoutTheRowClickGuard:
     chain puts them back on the repaired code, and that is what the gate re-checks."""
 
     _BARE = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Test Cases ***\nT\n"
+             "    New Browser    chromium    headless=True\n"
+             "    New Context    viewport={'width': 1920, 'height': 1080}\n"
              "    New Page    https://example.com/records\n"
              "    @{rows}=    Get Elements    css=tbody tr\n"
              "    FOR    ${row}    IN    @{rows}\n"

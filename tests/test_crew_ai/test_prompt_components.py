@@ -293,6 +293,19 @@ class TestStateVerificationPlanning:
         assert "PLANNING_STATE_VERIFICATION" in src_text
 
 
+def test_the_planner_is_taught_browser_keyword_names_only():
+    """A cheaper model copies the names it is shown: DeepSeek planned `Open Browser` in 9 of 10 plans (2026-12-23)."""
+    from unittest.mock import MagicMock, patch
+    from src.backend.crew_ai.library_context import get_library_context
+    from src.backend.crew_ai.tasks import RobotTasks
+
+    with patch("src.backend.crew_ai.tasks.Task") as task:
+        RobotTasks(library_context=get_library_context("browser")).plan_steps_task(MagicMock(), "search for shoes")
+    text = task.call_args.kwargs["description"].lower()
+    assert not [old for old in ("open browser", "input text", "click element") if old in text]
+    assert "new page" in text and "fill text" in text
+
+
 class TestStateVerificationHandling:
     """Task G (G7): assembler side of class-state verification.
 

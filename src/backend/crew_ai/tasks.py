@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple, Any
 
 # Import reusable prompt components
 from .prompts import PromptComponents
+from .provider_retry import CUT_ANSWER
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ def _extract_json_by_key(raw: str, required_key: str, log_prefix: str) -> Option
         if brace_start == -1:
             break
         try:
-            decoder = json.JSONDecoder()
+            decoder = json.JSONDecoder(strict=False)  # a cheaper model writes real line breaks inside the string
             data, _ = decoder.raw_decode(raw[brace_start:])
             if isinstance(data, dict) and required_key in data:
                 candidates.append({
@@ -154,6 +155,17 @@ def _extract_json_by_key(raw: str, required_key: str, log_prefix: str) -> Option
         return json.dumps(best['data'])
 
 
+# An answer that opens as JSON (also in a ``` fence), or a {"code": anywhere in it; and the end of its last string.
+_JSON_OPEN_RE = re.compile(r'\A\s*(?:```\w*\s*)?\{|\{\s*"code"\s*:')
+_JSON_CLOSE_RE = re.compile(r'(?<!\\)"\s*\}[ \t]*(?:```|\r?\n|\Z)')
+
+
+def _is_cut_json(raw: str) -> bool:
+    """True when the answer opens a JSON object and never closes it: the model stopped in the middle of the test."""
+    opened = list(_JSON_OPEN_RE.finditer(raw))
+    return bool(opened) and not _JSON_CLOSE_RE.search(raw, opened[-1].end())
+
+
 def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     """
     Guardrail for assemble_code_task that fixes output format without retry.
@@ -163,7 +175,8 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     
     Returns:
         (True, fixed_output) - If we can fix the format, PASS immediately
-        (False, feedback) - Only if truly no code found, triggers retry
+        (False, feedback) - No code found, or a JSON answer cut in the middle (a test cut
+            before its check passes on any page): triggers retry
     """
     raw = result.raw
     logger.debug(f"Guardrail received output (length: {len(raw)})")
@@ -172,6 +185,10 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     extracted = _extract_json_by_key(raw, "code", "AssemblyOutput")
     if extracted:
         return (True, extracted)
+    
+    if _is_cut_json(raw):
+        logger.warning(f"❌ Guardrail: the answer stops inside its JSON ({len(raw)} chars), requesting retry (signal: cut-answer)")
+        return (False, f'Your {CUT_ANSWER}. Return the complete test file again as {{"code": "..."}}.')
     
     # Strategy 3: Extract RF code and wrap in JSON (unique to assembly)
     # Find LAST occurrence of *** Settings *** - LLMs often self-correct and output
@@ -488,7 +505,7 @@ class RobotTasks:
 
             --- CORE PRINCIPLES ---
             1.  **Explicitness:** Your plan must be explicit. Do not assume any prior context.
-            2.  **Decomposition:** Break down complex actions into smaller, single-action steps. For example, "search for a product and add it to the cart" should be multiple steps: "Input text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
+            2.  **Decomposition:** Break down complex actions into smaller, single-action steps. For example, "search for a product and add it to the cart" should be multiple steps: "Fill Text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
             3.  **Keyword Precision:** Use the most appropriate Robot Framework keyword for each action.
             4.  **User Intent Only:** ONLY create steps for what the user explicitly asked for.
 
@@ -594,6 +611,7 @@ class RobotTasks:
             agent=agent,
             output_pydantic=AssemblyOutput,
             guardrail=self._track_guardrail("assembly_output"),  # Fixes format without retry
+            guardrail_max_retries=1,  # each retry is a whole new answer plus crewai's 3 tries to repair it
         )
 
     def repair_code_task(self, agent, robot_code: str, dryrun_errors: str) -> Task:
@@ -645,6 +663,7 @@ class RobotTasks:
             agent=agent,
             output_pydantic=AssemblyOutput,
             guardrail=self._track_guardrail("repair_output"),  # same format-fixer as the main assembler
+            guardrail_max_retries=1,
         )
 
     # NOTE: analyze_popup_strategy_task has been REMOVED

@@ -732,24 +732,24 @@ Adding popup handling steps wastes time and confuses the workflow.
 User query: "search for shoes on Flipkart and get first product name and price"
 
 ✅ CORRECT steps (with specific, spatially-aware element descriptions):
-1. Open Browser → Flipkart
-2. Input Text → search input field in the top header → "shoes"
+1. New Page → Flipkart
+2. Fill Text → search input field in the top header → "shoes"
 3. Press Keys → Enter
 4. Get Text → first item title in the main results list (center content area)
 5. Get Text → price text below the title in the first result item
 
 ❌ WRONG (DO NOT DO THIS):
-1. Open Browser → Flipkart
-2. Click Element → login popup close button  ← USER NEVER MENTIONED THIS!
-3. Click Element → cookie consent accept  ← USER NEVER MENTIONED THIS!
-4. Input Text → search box → "shoes"
+1. New Page → Flipkart
+2. Click → login popup close button  ← USER NEVER MENTIONED THIS!
+3. Click → cookie consent accept  ← USER NEVER MENTIONED THIS!
+4. Fill Text → search box → "shoes"
 5. Get Text → product name ← TOO GENERIC! Need spatial context
 6. ...
 """
 
     SEARCH_OPTIMIZATION_RULES = """
 --- SEARCH OPTIMIZATION RULES ---
-*   DEFAULT for search operations: after `Input Text` into the search box, use `Press Keys` with `Enter` instead of finding and clicking a search button. Most sites trigger search on Enter, and it removes one element to identify.
+*   DEFAULT for search operations: after `Fill Text` into the search box, use `Press Keys` with `Enter` instead of finding and clicking a search button. Most sites trigger search on Enter, and it removes one element to identify.
 *   EXCEPTION: if the user explicitly asks to click a search/submit button, plan that click — the user's explicit instructions always win.
 """
 
@@ -787,7 +787,7 @@ anywhere on the page — so do NOT plan a step to read an error message.
 
 Example — "Click Save without filling anything and verify the Email field
 shows an error":
-1. Click Element → Save button in the customer form
+1. Click → Save button in the customer form
 2. Get Classes → Email input field in the customer form   (no value)
 """
 
