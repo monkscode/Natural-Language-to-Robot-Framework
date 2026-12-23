@@ -547,7 +547,6 @@ def _read_number(text: str) -> float:
     """What the prompt's own number line makes of a page text, as Robot's Evaluate runs it."""
     line = next(ln for ln in _example_lines(PromptComponents.VALIDATION_RULES) if "    Evaluate    " in ln)
     expression = line.split("    Evaluate    ")[1]
-    assert expression.count("$") == 1
     return eval(expression.replace("$product_price", "text"), {"re": re, "text": text})
 
 
@@ -558,33 +557,48 @@ class TestAssemblerValidationExamples:
         ("₹1,299", 1299), ("₹1,299.50", 1299.5), ("-₹50", -50), ("₹-50", -50), ("₹ 1,299", 1299), ("₹\u00a01,299", 1299),
         ("₹1,29,999", 129999), ("$1,299.00", 1299), ("-$1,299.00", -1299), ("45 USD", 45), ("USD 45", 45), ("Rs. 500", 500),
         ("12.5%", 12.5), ("12 items", 12), ("(6)", 6), ("0", 0), ("83.1234", 83.1234), ("₹1,299\nM.R.P.", 1299),
+        ("Rs.500", 500), ("Rs.1,299.00", 1299), ("-Rs.500", -500), ("MRP Rs.1,299/-", 1299), ("-$50", -50),
     ])
     def test_the_number_line_reads_a_number(self, text, number):
         assert _read_number(text) == number
 
     @pytest.mark.parametrize("text", [
-        "", " ", "free", "undefined", "1.299,50", "1,50", "1.299", "€1.299", "1 299,50 €", "1,299,50", "$.50", "\u2212₹50",
-        "₹500 – ₹900", "4.5 out of 5", "Price - ₹500",
+        "", " ", "free", "undefined", "1.299,50", "1,50", "1.299", "€1.299", "1 299,50 €", "1,299,50", "$.50",
+        "₹500 – ₹900", "4.5 out of 5", "Price - ₹500", ".50", "Rs .50", "Rs.1.299", "1,299.500", "Rs.500 Rs.900",
     ])
     def test_the_number_line_stops_where_it_cannot_be_sure(self, text):
-        """An error in the test, never a wrong number: "1.299,50" used to read as 1.2995, and 1.2995 < 9999 passes."""
-        with pytest.raises((AttributeError, ValueError)):
+        """An error that names the text, never a wrong number: "1.299,50" used to read as 1.2995, and 1.2995 < 9999 passes."""
+        with pytest.raises(KeyError) as error:
             _read_number(text)
+        assert error.value.args == (f"not one clear number: {text}",)
+
+    def test_the_number_line_stops_at_a_typographic_minus(self):
+        with pytest.raises(ValueError, match="could not convert string to float: '\u221250'"):
+            _read_number("\u2212₹50")
+
+    def test_the_number_rule_leaves_an_expression_that_picks_the_number_itself(self):
+        """The copied line refuses "4.5 out of 5", so a plan that takes the 4.5 out itself would never pass with it."""
+        said = PromptComponents.VALIDATION_RULES.splitlines()[-1]
+        assert said.startswith("Copy that Evaluate line exactly for a number read with `Get Text`")
+        assert said.endswith("If the step's expression itself picks one number out of a longer text (a split, a regex), "
+                             "keep that expression.")
 
     def test_the_examples_survive_json_robot_and_the_cleanup(self):
         lines = _example_lines(PromptComponents.VALIDATION_RULES)
         assert len(lines) == 4
         assert not any("\\" in ln or '"' in ln for ln in lines)  # nothing to escape in the JSON answer
-        assert all(len(ln.strip().split("    ")) == n for ln, n in zip(lines, (2, 4, 3, 2), strict=True))
+        assert re.findall(r"\$\w*", lines[2].split("=", 1)[1]) == ["$product_price"] * 2  # the sentence below says "twice"
+        assert all(len(ln.strip().split("    ")) == n for ln, n in zip(lines, (2, 5, 3, 2), strict=True))
         code = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
                 "    ${product_price}=    Get Text    id=p\n    ${delivery_text}=    Get Text    id=d\n" + "\n".join(lines))
         out = extract_and_normalize_robot_code(SimpleNamespace(pydantic=SimpleNamespace(code=code)))
         assert "\n".join(lines) in out
 
     def test_a_text_that_must_not_be_there_is_two_lines(self):
+        """Without `collapse_spaces` a must-not "Not available" passes on a page that shows "Not&nbsp;available"."""
         lines = _example_lines(PromptComponents.VALIDATION_RULES)
         assert lines[:2] == ["    Should Not Be Empty    ${delivery_text}",
-                             "    Should Not Contain    ${delivery_text}    undefined    ignore_case=True"]
+                             "    Should Not Contain    ${delivery_text}    undefined    ignore_case=True    collapse_spaces=True"]
 
     def test_one_sentence_says_what_a_get_text_value_is(self):
         said = [ln for ln in PromptComponents.VALIDATION_RULES.splitlines() if ln.startswith("**A `Get Text` step with a 'value'")]

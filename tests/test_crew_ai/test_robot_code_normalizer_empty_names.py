@@ -27,6 +27,8 @@ def _file(*steps: str, row: str = "${xx}", variables: str = "", extra: str = "")
     "Should Not Contain    ${xx}    undefined    ignore_case=True",
     "Should Not Match Regexp    ${xx}    \\\\bundefined\\\\b",
     "Should Not Be Equal    ${xx}    undefined",
+    "Should Not Be Equal    ${xx}    undefined    msg=${x}",
+    "Should Not Be Equal As Strings    undefined    ${xx}",
     "Should Be True    'undefined' not in $xx",
     "Should Be True    len($xx) < 500 and 'a' not in $xx.lower()    msg=${x}",
     "Get Text    ${xx}",
@@ -52,6 +54,8 @@ def test_a_check_of_an_empty_name_loses_its_row(check, row):
     ["${xx}=", "...    Get Text    id=a", "Should Not Contain    ${xx}    undefined"],
     [_READ, "Should Be Equal    ${x}    ${xx}"],                       # the page must show nothing
     [_READ, "Should Be Equal    ${xx}    ${x}"],
+    [_READ, "Should Not Be Equal    ${xx}    ${x}"],                   # the page must show something
+    [_READ, "Should Not Be Equal As Strings    ${x}    ${xx}"],
     [_READ, "Should Be True    $x == $xx"],
     [_READ, "Should Be True    $xx == $x"],
     ["Fill Text    id=a    ${xx}"],                                    # an empty text typed on purpose

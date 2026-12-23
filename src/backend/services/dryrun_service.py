@@ -69,7 +69,7 @@ from src.backend.crew_ai.robot_code_normalizer import (
     rewrite_visibility_checks_to_wait,
     strip_redundant_css_prefix,
 )
-from src.backend.crew_ai.plan_check import plan_misses, summary
+from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
 from src.backend.services.docker_service import (
@@ -99,24 +99,8 @@ _DRYRUN_SECRET_PLACEHOLDER = "nlrf-dryrun-placeholder"
 # Shared code extraction + normalization (main path AND repair path)
 # ---------------------------------------------------------------------------
 
-def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
-    """Extract robot code from a CrewAI task output and apply the full
-    normalization pipeline.
-
-    Refactored verbatim from the inline block that used to live in
-    workflow_service.run_agentic_workflow so both the main generation path and the
-    dryrun repair path normalize identically:
-      Strategy 1 — output.pydantic.code (AssemblyOutput)
-      Strategy 2 — output.json_dict['code']
-      Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
-      a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
-            Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_secret_fills → ensure_browser_timeout.
-
-    `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
-    nothing, so the code comes out exactly as before.
-    """
+def _written_code(task_output) -> str:
+    """The code the model wrote: the first half of `extract_and_normalize_robot_code`, up to its first rewrite."""
     # Strategy 1: Pydantic output (output_pydantic=AssemblyOutput)
     if hasattr(task_output, 'pydantic') and task_output.pydantic:
         robot_code = task_output.pydantic.code
@@ -219,6 +203,29 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
         if robot_code.endswith(pattern):
             robot_code = robot_code[:-len(pattern)].strip()
             logger.info(f"✅ Stripped trailing JSON artifact: {pattern}")
+
+    return robot_code
+
+
+def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
+    """Extract robot code from a CrewAI task output and apply the full
+    normalization pipeline.
+
+    Refactored verbatim from the inline block that used to live in
+    workflow_service.run_agentic_workflow so both the main generation path and the
+    dryrun repair path normalize identically:
+      Strategy 1 — output.pydantic.code (AssemblyOutput)
+      Strategy 2 — output.json_dict['code']
+      Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
+      a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
+            Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → rewrite_select_text_reads →
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_secret_fills → ensure_browser_timeout.
+
+    `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
+    nothing, so the code comes out exactly as before.
+    """
+    robot_code = _written_code(task_output)
 
     # Rewrite `Get Element States … contains visible` to Wait For Elements State:
     # Get Element States waits only 250ms + a 1s assertion retry, the Browser
@@ -635,8 +642,8 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     `plan_steps` (`RunCrewResult.plan_steps`): the steps the test was written from. What they ask for and the test
     lacks (`plan_check.plan_misses`) goes to ONE repair, together with the dryrun's errors if there are any, and inside
     the same MAX_DRYRUN_FIXES budget: the most model calls a generation can cost stay what they were. A test that passed
-    the dryrun is only replaced by one that passes too and lacks less. What is still missing at the end is delivered,
-    with one WARNING.
+    the dryrun is only replaced by one that passes too, lacks less and still holds its every line (`plan_check.only_adds`).
+    What is still missing at the end is delivered, with one WARNING.
 
     `option_cells` (`RunCrewResult.option_cells`, Task 6): every repaired test is checked for them
     right after `insert_change_waits`; a lost one logs a WARNING and the code is never changed.
@@ -693,6 +700,13 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     def _misses_of(text) -> list:
         """What the plan asked for and `text` lacks, read without the framework's own change-wait lines."""
         return plan_misses(remove_change_waits(text) if change_waits else text, plan_steps)
+
+    def _handed(text) -> str:
+        """`text` as the repair LLM gets it: WITHOUT the two change-wait lines (it would edit, copy or "fix" them; only
+        when marks exist: no marks, no pair of ours) and the three row-click guard lines (#222). Typed secrets are
+        `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere (check lines, Variables rows, locators) it sees as is.
+        Only names, never values (#131). `insert_change_waits` and the chain put all of it back on the repaired test."""
+        return restore_secret_placeholders(remove_row_click_guard(remove_change_waits(text) if change_waits else text))
 
     def _result(**fields) -> dict:
         """Every exit carries the counters — the four outcomes are equally
@@ -764,17 +778,8 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                 counters["dryrun_repairs"] += 1
                 _repair_t0 = time.monotonic()
                 try:
-                    # The repair LLM is handed the test WITHOUT the two change-wait
-                    # lines (it would edit, copy or "fix" them); the pair goes back
-                    # below. Only when marks exist: no marks, no pair of ours. The three row-click guard
-                    # lines go always; the chain in extract_and_normalize_robot_code puts them back (#222).
-                    # Typed secrets reach it as `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere
-                    # (check lines, Variables rows, locators) it sees as is. Only names, never values (#131);
-                    # the rewrite in extract_and_normalize_robot_code puts the typing form back.
                     task_output, attempt_usage, attempt_guardrails = repair_robot_code(
-                        run_id,
-                        restore_secret_placeholders(
-                            remove_row_click_guard(remove_change_waits(code) if change_waits else code)),
+                        run_id, _handed(code),
                         "" if last_result["passed"] else last_result["errors"], model_provider, model_name, **missing,
                     )
                     # Count the repair cost as soon as it is known, before
@@ -807,6 +812,13 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     # §8.6 — no-progress short-circuit: re-dryrunning identical code
                     # cannot help; save a container spawn + an LLM call.
                     logger.info("🔬 DRYRUN: repair made no change — stopping early (§8.6)")
+                    break
+                # The finished test is asked first (there the chain has mended what the model copied wrongly), then the
+                # model's own answer: a check it adds can make the chain change a line above (a select's `Get Text`).
+                if good is not None and not (only_adds(_handed(good[0]), _handed(new_code))
+                                             or only_adds(_handed(good[0]), _written_code(task_output))):
+                    logger.info("🔬 Plan check: run_id=%s the repair changed more than what was missing — the test that passed "
+                                "before it is delivered (signal: plan-check-repair-refused)", run_id)
                     break
                 code = new_code
     except Exception as e:

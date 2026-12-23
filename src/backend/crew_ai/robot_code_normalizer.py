@@ -2076,11 +2076,13 @@ def rewrite_check_expressions(robot_code: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _reads_only(step: _Step, name: str) -> bool:
-    """True for a check or a locator keyword whose first argument reads `name` and no other variable."""
+    """True for a check or a locator keyword whose first argument (both sides of a `Should Not Be Equal …`) reads `name`
+    and no other variable."""
     if not step.args or not (step.keyword in _LOCATOR_KEYWORDS or (
             step.keyword.startswith("should ") and not step.keyword.startswith("should be equal"))):
         return False
-    names = [re.split(r"[.\[]", ref, maxsplit=1)[0] for ref in _VARIABLE_REF_RE.findall(step.args[0])]
+    read = " ".join(step.args[:2 if step.keyword.startswith("should not be equal") else 1])
+    names = [re.split(r"[.\[]", ref, maxsplit=1)[0] for ref in _VARIABLE_REF_RE.findall(read)]
     if _squash(step.keyword) in _EXPRESSION_KEYWORDS:
         names += _bare_variable_names(step.args[0])
     return {_canon_variable(ref) for ref in names} == {name}
@@ -2112,7 +2114,8 @@ def drop_empty_names(robot_code: str) -> str:
     (`plan_check.unset_names`) asks the writer for the name it meant. A comment line takes the row's place.
 
     Only when a `Should …` check, or a keyword that takes a locator, reads that name and no other variable as its first
-    argument. Left alone: a name any line may set (an assignment, a loop, a one-line IF), `Should Be Equal …` (the page
+    argument (a `Should Not Be Equal …`: as its first two).
+    Left alone: a name any line may set (an assignment, a loop, a one-line IF), `Should Be Equal …` (the page
     may have to show nothing), a check that compares it with another variable, a name typed, logged or joined only, a name
     another row, a setting, a user keyword or a templated test mentions, and files that catch errors. Idempotent.
     """

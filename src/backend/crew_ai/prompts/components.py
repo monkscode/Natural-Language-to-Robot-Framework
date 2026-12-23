@@ -214,7 +214,7 @@ NEVER use `Should Be True 'X' in "${text}"` - it breaks with newlines!
 
 **A text that must NOT be there** (a condition like `'undefined' not in ${delivery_text}`) is two lines, because an empty text does not contain it either:
 `    Should Not Be Empty    ${delivery_text}`
-`    Should Not Contain    ${delivery_text}    undefined    ignore_case=True`
+`    Should Not Contain    ${delivery_text}    undefined    ignore_case=True    collapse_spaces=True`
 
 **NUMERIC VALIDATION (Prices, Counts, etc.)**
 When you encounter any other step with keyword 'Should Be True' and a 'condition_expression' key:
@@ -226,9 +226,9 @@ When you encounter any other step with keyword 'Should Be True' and a 'condition
 *Input Step:*
 `{"keyword": "Should Be True", "condition_expression": "${float(product_price.replace('₹', '').replace(',', '')) < 9999}"}`
 *Output Code:*
-`    ${price_numeric}=    Evaluate    float(''.join(re.fullmatch('[^0-9−-]*([−-]?)[^0-9 −-]{0,3}(?<![.])([0-9]+(?:(?:,[0-9]{2,3})*,[0-9]{3})?(?:[.][0-9]+)?)(?<![.][0-9]{3})[^0-9]*', $product_price).groups()).replace(',', ''))`
+`    ${price_numeric}=    Evaluate    float(''.join((re.fullmatch('[^0-9−-]*([−-]?)[^0-9 −-]{0,3}(?<![^A-Za-z][.])(?<!^[.])([0-9]+(?:(?:,[0-9]{2,3})*,[0-9]{3})?(?:[.][0-9]+)?)(?<![0-9][.][0-9]{3})[^0-9]*', $product_price) or {}['not one clear number: ' + $product_price]).groups()).replace(',', ''))`
 `    Should Be True    ${price_numeric} < 9999`
-Copy that Evaluate line exactly for every number read with `Get Text`, whatever the currency or unit; change only the two variable names. It reads `₹1,299.50`, `-$50` and `45 USD`, and stops with an error on a text it cannot be sure of (`1.299,50`, an empty one): never catch that error.
+Copy that Evaluate line exactly for a number read with `Get Text`, whatever the currency or unit; change only the two variable names (`$product_price` stands in it twice). It reads `₹1,299.50`, `Rs.500`, `-$50` and `45 USD`, and stops with an error on a text it cannot be sure of (`1.299,50`, an empty one): never catch that error. If the step's expression itself picks one number out of a longer text (a split, a regex), keep that expression.
 """
 
     CONDITIONAL_LOGIC_HANDLING = """

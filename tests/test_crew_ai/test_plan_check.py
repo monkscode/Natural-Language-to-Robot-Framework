@@ -10,7 +10,15 @@ from unittest.mock import patch
 import pytest
 
 from src.backend.crew_ai import plan_check
-from src.backend.crew_ai.plan_check import PlanMiss, dropped_steps, missing_checks, plan_misses, summary, unset_names
+from src.backend.crew_ai.plan_check import (
+    PlanMiss,
+    dropped_steps,
+    missing_checks,
+    only_adds,
+    plan_misses,
+    summary,
+    unset_names,
+)
 
 
 def _file(*steps: str, variables: str = "", extra: str = "", settings: str = "") -> str:
@@ -20,7 +28,7 @@ def _file(*steps: str, variables: str = "", extra: str = "", settings: str = "")
 
 def _step(keyword, value=None, locator=None, **more) -> dict:
     """A plan step as identify_elements hands it on: `found` only on a step that named an element."""
-    return {"keyword": keyword, "step_description": f"{keyword} it", "value": value, "locator": locator,
+    return {"keyword": keyword, "step_description": f"Check: {keyword} it", "value": value, "locator": locator,
             "condition_expression": None, **({"found": True} if locator else {}), **more}
 
 
@@ -236,7 +244,6 @@ def test_a_dropped_check_is_found(steps):
 
 @pytest.mark.parametrize("step", [
     _step("Get Text", "product_price", "id=a"),                       # a name to keep it under
-    _step("Get Text", "price", "id=a"),                               # "Get Text it" asks for no check
     _step("Get Text", None, "id=a"),
     _step("Get Text", "${paragraph_text}", "id=a"),
     _step("Get Selected Options", "label", "id=a"),
@@ -248,6 +255,22 @@ def test_a_dropped_check_is_found(steps):
 ])
 def test_a_step_that_names_no_text_to_check(step):
     assert missing_checks(_file(_READ), [step]) == []
+
+
+@pytest.mark.parametrize("keyword", ["Get Text", "Get Texts", "Get Title", "Get Url", "Get Element Count", "Get Selected Options"])
+@pytest.mark.parametrize("value", ["price", "Product Name", "productName", "precio del primer producto", "₹1,299", "3"])
+def test_a_read_checks_its_value_only_when_the_plan_says_so(keyword, value):
+    """The plan also puts the name of what it reads in `value`: "Get the product name", `Product Name`. A check of those
+    words fails on the right page."""
+    step = _step(keyword, value, "id=a", step_description="Get the product name")
+    assert missing_checks(_file(_READ), [step]) == []
+    asks = {**step, "step_description": "Verify the product name"}
+    assert missing_checks(_file(_READ), [asks]) == [asks]
+
+
+def test_a_should_step_is_a_check_by_its_keyword():
+    named, one_word = (_step("Should Contain", value, step_description="The message") for value in ("Order placed", "message"))
+    assert missing_checks(_file(_READ), [named, one_word]) == [named]
 
 
 def test_a_condition_step_names_what_it_compares():
@@ -296,9 +319,10 @@ def test_a_miss_says_what_to_add_in_the_plans_words():
     misses = plan_misses(_file(_READ, "Log    ${tt}"), plan)
     assert [miss.kind for miss in misses] == ["name without a value", "dropped step", "dropped step", "missing check"]
     assert "${tt}" in misses[0].text
-    assert all(part in misses[1].text for part in ('"Fill Text it"', "Fill Text", "id=pw", "{{PW}}", 'after "New Page it"'))
-    assert "id=go" in misses[2].text and 'after "Fill Text it"' in misses[2].text
-    assert '"Get Text it"' in misses[3].text and "Order placed" in misses[3].text
+    assert all(part in misses[1].text for part in ('"Check: Fill Text it"', "(keyword Fill Text", "id=pw", "{{PW}}",
+                                                        'after "Check: New Page it"'))
+    assert "id=go" in misses[2].text and 'after "Check: Fill Text it"' in misses[2].text
+    assert '"Check: Get Text it"' in misses[3].text and "Order placed" in misses[3].text
 
 
 def test_a_secret_reaches_the_repair_as_its_name_only():
@@ -320,3 +344,58 @@ def test_a_reader_that_fails_costs_nothing(caplog):
 def test_the_summary_for_the_log_holds_kinds_only():
     misses = [PlanMiss("missing check", "says Hunter2"), PlanMiss("missing check", "b"), PlanMiss("dropped step", "c")]
     assert summary(misses) == "2 missing check, 1 dropped step"
+
+
+# ---------------------------------------------------------------------------
+# only_adds
+# ---------------------------------------------------------------------------
+
+_STEPS = ["Wait For Elements State    id=z    visible", "Click    id=buy", _READ, "Click    id=buy"]
+_PASSED = _file(*_STEPS, variables="${loc}    id=a\n")
+
+
+@pytest.mark.parametrize("old, new", [
+    ("", ""),
+    ("    Click    id=buy\n    ${t}", "    Click    id=buy\n    Fill Text    id=q    a\n    ${t}"),
+    (_READ + "\n", _READ + "\n    Should Contain    ${t}    Order placed\n"),
+    ("${loc}    id=a\n", "${loc}    id=a\n${want}    Order placed\n"),
+    ("Library    Browser\n", "Library    String\nLibrary    Browser\nLibrary    Collections\n"),
+    ("id=z    visible", "id=z  visible    # it shows"),
+    ("${loc}    id=a\n", "\n# the message\n${loc}\tid=a\n"),
+    ("\n", "\r\n"),
+])
+def test_a_repair_that_only_adds(old, new):
+    assert only_adds(_PASSED, _PASSED.replace(old, new))
+
+
+@pytest.mark.parametrize("old, new", [
+    ("${loc}    id=a", "${loc}    id=b"),
+    ("Get Text    id=a", "Get Text    id=b"),
+    ("    Wait For Elements State    id=z    visible\n", ""),
+    ("    Wait For Elements State", "    # Wait For Elements State"),
+    ("id=z    visible", "id=z    visible    timeout=1s"),
+    ("    Click    id=buy\n    ${t}", "    ${t}"),                                         # one of two equal lines
+    (_READ + "\n    Click    id=buy", "Click    id=buy\n    " + _READ),                    # the order
+    ("    Wait For", "    IF    1 == 2\n        Wait For"),
+    ("Library    Browser", "Library    Browser    timeout=1s"),
+])
+def test_a_repair_that_changes_a_line(old, new):
+    changed = _PASSED.replace(old, new) + "    Should Contain    ${t}    Order placed\n"
+    assert changed.count(old) < _PASSED.count(old) or old in new
+    assert not only_adds(_PASSED, changed)
+
+
+@pytest.mark.parametrize("line, repaired, taken", [
+    ("Should Contain    ${tt}    Order placed", "Should Contain    ${t}    Order placed", True),
+    ("Should Contain    ${tt}[0]    Order placed", "Should Contain    ${t}[0]    Order placed", True),
+    ("Should Be True    'a' in $tt and $TT != ''", "Should Be True    'a' in $t and $t != ''", True),
+    ("Should Contain    ${tt}    Order placed", "Should Contain    ${t}    Order", False),
+    ("Should Contain    ${tt}    Order placed", "Log    ${t}", False),
+    ("Should Contain    ${tt}    Order placed", "", False),
+    ("Should Contain    ${tt}    ${t}", "Should Contain    ${t}    ${loc}", False),                 # the other name of the line
+])
+def test_a_name_nothing_sets_may_change_and_no_more(line, repaired, taken):
+    before = _file(_READ, line, variables="${loc}    id=a\n")
+    assert only_adds(before, _file(_READ, repaired, variables="${loc}    id=a\n")) is taken
+    assert only_adds(before, before.replace("${loc}    id=a\n", "${loc}    id=a\n${tt}    Order placed\n"))  # it got its value
+    assert not only_adds(before, _file(_READ.replace("id=a", "id=b"), repaired, variables="${loc}    id=a\n"))  # `t` is no `tt`

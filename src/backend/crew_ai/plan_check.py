@@ -6,7 +6,7 @@ last one shows only when the test runs. Three questions, each answered from the 
   - dropped_steps: does the test use the locator of every element that was found?
   - missing_checks: does every value the plan wants checked stand in a check line, its variables resolved?
 Silence means "nothing to say", never "the test is right": what this module cannot read is no finding, because a finding
-costs a model call, and a check nobody asked for breaks a right test.
+costs a model call, and a check nobody asked for breaks a right test. `only_adds` judges the repair a finding led to.
 
 The test is read with the pass checker's reader (`pass_quality._parse`): this module judges, it never edits. A row
 without a value counts as set here; `robot_code_normalizer.drop_empty_names` takes away the one a check would read.
@@ -236,8 +236,9 @@ def _wanted_words(step: dict) -> set[str]:
     if step.get("condition_expression"):
         return _compared_words(str(step["condition_expression"]))
     value = _SELECT_PREFIX_RE.sub("", str(step.get("value") or "").strip(), count=1)
-    if _NO_TEXT_RE.fullmatch(value) or (  # "Get the price of the first book", value `price`
-            re.fullmatch(r"[a-z]+", value) and not _VERIFY_Q.search(str(step.get("step_description")))):
+    # A read whose description asks for no check names what it reads: "Get the product name", value `Product Name`.
+    names_only = keyword in _TEXT_STEPS or re.fullmatch(r"[a-z]+", value)
+    if _NO_TEXT_RE.fullmatch(value) or (names_only and not _VERIFY_Q.search(str(step.get("step_description")))):
         return set()
     return _words(value)
 
@@ -295,7 +296,8 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     that only describes the text ("today's date"), or one written another way, from being asked for: there a check
     stands. So a check with a wrong text is not seen here; it fails when the test runs. A visibility step is a miss when
     no line checks a state of its element, counted the same way. Left out: steps on an element that was not found, values
-    that name what to read (`product_price`, `label`), and files with their own keywords (the check may sit in there).
+    that name what to read (`product_price`, `label`; any value of a read whose description has no verify word, so a plan
+    in another language too), and files with their own keywords (the check may sit in there).
     """
     if _OWN_KEYWORDS_RE.search(robot_code):
         return []
@@ -361,3 +363,29 @@ def plan_misses(robot_code: str, steps) -> list[PlanMiss]:
 def summary(misses: list[PlanMiss]) -> str:
     """`2 missing check, 1 dropped step`: what a log line may say about them."""
     return ", ".join(f"{count} {kind}" for kind, count in Counter(miss.kind for miss in misses).items())
+
+
+# ---------------------------------------------------------------------------
+# The repair: it adds what was missing and changes nothing else
+# ---------------------------------------------------------------------------
+
+_ANY_NAME_RE = re.compile(r"([$@&]\{[^{}]+\}|\$[A-Za-z_]\w*)")
+
+
+def only_adds(before: str, after: str) -> bool:
+    """True when every line of `before` stands in `after`, in the same order.
+
+    One thing may change: a name nothing sets, where it stands; the rest of its line may not. The spaces between cells,
+    comments and blank lines do not count. The indent does: a line put into an IF may never run.
+    """
+    def lines(code: str) -> list[str]:
+        return [raw[:len(raw) - len(raw.lstrip())] + "    ".join(cells) for raw in code.splitlines() if (cells := _cells(raw))]
+
+    unset = {_base_name(name.lstrip("$@&{")) for name in unset_names(before)}
+    left = iter(lines(after))
+    for line in lines(before):
+        form = "".join(".+" if at % 2 and _base_name(part.lstrip("$@&{")) in unset else re.escape(part)
+                       for at, part in enumerate(_ANY_NAME_RE.split(line)))
+        if not any(re.fullmatch(form, other) for other in left):
+            return False
+    return True
