@@ -37,6 +37,8 @@ _BODIES = {
     "a typed value read back": _PAGE + "    Fill Text    id=q    Two\n    ${v}=    Get Attribute    id=q    value\n"
         "    Should Be Equal    ${v}    Two\n    Select Options By    id=s    label    Red\n    ${s}=    Get Text    id=s\n"
         "    Should Contain    ${s}    Red\n",
+    "a typed value beside a text of two words": _READ + "    Should Contain    ${x}    Order placed\n    Fill Text    id=q    Two\n"
+        "    ${v}=    Get Attribute    id=q    value\n    Should Be Equal    ${v}    Two\n",
 }
 
 

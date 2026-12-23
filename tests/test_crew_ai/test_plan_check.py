@@ -1,0 +1,322 @@
+"""Tests for src.backend.crew_ai.plan_check: does the written test hold what the plan asked for?
+
+Every rule in both directions. A finding costs a model call and can break a right test, so the right tests below matter
+as much as the broken ones. Measured 2026-12-23 on 2,428 stored bench runs: no right test is flagged.
+"""
+
+import logging
+from unittest.mock import patch
+
+import pytest
+
+from src.backend.crew_ai import plan_check
+from src.backend.crew_ai.plan_check import PlanMiss, dropped_steps, missing_checks, plan_misses, summary, unset_names
+
+
+def _file(*steps: str, variables: str = "", extra: str = "", settings: str = "") -> str:
+    return (f"*** Settings ***\nLibrary    Browser\n{settings}\n*** Variables ***\n${{url}}    https://x.test\n{variables}\n"
+            "*** Test Cases ***\nT\n    New Page    ${url}\n" + "".join(f"    {step}\n" for step in steps) + extra)
+
+
+def _step(keyword, value=None, locator=None, **more) -> dict:
+    """A plan step as identify_elements hands it on: `found` only on a step that named an element."""
+    return {"keyword": keyword, "step_description": f"{keyword} it", "value": value, "locator": locator,
+            "condition_expression": None, **({"found": True} if locator else {}), **more}
+
+
+# ---------------------------------------------------------------------------
+# unset_names
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("steps", [
+    ["${x}=    Get Text    id=a", "Log    ${x}"],
+    ["${x} =    Get Text    id=a", "Should Be True    len($x) > 0 and $X != ''"],
+    ["@{rows}=    Get Elements    tr", "FOR    ${i}    ${row}    IN ENUMERATE    @{rows}", "    Log    ${i} ${row}", "END",
+     "Log    ${rows}[0] ${rows[1]}"],
+    ["${el}=    Get Element    id=a", "Log    ${el.name} ${el.name.upper()} ${el['k']}"],
+    ["&{d}=    Create Dictionary    a=1", "Log    ${d.a} &{d} ${d}[a]"],
+    ["Set Test Variable    ${x}    1", "Set Suite Variable    $y    2", "Set Global Variable    \\${z}    3", "Log    ${x}${y}${z}"],
+    ["Run Keyword If    1 == 1    Set Test Variable    ${x}    1", "Log    ${x}"],
+    ["VAR    ${x}    1", "Log    ${x}"],
+    ["TRY", "    Click    id=a", "EXCEPT    AS    ${err}", "    Log    ${err}", "END"],
+    ["IF    1 == 1    ${x}=    Set Variable    1    ELSE    ${x}=    Set Variable    2", "Log    ${x}"],
+    ["IF    1 == 1    ${x}    Set Variable    1", "Log    ${x}"],
+    ["${a}    ${b}=    Run Keyword And Ignore Error    Click    id=a", "Log    ${a} ${b}[1]"],
+    ["${My Long_Name}=    Get Text    id=a", "Log    ${my_longname}"],
+    ["Log    ${EMPTY}${SPACE}${SPACE * 3}${5}${1.5}${-1}${/}${:}${\\n}${None}${True}${CURDIR}${TEST NAME}${OUTPUT_DIR}"],
+    ["Log    %{HOME} %{NLRF_SECRET_PW}", "Log    \\${not_a_name} costs $5", "Log    ${{ 1 + 1 }}"],
+    ["Should Be True    '$x' != 'a'"],                                 # a `$x` inside a Python string is text
+    ["FOR    ${n}    IN RANGE    3", "    ${last}=    Set Variable    ${n}", "END", "Log    ${last}"],
+    ["[Setup]    Set Test Variable    ${user}    a", "Log    ${user}"],
+    ["[Teardown]    Log    ${url}"],
+])
+def test_a_name_with_a_value_is_no_finding(steps):
+    assert unset_names(_file(*steps)) == []
+
+
+def test_names_a_user_keyword_gets_are_set():
+    own = ("\n*** Keywords ***\nBuy ${amount} of ${what:\\w+}\n    [Arguments]    ${loc}    ${wait}=${url}    @{rest}\n"
+           "    Log    ${amount} ${what} ${loc} ${wait} ${rest}\n    [Return]    ${loc}\n")
+    assert unset_names(_file("Buy 2 of shoes    id=a", extra=own)) == []
+    assert unset_names(_file("Buy 2 of shoes    id=a", extra=own.replace("Log    ${amount}", "Log    ${amonut}"))) == ["${amonut}"]
+
+
+@pytest.mark.parametrize("steps, names", [
+    (["${price}=    Get Text    id=a", "Should Contain    ${prcie}    5"], ["${prcie}"]),
+    (["${price}=    Get Text    id=a", "Should Be True    'a' in $prcie and $prcie != ''"], ["$prcie"]),
+    (["Click    ${login_btn}", "Click    ${login_btn}", "Log    a ${other} b"], ["${login_btn}", "${other}"]),
+    (["IF    ${fonud}", "    Click    id=a", "END"], ["${fonud}"]),
+    (["${x}=    Get Text    id=a", "[Teardown]    Log    ${y}"], ["${y}"]),
+])
+def test_a_name_nothing_sets_is_found(steps, names):
+    assert unset_names(_file(*steps)) == names
+
+
+def test_a_name_set_in_another_test_is_not_set_here():
+    code = _file("${x}=    Get Text    id=a", extra="U\n    Log    ${x}\n")
+    assert unset_names(code) == ["${x}"]
+
+
+@pytest.mark.parametrize("setting", ["Resource    common.resource", "Variables    data.py"])
+def test_a_file_that_imports_names_is_not_judged(setting):
+    assert unset_names(_file("Log    ${from_there}", settings=setting + "\n")) == []
+
+
+# ---------------------------------------------------------------------------
+# dropped_steps
+# ---------------------------------------------------------------------------
+
+_CLICK = _step("Click", locator='css=button[data-id="go"]')
+
+
+@pytest.mark.parametrize("steps, variables", [
+    (['Click    css=button[data-id="go"]'], ""),
+    (["Click    button[data-id='go']"], ""),                          # other quotes, no prefix
+    (["Click    ${b}"], '${b}    css=button[data-id="go"]\n'),
+    (["Click    ${b}"], '${tag}    button\n${b}    css=${tag}[data-id="go"]\n'),
+    (['Click    id=form >> css=button[data-id="go"]'], ""),           # in a chain
+    (['Click    iframe#shop >>> button[data-id="go"]'], ""),          # behind a frame
+    (['Click With Options    button[data-id="go"]    clickCount=2'], ""),
+    (['Run Keyword If    1 == 1    Click    button[data-id="go"]'], ""),
+    (['IF    1 == 1    Click    button[data-id="go"]'], ""),
+    (['Wait Until Keyword Succeeds    3x    1s    Click    button[data-id="go"]'], ""),
+    (["Click    text=Go"], ""),                                       # another locator for the same click: the click is there
+])
+def test_a_step_the_test_takes_is_no_finding(steps, variables):
+    assert dropped_steps(_file(*steps, variables=variables), [_CLICK]) == []
+
+
+@pytest.mark.parametrize("steps, variables", [
+    ([], ""),
+    ([], '${b}    css=button[data-id="go"]\n'),                       # declared, never used
+    (['Wait For Elements State    button[data-id="go"]    visible'], ""),  # looked at, not clicked
+    (['${t}=    Get Text    button[data-id="go"]'], ""),
+])
+def test_a_dropped_step_is_found(steps, variables):
+    assert dropped_steps(_file(*steps, variables=variables), [_CLICK]) == [_CLICK]
+
+
+def test_two_steps_on_one_element_need_that_element_once():
+    """Shortest right tests differ from the plan's step count (a click that also focuses); the element is what counts."""
+    plan = [_step("Click", locator="id=q"), _step("Fill Text", "Red", "id=q")]
+    assert dropped_steps(_file("Fill Text    id=q    Red"), plan) == []
+    assert dropped_steps(_file("Click    id=q"), plan) == []          # stated limit: the typed value is not judged
+
+
+def test_reading_an_element_the_test_types_into():
+    plan = [_step("Fill Text", "Red", "id=q"), _step("Get Text", None, "id=q")]
+    assert dropped_steps(_file("${t}=    Get Text    id=q"), plan) == [plan[0]]
+    assert dropped_steps(_file("Fill Text    id=q    Red"), plan) == [plan[1]]
+
+
+@pytest.mark.parametrize("written", ["id=q", "\\#q", "css=#q", "[id='q']", "xpath=//input[@id='q']", "input#q"])
+def test_the_spellings_of_an_id_are_one_element(written):
+    assert dropped_steps(_file(f"Click    {written}"), [_step("Click", locator="id=q")]) == []
+
+
+def test_an_id_is_not_found_inside_a_longer_one():
+    plan = [_step("Click", locator="id=q"), _step("Click", locator="id=q-2")]
+    assert dropped_steps(_file("Click    id=q-2"), plan) == [plan[0]]
+
+
+@pytest.mark.parametrize("plan, step", [
+    (_step("Fill Text", "{{PW}}", "id=pw"), "Fill Secret    id=pw    %NLRF_SECRET_PW"),
+    (_step("Press Keys", "Enter", "id=q"), "Press Keys    id=q    Enter"),
+    (_step("Press Key", "Enter", "id=q"), "Keyboard Key    press    Enter"),
+    (_step("Select Options By", "Red", "id=color-ts", select_id="color"), "Select Options By    id=color    label    Red"),
+    (_step("Get Element Count", "20", "li"), "@{rows}=    Get Elements    li"),
+    (_step("Click", locator="id=gone", found=False), "Log    a"),     # not found: the locator is no locator
+    (_step("Should Contain", "a", "id=a"), "Log    a"),               # the third rule's business
+])
+def test_other_ways_to_take_the_step(plan, step):
+    assert dropped_steps(_file(step), [plan]) == []
+
+
+@pytest.mark.parametrize("plan, steps", [
+    (_step("Select Options By", "label    Blue", "css=#color-ts-control", select_id="color"),
+     ["Evaluate JavaScript    id=color    (el) => { const opt = Array.from(el.options).find(o => o.text.trim() === 'Blue'); "
+      "if (opt && el.tomselect) el.tomselect.setValue(opt.value); }"]),
+    (_step("Select Options By", "label    Blue", "xpath=//label[normalize-space()='Zone']/following::div[1]", select_id=None),
+     ["Evaluate JavaScript    ${zone}    (el) => { const sel = el.closest('.ts-wrapper'); }"]),
+    (_step("Select Options By", "ConfigAM", "iframe[id=\"main\"] >>> [role='button']"),
+     ["Click    iframe[id=\"main\"] >>> [role='button']", "Click    iframe[id=\"main\"] >>> text=ConfigAM"]),
+    (_step("Fill Text", "2026-07-01", "id=from"),
+     ["Evaluate JavaScript    id=from    (el) => { const fp = el._flatpickr; if (fp) fp.setDate('2026-07-01', true); }"]),
+    (_step("Click", None, "input[type=\"file\"]"), ["Upload File By Selector    input[type=\"file\"]    ${CURDIR}${/}a.csv"]),
+    (_step("Click", None, "id=agree"), ["Check Checkbox    id=agree    force=True"]),
+    (_step("Fill Text", "SAVE10", "id=code", condition_type="IF", condition_value="${total} > 100"),
+     ["${total}=    Get Text    id=t", "Run Keyword If    ${total} > 100    Fill Text    id=code    SAVE10"]),
+    (_step("Get Text", "September 2026", "id=month", loop_type="UNTIL"),
+     ["FOR    ${attempt}    IN RANGE    50", "    ${m}=    Get Text    id=month",
+      "    ${reached}=    Run Keyword And Return Status    Should Contain    ${m}    September 2026    ignore_case=True",
+      "    IF    ${reached}    BREAK", "END", "Should Contain    ${m}    September 2026    ignore_case=True"]),
+    (_step("Get Classes", "invalid", "id=email"), ["Get Classes    id=email    contains    is-invalid"]),
+    (_step("Get Text", None, "ol > li", element_type="collection"),
+     ["@{rows}=    Get Elements    ol > li", "FOR    ${row}    IN    @{rows}", "    ${t}=    Get Text    ${row}", "END"]),
+    (_step("Click", locator="xpath=//a[1]"), ["Click    //a[1]"]),
+])
+def test_the_templates_of_the_writers_prompt_hold_their_step(plan, steps):
+    zone = "${zone}    xpath=//label[normalize-space()='Zone']/following::div[1]\n"
+    assert plan_misses(_file(*steps, variables=zone), [plan]) == []
+
+
+def test_a_selector_prefix_holds_the_frame_part():
+    plan = [_step("Click", locator="iframe#pay >>> id=go")]
+    assert dropped_steps(_file("Set Selector Prefix    iframe#pay >>>", "Click    id=go"), plan) == []
+
+
+def test_a_step_in_the_files_own_keyword_is_taken():
+    own = "\n*** Keywords ***\nPrice\n    [Arguments]    ${loc}\n    ${t}=    Get Text    ${loc}\n    RETURN    ${t}\n"
+    assert dropped_steps(_file("${p}=    Price    id=p", extra=own), [_step("Get Text", None, "id=p")]) == []
+
+
+# ---------------------------------------------------------------------------
+# missing_checks
+# ---------------------------------------------------------------------------
+
+_READ = "${t}=    Get Text    id=a"
+
+
+@pytest.mark.parametrize("value, steps", [
+    ("Order placed", [_READ, "Should Contain    ${t}    Order placed"]),
+    ("Order placed", [_READ, "Should Match Regexp    ${t}    (?i)(?<![0-9a-z_])Order[^\\\\S\\\\r\\\\n]+placed(?![0-9a-z_])"]),
+    ("Order placed", ["Get Text    id=a    *=    Order placed"]),
+    ("Order placed", ["Wait For Elements State    id=a >> text=Order placed    visible"]),
+    ("Order placed", [_READ, "${want}=    Set Variable    Order placed", "Should Be Equal    ${t}    ${want}"]),
+    ("Order placed", [_READ, "Run Keyword If    'Order placed' not in $t    Fail    wrong text"]),
+    ("Order placed", [_READ, "IF    'Order placed' not in $t", "    Fail    wrong text", "END"]),
+    ("Order placed", [_READ, "Should Contain    ${t}    ${WANT}"]),
+    ("Red Blue", [_READ, "FOR    ${w}    IN    Red    Blue", "    Should Contain    ${t}    ${w}", "END"]),
+    ("Red Blue", [_READ, "@{all}=    Create List    Red    Blue", "FOR    ${w}    IN    @{all}",
+                  "    Should Contain    ${t}    ${w}", "END"]),
+    ("₹1,299.00", [_READ, "${n}=    Evaluate    float($t.replace(',', '').strip('₹'))", "Should Be True    $n == 1299"]),
+    ("$29.99", [_READ, "Should Match Regexp    ${t}    \\\\$29[.]99"]),
+    ("20 items", [_READ, "Should Match Regexp    ${t}    ^\\\\d+ items$"]),   # written another way: a check stands
+    ("contains today's date", [_READ, "${ok}=    Evaluate    bool($t)", "Should Be True    ${ok}"]),
+    ("{{USER}}", [_READ, "Should Contain    ${t}    %{NLRF_SECRET_USER}"]),
+])
+def test_a_check_that_stands_is_no_finding(value, steps):
+    code = _file(*steps, variables="${WANT}    Order placed\n")
+    assert missing_checks(code, [_step("Get Text", value, "id=a")]) == []
+
+
+@pytest.mark.parametrize("steps", [
+    [_READ],
+    [_READ, "Log    Order placed"],
+    [_READ, "Should Not Be Empty    ${t}"],
+    [_READ, "Run Keyword And Ignore Error    Should Contain    ${t}    Order placed"],
+    [_READ, "${ok}=    Run Keyword And Return Status    Should Contain    ${t}    Order placed", "Log    ${ok}"],
+    [_READ, "${s}=    Get Text    id=b", "Should Contain    ${s}    Something else"],   # a check of another element
+    [_READ, "IF    'Order placed' in $t", "    Log    fine", "END"],
+])
+def test_a_dropped_check_is_found(steps):
+    plan = [_step("Get Text", "Order placed", "id=a")]
+    assert missing_checks(_file(*steps), plan) == plan
+
+
+@pytest.mark.parametrize("step", [
+    _step("Get Text", "product_price", "id=a"),                       # a name to keep it under
+    _step("Get Text", "price", "id=a"),                               # "Get Text it" asks for no check
+    _step("Get Text", None, "id=a"),
+    _step("Get Text", "${paragraph_text}", "id=a"),
+    _step("Get Selected Options", "label", "id=a"),
+    _step("Get Attribute", "title", "id=a"),
+    _step("Fill Text", "Order placed", "id=a"),
+    _step("Get Text", "Order placed", "id=a", found=False),           # not found: withheld, the page says so already
+    _step("Should Be True", None, condition_expression="len($t) > 0"),
+    _step("Should Be True", None, condition_expression="contains an arrival date"),
+])
+def test_a_step_that_names_no_text_to_check(step):
+    assert missing_checks(_file(_READ), [step]) == []
+
+
+def test_a_condition_step_names_what_it_compares():
+    plan = [_step("Get Text", None, "id=a"), _step("Should Be True", condition_expression="'undefined' not in ${t} and float(${t}) < 500")]
+    assert missing_checks(_file(_READ), plan) == [plan[1]]
+    assert missing_checks(_file(_READ, "Should Be True    float($t) < 500 and 'undefined' not in $t"), plan) == []
+    assert missing_checks(_file(_READ, "Should Not Contain    ${t}    undefined", "Should Be True    float($t) < 500"), plan) == []
+
+
+def test_a_selected_option_is_checked_without_its_kind():
+    plan = [_step("Get Selected Options", "label=Dark Red", "id=a")]
+    assert missing_checks(_file("Get Selected Options    id=a    label    ==    Dark Red"), plan) == []
+    assert missing_checks(_file("${o}=    Get Selected Options    id=a    label"), plan) == plan
+
+
+def test_a_visibility_step_needs_a_check_of_that_element():
+    plan = [_step("Wait For Elements State", "visible", "id=a")]
+    assert missing_checks(_file("Wait For Elements State    id=a    visible    timeout=10s"), plan) == []
+    assert missing_checks(_file(_READ, "Should Contain    ${t}    Hello"), plan) == []   # its text was checked: it is there
+    assert missing_checks(_file("Click    id=a"), plan) == plan
+
+
+def test_the_second_check_of_an_element_may_be_the_missing_one():
+    plan = [_step("Get Text", "Red", "id=a"), _step("Get Text", "Blue", "id=a")]
+    assert missing_checks(_file(_READ, "Should Contain    ${t}    Red"), plan) == [plan[1]]
+
+
+def test_a_plan_that_branches_is_checked_by_its_branch():
+    plan = [_step("Get Text", None, "id=a"),
+            _step("Should Contain", "Sold out", condition_type="IF", condition_value="Sold out")]
+    assert missing_checks(_file(_READ, "IF    'Sold out' in $t", "    Click    id=b", "END"), plan) == []
+
+
+def test_a_file_with_its_own_keywords_is_not_judged():
+    own = "\n*** Keywords ***\nVerify Order\n    Get Text    id=a    ==    Order placed\n"
+    assert missing_checks(_file("Verify Order", extra=own), [_step("Get Text", "Order placed", "id=a")]) == []
+
+
+# ---------------------------------------------------------------------------
+# plan_misses, summary
+# ---------------------------------------------------------------------------
+
+def test_a_miss_says_what_to_add_in_the_plans_words():
+    plan = [_step("New Page", "https://x.test"), _step("Fill Text", "{{PW}}", "id=pw"), _step("Click", locator="id=go"),
+            _step("Get Text", "Order placed", "id=a")]
+    misses = plan_misses(_file(_READ, "Log    ${tt}"), plan)
+    assert [miss.kind for miss in misses] == ["name without a value", "dropped step", "dropped step", "missing check"]
+    assert "${tt}" in misses[0].text
+    assert all(part in misses[1].text for part in ('"Fill Text it"', "Fill Text", "id=pw", "{{PW}}", 'after "New Page it"'))
+    assert "id=go" in misses[2].text and 'after "Fill Text it"' in misses[2].text
+    assert '"Get Text it"' in misses[3].text and "Order placed" in misses[3].text
+
+
+def test_a_secret_reaches_the_repair_as_its_name_only():
+    miss = plan_misses(_file(_READ), [_step("Get Text", "Hello %{NLRF_SECRET_USER}", "id=a")])[0]
+    assert "Hello {{USER}}" in miss.text and "NLRF_SECRET" not in miss.text
+
+
+@pytest.mark.parametrize("code, steps", [("", [_CLICK]), ("  \n", [_CLICK]), (None, [_CLICK]), (_file(), []), (_file(), None)])
+def test_nothing_to_compare_is_no_finding(code, steps):
+    assert plan_misses(code, steps) == []
+
+
+def test_a_reader_that_fails_costs_nothing(caplog):
+    with patch.object(plan_check, "_parse", side_effect=RuntimeError("boom")), caplog.at_level(logging.WARNING):
+        assert plan_misses(_file(), [_CLICK]) == []
+    assert "(signal: plan-check-failed)" in caplog.text
+
+
+def test_the_summary_for_the_log_holds_kinds_only():
+    misses = [PlanMiss("missing check", "says Hunter2"), PlanMiss("missing check", "b"), PlanMiss("dropped step", "c")]
+    assert summary(misses) == "2 missing check, 1 dropped step"

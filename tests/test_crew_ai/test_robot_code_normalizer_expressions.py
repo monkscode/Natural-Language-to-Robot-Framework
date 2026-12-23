@@ -54,6 +54,8 @@ def _chain(code: str) -> str:
     (r"Should Not Match Regexp    ${x}    \$\d+\.\d{2}    msg=a\.b", r"Should Not Match Regexp    ${x}    \\$\\d+\\.\\d{2}    msg=a\.b"),
     (r"${m}=    Get Regexp Matches    ${x}    (?i)\b\d{1,2}\s+Jan\b", r"${m}=    Get Regexp Matches    ${x}    (?i)\\b\\d{1,2}\\s+Jan\\b"),
     (r"Get Text    id=a    matches    \d+ items", r"Get Text    id=a    matches    \\d+ items"),
+    # the whole-word rule's space class in an answer that halved it: `[^S…]` would let "Order not placed" through
+    (r"Should Match Regexp    ${x}    Order[^\S\r\n]+placed", r"Should Match Regexp    ${x}    Order[^\\S\r\n]+placed"),
     (r"${d}=    Evaluate    bool(re.search(r'\d', $x))    modules=re", r"${d}=    Evaluate    bool(re.search(r'\\d', $x))    modules=re"),
     (r"Should Be True    any(re.search(p, $x) for p in ['\d+\.\d', 'a\.b'])",  # a pattern is known by its `\d`
      r"Should Be True    (lambda x, re: any(re.search(p, x) for p in ['\\d+\\.\\d', 'a\.b']))($x, re)"),

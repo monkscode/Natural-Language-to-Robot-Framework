@@ -806,7 +806,7 @@ class TestExtractAndNormalize:
         second = ds.extract_and_normalize_robot_code(self._task_output(pydantic=first))
         assert "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n" in first
         assert "    Should Contain    ${selected_option}    Option 2    ignore_case=True\n" in first
-        assert ("    Should Match Regexp    ${heading}    (?i)(?<![0-9a-z_])Dropdown List(?![0-9a-z_])    "
+        assert ("    Should Match Regexp    ${heading}    (?i)(?<![0-9a-z_])Dropdown[^\\\\S\\\\r\\\\n]+List(?![0-9a-z_])    "
                 "msg='${heading}' does not contain 'Dropdown List' (whole words, any letter case)    "
                 "values=False\n") in first
         assert "Should Contain    ${heading}" not in first
@@ -1323,6 +1323,130 @@ class TestRepairLlmIsHandedTheTestWithoutTheRowClickGuard:
         assert out["code"].count("Should Be True    $nlrf_row_clicked") == 1
         assert mock_rc.dryrun.call_args_list[1].args[1] == out["code"]
         assert out["dryrun_status"] == "passed"
+
+
+class TestWhatThePlanAskedForIsAskedOnce:
+    """The plan check in the gate: one repair for what the test lacks, inside the same budget, never a worse test."""
+
+    _FAIL = {"passed": False, "errors": "bad kw", "exit_code": 1}
+    _PASS = {"passed": True, "errors": "", "exit_code": 0}
+    _PLAN = ({"keyword": "Click", "step_description": "Buy it", "value": None, "locator": "id=buy", "found": True},
+             {"keyword": "Get Text", "step_description": "Check the message", "value": "Hunter2 placed",
+              "locator": "id=msg", "found": True})
+    _CLICK = "    Click    id=buy\n"
+    _READ = "    ${m}=    Get Text    id=msg\n"
+    _CHECK = "    Should Contain    ${m}    Hunter2 placed\n"
+    _NO_CHECK = _CW_HEAD.split("    Click")[0] + _CLICK + _READ
+    _FULL = _NO_CHECK + _CHECK
+
+    def _gate(self, code, repaired, dryruns, max_fixes=2, queue=None, enabled=True, **kwargs):
+        settings = MagicMock(DRYRUN_ENABLED=enabled, MAX_DRYRUN_FIXES=max_fixes, DRYRUN_TIMEOUT=120)
+        with patch.object(ds, "settings", settings), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code",
+                          return_value=(MagicMock(), {"llm_calls": 1, "cost": 0.001}, {})) as repair, \
+             patch.object(ds, "extract_and_normalize_robot_code", side_effect=repaired):
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = dryruns
+            kwargs.setdefault("plan_steps", self._PLAN)
+            out = ds.validate_and_repair("rid", code, "gemini", "m", queue, **kwargs)
+        assert mock_rc.dryrun.call_count == out["dryrun_attempts"]
+        return out, repair
+
+    def test_a_test_that_holds_the_plan_costs_no_repair(self):
+        out, repair = self._gate(self._FULL, [], [self._PASS])
+        assert (out["dryrun_status"], out["code"], out["dryrun_repairs"]) == ("passed", self._FULL, 0)
+        repair.assert_not_called()
+
+    def test_a_missing_check_goes_to_one_repair_and_counts_as_one(self, caplog):
+        from queue import Queue
+        queue = Queue()
+        with caplog.at_level(logging.INFO):
+            out, repair = self._gate(self._NO_CHECK, [self._FULL], [self._PASS, self._PASS], queue=queue)
+        assert (out["dryrun_status"], out["code"], out["dryrun_repairs"]) == ("passed", self._FULL, 1)
+        assert repair.call_args.args[1:3] == (self._NO_CHECK, "")
+        (asked,) = repair.call_args.kwargs["missing"]
+        assert "Check the message" in asked and "Hunter2 placed" in asked
+        events = [queue.get_nowait()["message"] for _ in range(queue.qsize())]
+        assert events.count("🔧 Fixing test code...") == 1  # the bench counts repairs by this line
+        assert "(signal: plan-check-repair)" in caplog.text and "plan-check-unresolved" not in caplog.text
+        assert "Hunter2" not in "".join(record.getMessage() for record in caplog.records)
+
+    def test_the_first_repair_of_a_failed_dryrun_asks_for_both(self):
+        broken = self._NO_CHECK.replace("Click", "Cilck")
+        out, repair = self._gate(broken, [self._FULL], [self._FAIL, self._PASS])
+        assert (out["dryrun_status"], out["code"], out["dryrun_repairs"]) == ("passed", self._FULL, 1)
+        assert repair.call_args.args[2] == "bad kw"
+        assert len(repair.call_args.kwargs["missing"]) == 1  # the check; `Cilck    id=buy` is the dryrun's to name
+
+    def test_the_plan_is_asked_for_once_only(self, caplog):
+        """The repair that fixed the dryrun was already asked: what it left out is delivered as before, with a log line."""
+        with caplog.at_level(logging.WARNING):
+            out, repair = self._gate(self._NO_CHECK.replace("Get Text", "Gte Text"), [self._NO_CHECK], [self._FAIL, self._PASS])
+        assert (out["dryrun_status"], out["code"], repair.call_count) == ("passed", self._NO_CHECK, 1)
+        assert "rid delivered with 1 missing check (signal: plan-check-unresolved)" in caplog.text
+
+    def test_the_second_repair_is_not_asked_again(self):
+        out, repair = self._gate(self._NO_CHECK.replace("Click", "Cilck"),
+                                 [self._NO_CHECK.replace("Click", "Clikc"), self._FULL], [self._FAIL, self._FAIL, self._PASS])
+        assert out["code"] == self._FULL and repair.call_count == 2
+        assert "missing" in repair.call_args_list[0].kwargs and "missing" not in repair.call_args_list[1].kwargs
+
+    @pytest.mark.parametrize("worse", ["", _NO_CHECK, _NO_CHECK.replace(_CLICK, ""), _NO_CHECK + "    Log    ${m}\n"],
+                             ids=["empty", "same", "a step lost", "nothing added"])
+    def test_a_repair_that_does_not_help_leaves_the_test_that_passed(self, worse, caplog):
+        with caplog.at_level(logging.WARNING):
+            out, repair = self._gate(self._NO_CHECK, [worse], [self._PASS, self._PASS])
+        assert (out["dryrun_status"], out["code"], repair.call_count) == ("passed", self._NO_CHECK, 1)
+        assert "(signal: plan-check-unresolved)" in caplog.text
+
+    def test_a_repair_that_breaks_the_test_leaves_the_test_that_passed(self):
+        broken = [self._FULL.replace("Should", name) for name in ("Shuold", "Shoudl")]
+        out, repair = self._gate(self._NO_CHECK, broken, [self._PASS, self._FAIL, self._FAIL])
+        assert (out["dryrun_status"], out["code"], repair.call_count) == ("passed", self._NO_CHECK, 2)
+        assert "dryrun_errors" not in out and "message" not in out
+
+    def test_a_repair_call_that_fails_leaves_the_test_that_passed(self):
+        out, _ = self._gate(self._NO_CHECK, RuntimeError("no answer"), [self._PASS])
+        assert (out["dryrun_status"], out["code"], out["dryrun_repairs"]) == ("passed", self._NO_CHECK, 1)
+        assert "message" not in out
+
+    def test_a_dryrun_that_dies_after_the_repair_leaves_the_test_that_passed(self):
+        out, _ = self._gate(self._NO_CHECK, [self._FULL], [self._PASS, RuntimeError("no output.xml")])
+        assert (out["dryrun_status"], out["code"]) == ("passed", self._NO_CHECK)
+
+    @pytest.mark.parametrize("max_fixes", [0, 1, 2, 5])
+    def test_never_more_repairs_than_the_dryrun_budget(self, max_fixes):
+        codes = [self._NO_CHECK + f"    Log    {i}\n" for i in range(9)]
+        out, repair = self._gate(self._NO_CHECK, codes, [self._FAIL] * 9, max_fixes=max_fixes)
+        assert repair.call_count == max_fixes and out["dryrun_status"] == "failed"
+        out, repair = self._gate(self._NO_CHECK, codes, [self._PASS] + [self._FAIL] * 9, max_fixes=max_fixes)
+        assert repair.call_count == max_fixes and (out["dryrun_status"], out["code"]) == ("passed", self._NO_CHECK)
+
+    def test_a_gate_that_does_not_run_only_logs(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            out, repair = self._gate(self._NO_CHECK, [], [], enabled=False)
+        assert (out["dryrun_status"], out["code"]) == ("skipped", self._NO_CHECK)
+        repair.assert_not_called()
+        assert "(signal: plan-check-unresolved)" in caplog.text
+
+    @pytest.mark.parametrize("steps", [(), None])
+    def test_without_a_plan_the_gate_is_as_before(self, steps, caplog):
+        with caplog.at_level(logging.INFO):
+            out, repair = self._gate(self._NO_CHECK, [], [self._PASS], plan_steps=steps)
+        assert (out["dryrun_status"], out["code"]) == ("passed", self._NO_CHECK)
+        repair.assert_not_called()
+        assert "plan-check" not in caplog.text
+
+    def test_the_inserted_change_wait_pair_is_no_use_of_a_locator(self):
+        plan = ({"keyword": "Click", "step_description": "Go", "value": None, "locator": "id=go", "found": True},
+                {"keyword": "Get Text", "step_description": "Read the total", "value": None, "locator": "css=#total", "found": True})
+        inserted = _cw_inserted(_CW_BASE)
+        assert inserted != _CW_BASE
+        read = next(line for line in inserted.split("\n") if line.startswith("    ${total}="))
+        out, repair = self._gate(inserted.replace(read + "\n", ""), [_CW_BASE], [self._PASS, self._PASS],
+                                 plan_steps=plan, change_waits=_CW_WAITS)
+        assert repair.call_count == 1 and out["code"] == inserted
 
 
 _SF_CODE = (

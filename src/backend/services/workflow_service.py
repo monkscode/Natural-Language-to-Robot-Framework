@@ -792,6 +792,8 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             secret_fields = getattr(run_result, "secret_fields", ()) or ()
             # Task 6: recorded dropdown option locators the assembled test must still hold.
             option_cells = getattr(run_result, "option_cells", ()) or ()
+            # The plan the test was written from; the gate asks one repair for what the test left out.
+            plan_steps = getattr(run_result, "plan_steps", ()) or ()
 
         # Store hint metadata for the execution phase to consume
         if hint_metadata:
@@ -812,7 +814,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         gate = validate_and_repair(
             workflow_id, robot_code, model_provider, model_name,
             progress_queue=progress_queue, change_waits=change_waits, secret_fields=secret_fields,
-            option_cells=option_cells,
+            option_cells=option_cells, plan_steps=plan_steps,
         )
         robot_code = gate["code"]
         # Names only, never a value: a secret the request names that the final test does not type.

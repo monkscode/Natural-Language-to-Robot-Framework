@@ -1588,7 +1588,7 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
     *** Variables *** entry through another variable, hold a scoped `Set …
     Variable`, `Import Variables`, `Import Resource`, `Set Selector Prefix` or
     `VAR` anywhere, hold a `$` that starts no variable, an escaped `\\${`, any
-    `%` or any backslash but a `\\#`'s, or name Fill Secret or Type Secret in any cell (a
+    `%` or any backslash but a `\\#`'s and `_ANY_SPACE`'s, or name Fill Secret or Type Secret in any cell (a
     step, a wrapper's argument, a keyword definition or a setting; matched as
     Robot matches keyword names, case-folded, so any prefix counts: a library
     name or alias, a BDD word): Browser takes a secret as `$name`, `%NAME` or
@@ -1609,7 +1609,7 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
         return robot_code
     # `\#` is only the text `#` (normalize_robot_code writes it); a backslash before it stays a backslash here.
     if (_BARE_OR_ESCAPED_DOLLAR_RE.search(robot_code) or "%" in robot_code
-            or "\\" in robot_code.replace("\\#", "#")):
+            or "\\" in robot_code.replace("\\#", "#").replace(_ANY_SPACE, " ")):
         return robot_code  # a secret form ($name, %NAME) or a Robot escape that builds one: the read would log it
     if _names_secret_keyword(robot_code) or _SECRET_PLACEHOLDER_RE.search(robot_code):
         # Fill Secret / Type Secret, whatever its arguments — or a `{{NAME}}` placeholder that the secret rewrite
@@ -1644,6 +1644,9 @@ _NOT_IN_TEXT_CHECK_RE = re.compile(r"[\\{}^\[\]]")
 _CLASS_ESCAPED = frozenset(".*+?()|$")
 # A word character next to the words: under `(?i)` it covers A-Z too.
 _WORD_CLASS = "[0-9a-z_]"
+# A space of the literal, as it stands in the file (Robot makes it `[^\S\r\n]+`): any space of one line, a `&nbsp;` or
+# several included. A line break is no space: "Qty 2" above "Items per page" does not say "2 items".
+_ANY_SPACE = r"[^\\S\\r\\n]+"
 
 
 def _is_word_char(char: str) -> bool:
@@ -1651,9 +1654,10 @@ def _is_word_char(char: str) -> bool:
 
 
 def _whole_word_pattern(literal: str) -> str:
-    """`(?i)` + a not-a-word-before guard + the literal with its metacharacters as one-character classes + a
-    not-a-word-after guard; each guard only on a side where the literal itself ends in a word character."""
-    body = "".join(f"[{c}]" if c in _CLASS_ESCAPED else c for c in literal)
+    """`(?i)` + a not-a-word-before guard + the literal with its metacharacters as one-character classes and its spaces
+    as `_ANY_SPACE` + a not-a-word-after guard; each guard only on a side where the literal itself ends in a word
+    character."""
+    body = "".join(_ANY_SPACE if c.isspace() else f"[{c}]" if c in _CLASS_ESCAPED else c for c in literal)
     head = f"(?<!{_WORD_CLASS})" if _is_word_char(literal[0]) else ""
     tail = f"(?!{_WORD_CLASS})" if _is_word_char(literal[-1]) else ""
     return "(?i)" + head + body + tail
@@ -1764,13 +1768,14 @@ def rewrite_text_checks_whole_word(robot_code: str) -> str:
     "Available" on "Unavailable" and "1" on "10 items"; without it, it fails CSS-uppercased text (MUI shows
     "Contained" as `CONTAINED`, and Get Text returns `innerText`). PATTERN is `(?i)` + LITERAL + a guard on each
     end where LITERAL ends in a word character: `(?<![0-9a-z_])` before, `(?![0-9a-z_])` after. Each of
-    `. * + ? ( ) | $` in LITERAL is written as a one-character class (`[.]`); every other character, spaces
-    included, as is. Example: `Should Contain    ${status}    Active    ignore_case=True` becomes `Should Match
+    `. * + ? ( ) | $` in LITERAL is written as a one-character class (`[.]`), a space as `_ANY_SPACE` (any space
+    of one line, never a line break), every other character as is.
+    Example: `Should Contain    ${status}    Active    ignore_case=True` becomes `Should Match
     Regexp    ${status}    (?i)(?<![0-9a-z_])Active(?![0-9a-z_])    msg='${status}' does not contain 'Active'
     (whole words, any letter case)    values=False` — the failure message keeps Should Contain's shape.
-    PATTERN holds no backslash: Robot unescapes a cell before the keyword sees it (`\\w` reaches `re` as `w`),
-    and `rewrite_typed_value_reads` leaves alone any file holding one, so a repair round would read the file
-    differently.
+    `_ANY_SPACE` holds the only backslashes of PATTERN, doubled because Robot unescapes a cell before the keyword
+    sees it (`\\w` reaches `re` as `w`); `rewrite_typed_value_reads`, which leaves alone a file holding any
+    other, reads past them, so a repair round reads the file as before.
 
     Rewritten, inside one test the shared reader can follow: a BuiltIn `Should Contain` (no prefix or
     `BuiltIn.`, kept) — not a setting, not continued on a `...` line, assigning nothing — whose arguments are
@@ -2062,6 +2067,61 @@ def rewrite_check_expressions(robot_code: str) -> str:
     return _apply_rewrites(
         robot_code, suite, _check_expression_rewrites(suite), _CHECK_EXPRESSION_GUARD,
         "Check expression normalizer", "check(s)", "the value the test means (signal: check-expression)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Empty names: a *** Variables *** row without a value that a check reads. Runs
+# on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+def _reads_only(step: _Step, name: str) -> bool:
+    """True for a check or a locator keyword whose first argument reads `name` and no other variable."""
+    if not step.args or not (step.keyword in _LOCATOR_KEYWORDS or (
+            step.keyword.startswith("should ") and not step.keyword.startswith("should be equal"))):
+        return False
+    names = [re.split(r"[.\[]", ref, maxsplit=1)[0] for ref in _VARIABLE_REF_RE.findall(step.args[0])]
+    if _squash(step.keyword) in _EXPRESSION_KEYWORDS:
+        names += _bare_variable_names(step.args[0])
+    return {_canon_variable(ref) for ref in names} == {name}
+
+
+def _empty_name_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number of each row without a value that only gets in a check's way -> the comment that takes its place."""
+    rewrites = {}
+    steps = {step.line_no: step for test in suite.tests if not _is_templated(test) for step in test.steps}
+    for name in [name for name, value in suite.variables.items() if value == ""]:
+        lines = [n for n, line in enumerate(suite.lines) if not line.lstrip().startswith("#")
+                 and _mentions_variable(re.sub(r":[^{}]*\}", "}", line), name)]  # `${x: str}=` sets `${x}`
+        uses = [steps[n] for n in lines if n in steps]
+        rows = [n for n in lines if n not in steps]
+        may_set = any(name in step.assigns or step.keyword in ("for", "if", "else if", "else")
+                      or any(arg.endswith("=") for arg in step.args) for step in uses)
+        if len(rows) == 1 and not may_set and any(_reads_only(step, name) for step in uses):
+            row = suite.lines[rows[0]]
+            cell = _VARIABLE_REF_RE.search(row).group(0)
+            rewrites[rows[0]] = f"# {cell} has no value and nothing sets it" + ("\r" if row.endswith("\r") else "")
+    return rewrites
+
+
+def drop_empty_names(robot_code: str) -> str:
+    """Take away a *** Variables *** row without a value (`${xx}` alone) when a check reads it and nothing ever sets it.
+
+    To Robot the row is an empty text, so `Should Not Contain    ${xx}    undefined` passes on any page: the test read
+    the page into another name. Without the row Robot stops with "Variable '${xx}' not found", and the plan check
+    (`plan_check.unset_names`) asks the writer for the name it meant. A comment line takes the row's place.
+
+    Only when a `Should …` check, or a keyword that takes a locator, reads that name and no other variable as its first
+    argument. Left alone: a name any line may set (an assignment, a loop, a one-line IF), `Should Be Equal …` (the page
+    may have to show nothing), a check that compares it with another variable, a name typed, logged or joined only, a name
+    another row, a setting, a user keyword or a templated test mentions, and files that catch errors. Idempotent.
+    """
+    suite = _parse_suite(robot_code or "")
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(
+        robot_code, suite, _empty_name_rewrites(suite), (),
+        "Empty name normalizer", "row(s) without a value", "a comment, so the check that reads the name fails (signal: empty-name)",
     )
 
 

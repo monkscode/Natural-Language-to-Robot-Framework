@@ -15,7 +15,13 @@ These tests guard:
 Reference: docs/ELEMENT_TYPE_CLASSIFIER_ARCHITECTURE.md Section 6.
 """
 
+import re
+from types import SimpleNamespace
+
+import pytest
+
 from src.backend.crew_ai.prompts.components import PromptComponents
+from src.backend.services.dryrun_service import extract_and_normalize_robot_code
 
 
 class TestDropdownHandlingPromptComponent:
@@ -522,14 +528,76 @@ class TestAssemblerComparesIgnoreCase:
         assert len(wrong) == 2
         assert all("ignore_case" not in ln for ln in wrong)
 
-    def test_exactly_five_places(self):
-        """Three code examples (four spaces before the argument) and two
-        prose rules; nothing else mentions ignore_case."""
+    def test_exactly_six_places(self):
+        """Four code examples (four spaces before the argument; the fourth is the
+        must-not text) and two prose rules; nothing else mentions ignore_case."""
         lines = (PromptComponents.VALIDATION_RULES
                  + PromptComponents.LOOP_HANDLING).splitlines()
         mentions = [ln for ln in lines if "ignore_case=True" in ln]
-        assert len(mentions) == 5
-        assert sum("    ignore_case=True" in ln for ln in mentions) == 3
+        assert len(mentions) == 6
+        assert sum("    ignore_case=True" in ln for ln in mentions) == 4
+
+
+def _example_lines(rules: str) -> list[str]:
+    """The Robot lines a rule shows on a line of their own, without the backticks."""
+    return [ln.strip("`") for ln in rules.splitlines() if ln.startswith("`    ")]
+
+
+def _read_number(text: str) -> float:
+    """What the prompt's own number line makes of a page text, as Robot's Evaluate runs it."""
+    line = next(ln for ln in _example_lines(PromptComponents.VALIDATION_RULES) if "    Evaluate    " in ln)
+    expression = line.split("    Evaluate    ")[1]
+    assert expression.count("$") == 1
+    return eval(expression.replace("$product_price", "text"), {"re": re, "text": text})
+
+
+class TestAssemblerValidationExamples:
+    """The writer copies these lines, so they are run here, not only looked for."""
+
+    @pytest.mark.parametrize("text, number", [
+        ("₹1,299", 1299), ("₹1,299.50", 1299.5), ("-₹50", -50), ("₹-50", -50), ("₹ 1,299", 1299), ("₹\u00a01,299", 1299),
+        ("₹1,29,999", 129999), ("$1,299.00", 1299), ("-$1,299.00", -1299), ("45 USD", 45), ("USD 45", 45), ("Rs. 500", 500),
+        ("12.5%", 12.5), ("12 items", 12), ("(6)", 6), ("0", 0), ("83.1234", 83.1234), ("₹1,299\nM.R.P.", 1299),
+    ])
+    def test_the_number_line_reads_a_number(self, text, number):
+        assert _read_number(text) == number
+
+    @pytest.mark.parametrize("text", [
+        "", " ", "free", "undefined", "1.299,50", "1,50", "1.299", "€1.299", "1 299,50 €", "1,299,50", "$.50", "\u2212₹50",
+        "₹500 – ₹900", "4.5 out of 5", "Price - ₹500",
+    ])
+    def test_the_number_line_stops_where_it_cannot_be_sure(self, text):
+        """An error in the test, never a wrong number: "1.299,50" used to read as 1.2995, and 1.2995 < 9999 passes."""
+        with pytest.raises((AttributeError, ValueError)):
+            _read_number(text)
+
+    def test_the_examples_survive_json_robot_and_the_cleanup(self):
+        lines = _example_lines(PromptComponents.VALIDATION_RULES)
+        assert len(lines) == 4
+        assert not any("\\" in ln or '"' in ln for ln in lines)  # nothing to escape in the JSON answer
+        assert all(len(ln.strip().split("    ")) == n for ln, n in zip(lines, (2, 4, 3, 2), strict=True))
+        code = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
+                "    ${product_price}=    Get Text    id=p\n    ${delivery_text}=    Get Text    id=d\n" + "\n".join(lines))
+        out = extract_and_normalize_robot_code(SimpleNamespace(pydantic=SimpleNamespace(code=code)))
+        assert "\n".join(lines) in out
+
+    def test_a_text_that_must_not_be_there_is_two_lines(self):
+        lines = _example_lines(PromptComponents.VALIDATION_RULES)
+        assert lines[:2] == ["    Should Not Be Empty    ${delivery_text}",
+                             "    Should Not Contain    ${delivery_text}    undefined    ignore_case=True"]
+
+    def test_one_sentence_says_what_a_get_text_value_is(self):
+        said = [ln for ln in PromptComponents.VALIDATION_RULES.splitlines() if ln.startswith("**A `Get Text` step with a 'value'")]
+        assert len(said) == 1
+        assert "the element must show" in said[0] and "`Should Contain`" in said[0]
+        assert "`product_price`" in said[0]  # the planner also puts the variable's name there
+
+    def test_the_number_rule_leaves_the_must_not_text_to_its_own(self):
+        """A must-not text also comes as Should Be True + condition_expression; every other condition stays with this rule."""
+        rules = PromptComponents.VALIDATION_RULES
+        claim = "When you encounter any other step with keyword 'Should Be True' and a 'condition_expression' key:"
+        assert rules.index("**A text that must NOT be there**") < rules.index(claim)
+        assert ".replace('₹', '').replace(',', ''))`" not in rules
 
 
 _SKIP_BLANK = "Continue For Loop If    len($text.strip()) == 0"
@@ -569,8 +637,8 @@ class TestAssemblerRulesDoNotContradict:
     def test_price_example_passes_the_variable_unquoted(self):
         """Quoting '${var}' in Evaluate contradicted the newline-safe rule."""
         lines = PromptComponents.VALIDATION_RULES.splitlines()
-        assert ("`    ${price_numeric}=    Evaluate    "
-                "float($product_price.replace('₹', '').replace(',', ''))`") in lines
+        price = [ln for ln in lines if ln.startswith("`    ${price_numeric}=    Evaluate    ")]
+        assert len(price) == 1 and ", $product_price)" in price[0]
         assert "'${product_price}'" not in PromptComponents.VALIDATION_RULES
 
     def test_output_rules_carry_no_example_without_new_context(self):

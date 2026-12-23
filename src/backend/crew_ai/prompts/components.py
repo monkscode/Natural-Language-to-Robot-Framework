@@ -210,8 +210,14 @@ NEVER use `Should Be True 'X' in "${text}"` - it breaks with newlines!
 
 **Rule:** For ANY text validation from Get Text or Get Elements, use `Should Contain` with `ignore_case=True` — Get Text returns the text as displayed, and CSS can change its letter case.
 
+**A `Get Text` step with a 'value'**: the value is the words the element must show, so check them with `Should Contain` right after the read (a value that is a variable name, like `product_price`, only names the variable).
+
+**A text that must NOT be there** (a condition like `'undefined' not in ${delivery_text}`) is two lines, because an empty text does not contain it either:
+`    Should Not Be Empty    ${delivery_text}`
+`    Should Not Contain    ${delivery_text}    undefined    ignore_case=True`
+
 **NUMERIC VALIDATION (Prices, Counts, etc.)**
-When you encounter a step with keyword 'Should Be True' and a 'condition_expression' key:
+When you encounter any other step with keyword 'Should Be True' and a 'condition_expression' key:
 1. Generate a proper Should Be True statement with the expression
 2. The expression should be a valid Python expression that Robot Framework can evaluate
 3. Use proper Python string methods for text manipulation
@@ -220,8 +226,9 @@ When you encounter a step with keyword 'Should Be True' and a 'condition_express
 *Input Step:*
 `{"keyword": "Should Be True", "condition_expression": "${float(product_price.replace('₹', '').replace(',', '')) < 9999}"}`
 *Output Code:*
-`    ${price_numeric}=    Evaluate    float($product_price.replace('₹', '').replace(',', ''))`
+`    ${price_numeric}=    Evaluate    float(''.join(re.fullmatch('[^0-9−-]*([−-]?)[^0-9 −-]{0,3}(?<![.])([0-9]+(?:(?:,[0-9]{2,3})*,[0-9]{3})?(?:[.][0-9]+)?)(?<![.][0-9]{3})[^0-9]*', $product_price).groups()).replace(',', ''))`
 `    Should Be True    ${price_numeric} < 9999`
+Copy that Evaluate line exactly for every number read with `Get Text`, whatever the currency or unit; change only the two variable names. It reads `₹1,299.50`, `-$50` and `45 USD`, and stops with an error on a text it cannot be sure of (`1.299,50`, an empty one): never catch that error.
 """
 
     CONDITIONAL_LOGIC_HANDLING = """

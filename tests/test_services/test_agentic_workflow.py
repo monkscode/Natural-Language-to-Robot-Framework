@@ -1148,6 +1148,25 @@ class TestChangeWaitsReachTheGate:
         assert seen["kwargs"]["change_waits"] == ()
 
 
+class TestThePlanReachesTheGate:
+    """The plan check runs in the gate of a generation; an eight-member result has no plan to check."""
+
+    STEPS = ({"keyword": "Click", "step_description": "Buy", "locator": "id=buy", "found": True},)
+
+    def test_the_steps_go_to_the_gate(self):
+        seen = []
+
+        def gate(workflow_id, code, *a, **k):
+            seen.append(k["plan_steps"])
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+
+        result = _make_run_crew_result()
+        _run_workflow(crew_result=result._replace(plan_steps=self.STEPS), gate=gate)
+        events = _run_workflow(crew_result=tuple(result)[:8], gate=gate)
+        assert seen == [self.STEPS, ()]
+        assert "error" not in _event_statuses(events)
+
+
 class TestOptionCellsReachTheGateAndAreChecked:
     """Task 6: the recorded option locators are checked in the assembled code (WARNING only) and
     forwarded to the gate; the code is never changed by the check."""

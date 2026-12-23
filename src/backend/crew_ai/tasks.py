@@ -614,7 +614,7 @@ class RobotTasks:
             guardrail_max_retries=1,  # each retry is a whole new answer plus crewai's 3 tries to repair it
         )
 
-    def repair_code_task(self, agent, robot_code: str, dryrun_errors: str) -> Task:
+    def repair_code_task(self, agent, robot_code: str, dryrun_errors: str, missing=()) -> Task:
         """Conservative repair task for the dryrun gate's bounded repair loop.
 
         Built by the top-level repair mini-crew in dryrun_service.repair_robot_code
@@ -624,16 +624,40 @@ class RobotTasks:
         (production-hardening §8.1 — prevents a one-keyword fix from silently
         rewriting a carefully-chosen locator from the locator engine).
 
+        `missing` (texts of `plan_check.PlanMiss`): what the plan asked for and the test lacks. One rule changes for
+        them: exactly those lines are added. `dryrun_errors` is "" when the code passed the dryrun and only lacks them.
+
         Reuses AssemblyOutput + assembly_output_guardrail so the repaired output is
         parsed by the SAME pipeline (dryrun_service.extract_and_normalize_robot_code)
         as the main assembler output — no special-casing.
         """
-        description = (
-            "⚠️ **CONSERVATIVE REPAIR TASK — FIX ONLY WHAT IS FLAGGED** ⚠️\n"
+        problem = (
             "The Robot Framework code below FAILED `robot --dryrun` — a compile-time "
             "check of keyword names, argument counts, library imports, and syntax. "
             "Your ONLY job is to correct the specific problem(s) reported, then output "
             "the COMPLETE corrected file.\n\n"
+        )
+        errors = (
+            "--- ROBOT --DRYRUN ERRORS (fix exactly these) ---\n"
+            f"{dryrun_errors}\n\n"
+        )
+        if missing and not dryrun_errors:
+            problem = (
+                "The Robot Framework code below runs, but it leaves out something its test plan asks for. "
+                "Your ONLY job is to add what is listed as missing, then output the COMPLETE corrected file.\n\n"
+            )
+            errors = ""
+        if missing:
+            errors += (
+                "--- MISSING FROM THE TEST PLAN (add exactly these) ---\n"
+                "For these only, rules 1 and 3 change: add exactly the missing check or value, and nothing else. Use the "
+                "names, locators and {{NAME}} placeholders as they are written here and in the code. A value that only "
+                "describes the text (\"today's date\") is not a text to look for: then leave the code as it is.\n"
+                + "".join(f"- {text}\n" for text in missing) + "\n"
+            )
+        description = (
+            "⚠️ **CONSERVATIVE REPAIR TASK — FIX ONLY WHAT IS FLAGGED** ⚠️\n"
+            f"{problem}"
 
             "🔒 **CRITICAL — PRESERVE EVERYTHING ELSE VERBATIM** 🔒\n"
             "1. Change ONLY the keyword(s)/syntax the error names. Touch nothing else.\n"
@@ -646,8 +670,7 @@ class RobotTasks:
             "5. Fix to the keyword that belongs to the library already imported "
             "in the Settings section.\n\n"
 
-            "--- ROBOT --DRYRUN ERRORS (fix exactly these) ---\n"
-            f"{dryrun_errors}\n\n"
+            f"{errors}"
 
             "--- CURRENT CODE (correct in place, preserve all locators/values verbatim) ---\n"
             f"{robot_code}\n"
@@ -657,7 +680,8 @@ class RobotTasks:
             expected_output=(
                 "A JSON object with 'code' key containing the COMPLETE corrected Robot "
                 "Framework file. Format: {\"code\": \"*** Settings ***\\n...\"}. Only the "
-                "flagged keyword/syntax is changed; all locators and values are reproduced "
+                f"flagged keyword/syntax is changed{' and what is missing is added' if missing else ''}; "
+                "all locators and values are reproduced "
                 "verbatim. No explanations, no markdown — only the JSON object."
             ),
             agent=agent,

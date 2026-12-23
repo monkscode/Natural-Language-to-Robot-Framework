@@ -49,7 +49,7 @@ def _mock_crew_cls():
 
 
 def _run_repair(errors="No keyword with name 'Cilck' found. Did you mean: Browser.Click",
-                library_context=None):
+                library_context=None, **kwargs):
     mock_cls, crew, task = _mock_crew_cls()
     # _monitor and _token_usage are CleanedLLMWrapper/BaseLLM instance
     # attributes (invisible to spec=); RobotAgents shares both between the
@@ -66,7 +66,7 @@ def _run_repair(errors="No keyword with name 'Cilck' found. Did you mean: Browse
                return_value=library_context or _fake_library_context()):
         out, usage, guardrails = ds.repair_robot_code(
             "rid", "*** Settings ***\nLibrary    Browser\n", errors,
-            "gemini", "gemini-2.5-flash",
+            "gemini", "gemini-2.5-flash", **kwargs,
         )
     return out, usage, mock_cls, crew, task, guardrails
 
@@ -112,6 +112,28 @@ class TestRepairCrew:
         assert errors in tasks[0].description
         # And the conservative-repair guardrails are present.
         assert "verbatim" in tasks[0].description.lower()
+
+    _MISSING = ['The test leaves out the step "Buy it". Its element has the locator id=buy.', "The test reads ${tt}."]
+
+    def _description(self, **kwargs):
+        return _run_repair(**kwargs)[2].call_args.kwargs["tasks"][0].description
+
+    def test_what_the_plan_asked_for_comes_with_the_one_changed_rule(self):
+        text = self._description(errors="", missing=self._MISSING)
+        assert all(f"- {line}\n" in text for line in self._MISSING)
+        assert "add exactly the missing check or value" in text
+        assert "FAILED" not in text and "DRYRUN ERRORS" not in text  # it passed: nothing to fix there
+        assert "3. Do NOT add, remove, or reorder test steps" in text
+
+    def test_a_failed_dryrun_and_the_plan_share_one_repair(self):
+        text = self._description(errors="bad kw", missing=self._MISSING)
+        assert "FAILED `robot --dryrun`" in text and "bad kw" in text
+        assert text.index("bad kw") < text.index("Buy it") < text.index("*** Settings ***")
+
+    def test_without_a_miss_the_repair_text_is_as_before(self):
+        text = self._description(errors="bad kw")
+        assert text == self._description(errors="bad kw", missing=())
+        assert "plan" not in text.lower() and "missing" not in text.lower()
 
     def test_repair_backstory_ends_with_the_structure_text(self):
         """The repair call keeps code_assembly_context (owner, 2026-10-16);

@@ -145,13 +145,15 @@ class TestRunCrewReturnShape:
     assertion below still holds.
     """
 
-    def test_returns_twelve_member_tuple(self):
-        """Success path: result is a 12-member tuple (not_found is the 10th, secret_fields the 11th, option_cells the 12th)."""
+    def test_returns_thirteen_member_tuple(self):
+        """Success path: a 13-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps the 13th)."""
         result, _ = _run_crew_with_mocks()
         assert isinstance(result, tuple)
-        assert len(result) == 12
+        assert len(result) == 13
         assert result.secret_fields is result[10]
         assert result.option_cells is result[11]
+        assert result.plan_steps is result[12]
+        assert result.plan_steps == tuple(_IDENTIFICATION_RESULT["steps"])  # what the assembler was given
 
     def test_named_access_matches_positional(self):
         """It is a NamedTuple: names and indices address the same members."""
