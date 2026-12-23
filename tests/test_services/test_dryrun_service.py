@@ -1360,6 +1360,23 @@ class TestWhatThePlanAskedForIsAskedOnce:
         assert (out["dryrun_status"], out["code"], out["dryrun_repairs"]) == ("passed", self._FULL, 0)
         repair.assert_not_called()
 
+    def test_two_checks_of_one_description_have_an_element_each(self):
+        """build_elements: two checks with different texts are two elements; a writer may still make both on one."""
+        plan = tuple({"keyword": "Get Text", "element_description": "upload result area", "step_description": f"Verify it shows {text}",
+                      "value": text, "locator": locator, "found": True}
+                     for text, locator in (("File Uploaded!", "id=head"), ("Apache-2.0", "id=name")))
+        first = self._NO_CHECK.replace(self._CLICK + self._READ, "") + (
+            "    ${a}=    Get Text    id=head\n    Should Contain    ${a}    File Uploaded!\n")
+        own = first + "    ${b}=    Get Text    id=name\n    Should Contain    ${b}    Apache-2.0\n"
+        on_one = first + "    Should Contain    ${a}    Apache-2.0\n"
+        for right in (own, on_one):
+            out, repair = self._gate(right, [], [self._PASS], plan_steps=plan)
+            assert (out["code"], repair.call_count) == (right, 0)
+        out, repair = self._gate(first, [own], [self._PASS, self._PASS], plan_steps=plan)
+        assert (out["dryrun_status"], out["code"], repair.call_count) == ("passed", own, 1)
+        (asked,) = repair.call_args.kwargs["missing"]
+        assert "Apache-2.0" in asked and "shows File Uploaded!\"" in asked  # what to add, and right after which step
+
     def test_a_missing_check_goes_to_one_repair_and_counts_as_one(self, caplog):
         from queue import Queue
         queue = Queue()

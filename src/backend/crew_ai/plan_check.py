@@ -38,7 +38,7 @@ from src.backend.core.pass_quality import (
     _var_key,
     norm_locator,
 )
-from src.backend.crew_ai.element_identification import action_for_keyword, step_needs_locator
+from src.backend.crew_ai.element_identification import _NO_TEXT_RE, action_for_keyword, step_needs_locator
 from src.backend.crew_ai.robot_code_normalizer import _EXPRESSION_KEYWORDS, _bare_variable_names
 
 logger = logging.getLogger(__name__)
@@ -132,8 +132,30 @@ _RUNNERS = ("if", "else if", "else", "run keyword", "wait until keyword succeeds
 _OWN_KEYWORDS_RE = re.compile(r"^\*+ *keywords?\b", re.IGNORECASE | re.MULTILINE)
 
 
+# A test may take a step with its neighbour: a tick with a click, a hover or an upload with a keyword no table here knows
+# (`Mouse Move Relative To`, `Promise To Upload File`), which counts as a read.
+_KIND_OF = {"check": "click", "uncheck": "click", "hover": "get_text", "upload": "get_text"}
+
+
+def _kind(keyword: str) -> str:
+    """Click, input, select or get_text: what a plan step and the line that takes it have in common."""
+    action = action_for_keyword(keyword)
+    return _KIND_OF.get(action, action)
+
+
 def _step_keyword(step: dict) -> str:
     return _keyword_key(str(step.get("keyword") or ""))
+
+
+def _locators_for(step: dict, steps: list[dict]) -> set[str]:
+    """The locators a line may use for this step: its own, and for a read those of the plan's other reads with the same
+    description. Two checks with different texts have an element each (build_elements), their steps read alike, and a test
+    that makes both checks on one of them leaves nothing out."""
+    name = step.get("element_description")
+    if not name or action_for_keyword(_step_keyword(step)) != "get_text":
+        return {step["locator"]}
+    return {other["locator"] for other in steps if other.get("locator") and other.get("element_description") == name
+            and action_for_keyword(_step_keyword(other)) == "get_text"}
 
 
 def _locator_text(text: str) -> str:
@@ -170,17 +192,17 @@ def dropped_steps(robot_code: str, steps: list[dict]) -> list[dict]:
     own_keywords = _OWN_KEYWORDS_RE.search(robot_code)
     planned = [step for step in steps if step.get("found") and step.get("locator")
                and not _step_keyword(step).startswith(_NO_ELEMENT_STEPS)]
-    asked = Counter(action_for_keyword(step["keyword"]) for step in planned)
-    written = Counter(action_for_keyword(line.keyword) for line in lines
+    asked = Counter(_kind(step["keyword"]) for step in planned)
+    written = Counter(_kind(line.keyword) for line in lines
                       if line.args and step_needs_locator({"keyword": line.keyword, "element_description": "any"}))
     dropped = []
     for step in planned:
-        kind = action_for_keyword(step["keyword"])
-        locators = [step["locator"].split(">>>")[-1] if prefixed else step["locator"]]
+        kind = _kind(step["keyword"])
+        locators = [locator.split(">>>")[-1] if prefixed else locator for locator in _locators_for(step, planned)]
         if step.get("select_id"):
             locators.append(f"id={step['select_id']}")
         may_do = [line for line in lines if own_keywords or _runs_a_keyword(line) or (
-            action_for_keyword(line.keyword) == "get_text" if kind == "get_text"
+            _kind(line.keyword) == "get_text" if kind == "get_text"
             else not line.keyword.startswith(("get ", "wait for ")))]
         if written[kind] < asked[kind] and not any(
                 _holds(line, locator, variables) for line in may_do for locator in locators):
@@ -196,8 +218,6 @@ def dropped_steps(robot_code: str, steps: list[dict]) -> list[dict]:
 # attribute's name, or a state word the writer replaces with the class it saw.
 _TEXT_STEPS = ("get text", "get texts", "get element count", "get selected options", "get title", "get url")
 _STATE_STEPS = ("wait for elements state", "get element states", "get state")
-# Values that say what to read or where to keep it, not what it must show.
-_NO_TEXT_RE = re.compile(r"label|value|text|index|visible|hidden|[a-z]+(?:_[a-z\d]+)+")
 _SELECT_PREFIX_RE = re.compile(r"(?:label|value|text|index)(?:\s+|\s*[=:]\s*)")
 # They hide a failed check instead of failing the test.
 _CATCHERS = ("run keyword and ignore error", "run keyword and return status", "run keyword and warn on failure")
@@ -276,16 +296,19 @@ def _checked_words(checks: list[_Statement], statements: list[_Statement], varia
             for word in _words(_resolve(arg, variables))}
 
 
-def _checks_of(locator: str, checks: list[_Statement], statements: list[_Statement],
+def _checks_of(locators: set[str], checks: list[_Statement], statements: list[_Statement],
                variables: dict[str, str]) -> list[_Statement]:
-    """The check lines that read this element: they name it, or a variable that was filled from it."""
+    """The check lines that read an element with one of these locators: they name it, or a variable filled from it."""
+    def names_it(statement: _Statement) -> bool:
+        return any(_holds(statement, locator, variables) for locator in locators)
+
     filled: set[str] = set()
     before = -1
     while len(filled) > before:
         before = len(filled)
         filled |= {_var_key(cell) for statement in statements for cell in _targets(statement)
-                   if filled & _used_variables(statement.args) or _holds(statement, locator, variables)}
-    return [check for check in checks if filled & _used_variables(check.args) or _holds(check, locator, variables)]
+                   if filled & _used_variables(statement.args) or names_it(statement)}
+    return [check for check in checks if filled & _used_variables(check.args) or names_it(check)]
 
 
 def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
@@ -313,12 +336,13 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
         locator = step.get("locator")
         if not locator if state else not words or words <= held:
             continue
+        locators = _locators_for(step, [other for other, _, _ in planned]) if locator else set()
         asked = sum(1 for other, other_words, other_state in planned if (other_words or (state and other_state))
-                    and (not locator or other.get("locator") == locator))
-        if state and _checks_of(locator, states, statements, variables):
+                    and (not locator or other.get("locator") in locators))
+        if state and _checks_of(locators, states, statements, variables):
             continue
         candidates = checks if state else texts
-        if len(_checks_of(locator, candidates, statements, variables) if locator else candidates) < asked:
+        if len(_checks_of(locators, candidates, statements, variables) if locator else candidates) < asked:
             missing.append(step)
     return missing
 

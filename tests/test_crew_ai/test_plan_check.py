@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from src.backend.crew_ai import plan_check
+from src.backend.crew_ai.element_identification import identify_elements
 from src.backend.crew_ai.plan_check import (
     PlanMiss,
     dropped_steps,
@@ -153,6 +154,10 @@ def test_an_id_is_not_found_inside_a_longer_one():
     (_step("Press Key", "Enter", "id=q"), "Keyboard Key    press    Enter"),
     (_step("Select Options By", "Red", "id=color-ts", select_id="color"), "Select Options By    id=color    label    Red"),
     (_step("Get Element Count", "20", "li"), "@{rows}=    Get Elements    li"),
+    (_step("Click", locator="css=.agree"), "Check Checkbox    id=agree    force=True"),   # a box is ticked or clicked
+    (_step("Uncheck Checkbox", locator="css=.agree"), "Click    text=I agree"),
+    (_step("Upload File By Selector", "/a/cv.pdf", "id=cv"), "${p}=    Promise To Upload File    /a/cv.pdf"),
+    (_step("Hover", locator="id=menu"), "Mouse Move Relative To    text=Menu    5    5"),
     (_step("Click", locator="id=gone", found=False), "Log    a"),     # not found: the locator is no locator
     (_step("Should Contain", "a", "id=a"), "Log    a"),               # the third rule's business
 ])
@@ -296,6 +301,64 @@ def test_a_visibility_step_needs_a_check_of_that_element():
 def test_the_second_check_of_an_element_may_be_the_missing_one():
     plan = [_step("Get Text", "Red", "id=a"), _step("Get Text", "Blue", "id=a")]
     assert missing_checks(_file(_READ, "Should Contain    ${t}    Red"), plan) == [plan[1]]
+
+
+# ---------------------------------------------------------------------------
+# One description, two elements (two checks with different texts)
+# ---------------------------------------------------------------------------
+
+def _upload_plan():
+    """The plan as the assembler and the gate get it: built, found and merged by identify_elements."""
+    area = "upload result area"
+    plan = [{"keyword": "New Page", "value": "https://x.test", "step_description": "Open the page"},
+            *({"keyword": "Get Text", "element_description": area, "value": text, "step_description": f"Verify the page shows {text}"}
+              for text in ("File Uploaded!", "Apache-2.0"))]
+    found = {"elem_1": {"found": True, "best_locator": "id=content >> h3"}, "elem_2": {"found": True, "best_locator": "id=uploaded-files"}}
+    steps = identify_elements(plan, "q", run_tool=lambda *_: {"status": "success", "locator_mapping": found})["steps"]
+    assert [step.get("locator") for step in steps] == [None, "id=content >> h3", "id=uploaded-files"]
+    return steps
+
+
+_HEAD, _NAME = "${a}=    Get Text    id=content >> h3", "${b}=    Get Text    id=uploaded-files"
+_HEAD_OK, _NAME_OK = "Should Contain    ${a}    File Uploaded!", "Should Contain    ${b}    Apache-2.0"
+
+
+@pytest.mark.parametrize("steps", [
+    [_HEAD, _HEAD_OK, _NAME, _NAME_OK],
+    ["Get Text    id=content >> h3    *=    File Uploaded!", "Get Text    id=uploaded-files    *=    Apache-2.0"],
+    # the two steps read alike, so a writer may make both checks on one of the elements
+    ["${a}=    Get Text    id=content >> h3", _HEAD_OK, "Should Contain    ${a}    Apache-2.0"],
+    ["${b}=    Get Text    id=uploaded-files", "Should Contain    ${b}    File Uploaded!", _NAME_OK],
+    ["${a}=    Get Text    id=content >> h3", _HEAD_OK, "Should Match Regexp    ${a}    \\\\w+-\\\\d"],  # written another way
+])
+def test_both_checks_of_one_description_stand(steps):
+    assert plan_misses(_file(*steps), _upload_plan()) == []
+
+
+@pytest.mark.parametrize("steps, missing, added", [
+    ([_HEAD, _HEAD_OK], 2, [_NAME, _NAME_OK]),
+    ([_NAME, _NAME_OK], 1, [_HEAD, _HEAD_OK]),
+    ([_HEAD, _HEAD_OK, _NAME], 2, [_NAME_OK]),
+])
+def test_the_one_check_of_two_that_is_left_out_is_found_and_repaired(steps, missing, added):
+    plan = _upload_plan()
+    test = _file(*steps)
+    assert missing_checks(test, plan) == [plan[missing]]
+    assert [miss.kind for miss in plan_misses(test, plan)] == ["missing check"]
+    repaired = _file(*steps, *added)
+    assert only_adds(test, repaired) and plan_misses(repaired, plan) == []
+
+
+def test_a_test_without_either_check_misses_both():
+    plan = _upload_plan()
+    assert dropped_steps(_file("Click    id=a"), plan) == missing_checks(_file("Click    id=a"), plan) == plan[1:]
+
+
+def test_a_hover_is_not_taken_by_the_read_of_the_same_description():
+    menu = {"element_description": "Products menu"}
+    plan = [_step("Hover", locator="id=menu", **menu), _step("Get Text", None, "css=.label", **menu)]
+    assert dropped_steps(_file("Hover    id=menu", "${t}=    Get Text    css=.label"), plan) == []
+    assert dropped_steps(_file("${t}=    Get Text    css=.label"), plan) == [plan[0]]
 
 
 def test_a_plan_that_branches_is_checked_by_its_branch():

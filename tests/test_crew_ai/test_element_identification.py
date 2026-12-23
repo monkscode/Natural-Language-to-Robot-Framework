@@ -104,7 +104,8 @@ class TestStepNeedsLocator:
         "Input Text", "Fill Text", "Type Text", "Click", "Click Element",
         "Get Text", "Get Elements", "Select Options By", "Select From List By Label",
         "Get Classes", "Get Attribute", "Press Keys", "Get Element Count",
-        "Get Selected Options", "Wait For Elements State",
+        "Get Selected Options", "Wait For Elements State", "Upload File By Selector",
+        "Set Input Files",  # "Set ..." otherwise names no element
     ])
     def test_interaction_keywords_do(self, keyword):
         assert step_needs_locator(_step(keyword, description="the search box")) is True
@@ -549,7 +550,18 @@ class TestActionForKeyword:
         ("Type Text", "input"),
         ("Click", "click"),
         ("Click Element", "click"),
-        ("Check Checkbox", "click"),
+        ("Check Checkbox", "check"),
+        ("Select Checkbox", "check"),
+        ("Uncheck Checkbox", "uncheck"),
+        ("Unselect Checkbox", "uncheck"),
+        ("Check Element", "click"),  # no keyword of the library: it may name anything, so it stays a click
+        ("Upload File By Selector", "upload"),
+        ("Upload FileBy Selector", "upload"),  # seen in a stored plan
+        ("Choose File", "upload"),
+        ("Set Input Files", "upload"),
+        ("Upload And Get Text", "get_text"),
+        ("Hover", "hover"),
+        ("Hover And Get Text", "get_text"),
         ("Get Text", "get_text"),
         ("Get Classes", "get_text"),
         ("Get Attribute", "get_text"),
@@ -600,7 +612,7 @@ class TestBuildElements:
 
     def test_dedup_by_identical_description(self):
         """Input Text + Press Keys on the search box → ONE element with
-        action=input and the Input Text step's value (§F worked example)."""
+        action=input, the Input Text step's value, and the key named beside it."""
         steps = [
             OPEN,
             _step("Input Text", description="search box", value="shoes"),
@@ -610,23 +622,25 @@ class TestBuildElements:
         assert len(elements) == 1
         assert elements[0] == {
             "id": "elem_1", "description": "search box",
-            "action": "input", "group": False, "value": "shoes",
+            "action": "input", "group": False, "value": "shoes", "then": ["press Enter"],
         }
         # Both steps map to the same element id.
         assert step_element_ids == {1: "elem_1", 2: "elem_1"}
 
     def test_dedup_upgrades_action_when_input_step_comes_second(self):
         """Press Keys first, Input Text second — still ONE element with
-        action=input and the input step's value (precedence, not order)."""
+        action=input and the input step's value (precedence, not order). The key stood before
+        the typing, so it is not named: after the typing it would be another test."""
         steps = [
             OPEN,
             _step("Press Keys", description="search box", value="Enter"),
             _step("Input Text", description="search box", value="shoes"),
         ]
         elements, step_element_ids = build_elements(steps)
-        assert len(elements) == 1
-        assert elements[0]["action"] == "input"
-        assert elements[0]["value"] == "shoes"
+        assert elements == [{
+            "id": "elem_1", "description": "search box",
+            "action": "input", "group": False, "value": "shoes",
+        }]
         assert step_element_ids == {1: "elem_1", 2: "elem_1"}
 
     def test_standalone_press_keys_is_click(self):
@@ -661,6 +675,84 @@ class TestBuildElements:
         assert elements[0]["description"] == 'the checkbox INPUT element for "remember me checkbox"'
         assert step_element_ids == {1: "elem_1", 2: "elem_1"}
 
+    @pytest.mark.parametrize("keyword, action", [("Check Checkbox", "check"), ("Uncheck Checkbox", "uncheck")])
+    @pytest.mark.parametrize("read", ["Get Element States", "Get Text", "Wait For Elements State"])
+    @pytest.mark.parametrize("read_first", [True, False])
+    def test_a_ticked_box_that_is_also_read_is_ticked(self, keyword, action, read, read_first):
+        pair = [_step(read, description="terms box", value="checked"), _step(keyword, description="terms box")]
+        elements, step_element_ids = build_elements([OPEN, *(pair if read_first else reversed(pair))])
+        assert elements == [{"id": "elem_1", "description": "terms box", "action": action, "group": False}]
+        assert step_element_ids == {1: "elem_1", 2: "elem_1"}
+
+    @pytest.mark.parametrize("first, second, action", [
+        ("Check Checkbox", "Uncheck Checkbox", "check"), ("Uncheck Checkbox", "Check Checkbox", "uncheck"),
+        ("Click", "Check Checkbox", "click"),
+    ])
+    def test_of_two_steps_on_one_box_the_first_is_performed_and_the_second_only_logged(self, first, second, action, caplog):
+        steps = [OPEN, _step(first, description="terms box"), _step(second, description="terms box")]
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            elements, step_element_ids = build_elements(steps)
+        assert elements == [{"id": "elem_1", "description": "terms box", "action": action, "group": False}]
+        assert step_element_ids == {1: "elem_1", 2: "elem_1"}
+        assert f"({second})" in caplog.text and "(signal: plan-step-not-sent)" in caplog.text
+
+    def test_a_click_after_a_tick_is_a_second_click(self):
+        elements, _ = build_elements([OPEN, _step("Check Checkbox", description="terms box"), _step("Click", description="terms box")])
+        assert (elements[0]["action"], elements[0]["then"]) == ("check", ["click it again"])
+
+    # ── a file: its NAME is sent, never the folder it stands in ─────────────
+
+    FILE_FIELD = {"id": "elem_1", "description": "choose file input", "group": False}
+
+    @pytest.mark.parametrize("path, name", [
+        ("/usr/share/common-licenses/Apache-2.0", "Apache-2.0"),
+        ("C:\\Users\\me\\files\\cv.pdf", "cv.pdf"), ("C:\\\\Users\\\\me\\\\cv.pdf", "cv.pdf"), ("C:cv.pdf", "cv.pdf"),
+        ("\\\\server\\share\\my cv.pdf", "my cv.pdf"), ("C:\\files/mixed/cv.pdf", "cv.pdf"),
+        ("customers.csv", "customers.csv"), ('"customers.csv"', "customers.csv"),
+        ("${CURDIR}${/}customers.csv", "customers.csv"), ("${CURDIR}/files/customers.csv", "customers.csv"),
+        ("%{HOME}/customers.csv", "customers.csv"), ("{{FOLDER}}/customers.csv", "customers.csv"),
+    ])
+    @pytest.mark.parametrize("keyword", ["Upload File By Selector", "Upload File", "Choose File", "Set Input Files"])
+    def test_an_upload_sends_the_file_name_alone(self, keyword, path, name):
+        elements, step_element_ids = build_elements([OPEN, _step(keyword, description="choose file input", value=path)])
+        assert elements == [{**self.FILE_FIELD, "action": "upload", "value": name, "locate_only": True}]
+        assert step_element_ids == {1: "elem_1"}
+
+    @pytest.mark.parametrize("path", [
+        None, "", "  ", "{{CV_FILE}}", "/files/{{CV_FILE}}", "${UPLOAD_FILE}", "${CURDIR}/${name}.csv", "%{CV}",
+        "/usr/share/common-licenses/", "C:\\Users\\me\\", "..", "../..", ".",
+    ])
+    @pytest.mark.parametrize("keyword", ["Upload File By Selector", "Set Input Files"])
+    def test_a_file_whose_name_the_plan_does_not_tell_is_only_located(self, keyword, path, caplog):
+        """As before the upload action: browser-service finds the field and chooses no file."""
+        steps = [OPEN, _step(keyword, description="choose file input", value=path)]
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert build_elements(steps)[0] == [{**self.FILE_FIELD, "action": "get_text", "locate_only": True}]
+        assert f"({keyword})" in caplog.text and "(signal: plan-step-not-sent)" in caplog.text
+
+    @pytest.mark.parametrize("other", ["Click", "Get Text", "Wait For Elements State", "Hover"])
+    @pytest.mark.parametrize("upload_first", [True, False])
+    def test_the_file_is_chosen_whatever_else_the_plan_does_with_the_field(self, other, upload_first):
+        pair = [_step("Upload File By Selector", description="choose file input", value="/a/cv.pdf"),
+                _step(other, description="choose file input", value="x")]
+        elements, _ = build_elements([OPEN, *(pair if upload_first else reversed(pair))])
+        assert [(e["action"], e["value"]) for e in elements] == [("upload", "cv.pdf")]
+
+    @pytest.mark.parametrize("next_step", [_step("Click", description="choose file input"),
+                                           _step("Press Keys", description="choose file input", value="Enter")])
+    def test_nobody_is_told_to_open_the_browsers_own_file_window(self, next_step):
+        """A click or Enter on a file field opens a native window that hangs the session."""
+        upload = _step("Upload File By Selector", description="choose file input", value="/a/cv.pdf")
+        elements, _ = build_elements([OPEN, upload, next_step])
+        assert "then" not in elements[0]
+
+    def test_the_writer_still_gets_the_whole_path(self):
+        upload = _step("Upload File By Selector", description="choose file input", value="/a/b/cv.pdf")
+        sent = []
+        result = identify_elements([OPEN, upload], "q", run_tool=lambda elements, *_: sent.extend(elements) or {
+            "status": "success", "locator_mapping": {"elem_1": _mapping_entry()}})
+        assert (sent[0]["value"], result["steps"][1]["value"]) == ("cv.pdf", "/a/b/cv.pdf")
+
     def test_no_locator_steps_build_no_elements(self):
         elements, step_element_ids = build_elements([OPEN, CLOSE, _step("Should Be True")])
         assert elements == []
@@ -687,7 +779,7 @@ class TestBuildElements:
         assert elements == [{
             "id": "elem_1",
             "description": "Dashboard heading",
-            "action": "get_text",  # unchanged: browser-service's prompts stay byte-identical
+            "action": "hover" if keyword == "Hover" else "get_text",  # an upload here names no file
             "group": keyword == "Get Element Count",
             "locate_only": True,
         }]
@@ -722,8 +814,41 @@ class TestBuildElements:
             _step("Hover", description="Products menu"),
             _step("Wait For Elements State", description="Products menu", value="visible"),
         ]
-        elements, _ = build_elements(steps)
-        assert elements[0]["locate_only"] is True
+        for pair in (steps[1:], steps[:0:-1]):
+            elements, _ = build_elements([OPEN, *pair])
+            assert elements == [{"id": "elem_1", "description": "Products menu", "action": "hover", "group": False,
+                                 "locate_only": True}]
+
+    # ── hover: the mouse is moved there, so what it opens can be found ──────
+
+    HOVER = _step("Hover", description="Products menu")
+    CLICK_MENU = _step("Click", description="Products menu")
+    READ_MENU = _step("Get Text", description="Products menu")
+    MENU = {"description": "Products menu", "group": False}
+
+    @pytest.mark.parametrize("read", ["Get Text", "Get Attribute"])
+    @pytest.mark.parametrize("hover_first", [True, False])
+    def test_a_hovered_element_that_is_also_read_is_found_twice(self, read, hover_first):
+        """browser-service guards a READ against a locator that holds the value it reads; a hover would lose that guard."""
+        pair = [self.HOVER, _step(read, description="Products menu", value="Products")]
+        elements, step_element_ids = build_elements([OPEN, *(pair if hover_first else reversed(pair))])
+        found = {e["action"]: {k: v for k, v in e.items() if k not in ("id", "action")} for e in elements}
+        assert found == {"hover": {**self.MENU, "locate_only": True}, "get_text": self.MENU}
+        assert [e["action"] for e in elements] == (["hover", "get_text"] if hover_first else ["get_text", "hover"])
+        assert step_element_ids == {1: "elem_1", 2: "elem_2"}
+
+    @pytest.mark.parametrize("steps", [
+        [HOVER, CLICK_MENU], [CLICK_MENU, HOVER], [HOVER, CLICK_MENU, READ_MENU], [READ_MENU, HOVER, CLICK_MENU]])
+    def test_a_click_takes_the_mouse_there_too(self, steps):
+        elements, step_element_ids = build_elements([OPEN, *steps])
+        assert elements == [{"id": "elem_1", **self.MENU, "action": "click"}]
+        assert set(step_element_ids.values()) == {"elem_1"}
+
+    def test_a_hover_that_names_no_element_is_a_placeholder_like_a_click(self):
+        plan = [OPEN, _step("Hover")]
+        elements, ids = build_elements(plan)
+        assert (elements, ids) == ([], {})
+        assert merge_locators(plan, ids, {})[1]["found"] is False
 
     # ── group mark: may this element's locator match several elements? ───────
 
@@ -791,6 +916,275 @@ class TestBuildElements:
                 patch.object(tool, "_breaker_record_failure"):
             tool.BatchBrowserUseTool()._run(elements=elements, url="https://shop.example.com")
         assert [e["group"] for e in sent["elements"]] == [True, False]
+
+
+# ─── the steps after an element, named to the browser AI (`then`) ────────────
+
+FILL = _step("Fill Text", description="search box", value="milk")
+CLICK = _step("Click", description="add button")
+READ = _step("Get Text", description="cart count")
+BACK = _step("Go Back")
+
+
+def _key(name, description=None):
+    return _step("Press Keys", description=description, value=name)
+
+
+def _loop(kind, step):
+    return {**step, "loop_type": kind}
+
+
+def _thens(*steps):
+    """`then` of every element, in order; None where the element carries no such key."""
+    return [e.get("then") for e in build_elements([OPEN, *steps])[0]]
+
+
+class TestFollowingSteps:
+
+    @pytest.mark.parametrize("steps, then", [
+        ([FILL, _key("Enter", "search box")], ["press Enter"]),
+        ([FILL, _step("Press Key", description="search box", value="Tab")], ["press Tab"]),
+        ([FILL, _key("Enter")], ["press Enter"]),  # the planner's own example names no element
+        ([FILL, _step("Keyboard Key", value="Enter")], ["press Enter"]),
+        ([FILL, _step("Keyboard Key", description="search box", value="press    Enter")], ["press Enter"]),
+        ([CLICK, CLICK], ["click it again"]),
+        ([CLICK, _step("Click Element", description="add button"), CLICK], ["click it again", "click it again"]),
+        ([CLICK, BACK], ["go back"]),
+        ([READ, BACK], ["go back"]),
+        ([CLICK, BACK, CLICK], ["go back", "click it again"]),
+        ([FILL, _key("Tab", "search box"), _key("Enter", "search box")], ["press Tab", "press Enter"]),
+        ([FILL, _key("Tab    Enter", "search box")], ["press Tab", "press Enter"]),
+        ([FILL, _key("Enter", "search box"), BACK], ["press Enter", "go back"]),
+        # steps that change nothing on the page do not end the chain
+        ([CLICK, _step("Sleep", value="1s"), _step("Should Be True"), _step("Get Text", description="add button"),
+          _step("Get Title"), CLICK], ["click it again"]),
+    ])
+    def test_a_step_that_directly_follows_is_named(self, steps, then):
+        assert _thens(*steps) == [then]
+
+    @pytest.mark.parametrize("value, told", [
+        ("ENTER", "press Enter"), ("Return", "press Enter"), ("esc", "press Escape"), ("ARROW_DOWN", "press ArrowDown"),
+        ("Page Down", "press PageDown"), ("Enter key", "press Enter"), ("CTRL+a", "press Control+a"),
+        ("Shift+Tab", "press Shift+Tab"), ("f5", "press F5"), ("5", "press 5"), ("+", "press +"),
+        ("hello world", None), ("hunter2", None), ("{{SHOP_PW}}", None), ("${key}", None), ("", None), (None, None),
+        ("down    Shift", None), ("Hyper+a", None), ("Control+", None),
+    ])
+    def test_only_a_named_key_is_told_never_a_text(self, value, told):
+        assert _thens(FILL, _key(value, "search box")) == [[told] if told else None]
+
+    @pytest.mark.parametrize("steps, thens", [
+        # a step on another element in between, a new one or one seen before
+        ([FILL, READ, _key("Enter", "search box")], [None, None]),
+        ([READ, FILL, READ, _key("Enter", "search box")], [None, None]),
+        ([FILL, CLICK, FILL, _step("Keyboard Key", value="Enter")], [None, None]),
+        # a navigation in between: the key belongs to the new page, where no element stands yet
+        ([FILL, _step("Go To", value="https://example.com/b"), _step("Keyboard Key", value="Enter"), READ], [None, None]),
+        # a key before any element
+        ([_step("Keyboard Key", value="Escape"), CLICK], [None]),
+        # a second fill is not told, and nothing after it either: the key would act on the first text
+        ([FILL, _step("Fill Text", description="search box", value="bread"), _key("Enter", "search box")], [None]),
+        # a key on an element of its own: browser-service clicks it, and Enter after a click on a button acts twice
+        ([_key("Enter", "Order button")], [None]),
+        ([READ, _key("Enter", "cart count"), _key("Tab", "cart count")], [None]),
+        # not on the list
+        ([CLICK, _step("Double Click Element", description="add button")], [None]),
+        ([CLICK, _step("Click With Options", description="add button")], [None]),
+        ([CLICK, _step("Reload")], [None]),
+        ([CLICK, _step("Click"), CLICK], [None]),  # a click that names no element
+        # a step under a condition may not run
+        ([FILL, {**_key("Enter", "search box"), "condition_type": "IF"}], [None]),
+        ([FILL, {**BACK, "condition_value": "${shown}"}], [None]),
+        # the key stood before the click, which browser-service performs on the element's first turn
+        ([READ, _step("Keyboard Key", value="Tab"), _step("Click", description="cart count")], [None]),
+    ])
+    def test_any_other_step_is_not_told(self, steps, thens, caplog):
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert _thens(*steps) == thens
+        assert "(signal: plan-step-not-sent)" in caplog.text
+
+    def test_the_log_line_never_holds_a_value(self, caplog):
+        with caplog.at_level(logging.DEBUG):
+            _thens(FILL, _step("Fill Text", description="search box", value="hunter2"), _key("hunter2", "search box"))
+        assert "Fill Text" in caplog.text and "hunter2" not in caplog.text
+
+    def test_a_plan_whose_steps_all_have_their_own_element_logs_nothing(self, caplog):
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert _thens(_step("New Browser"), _step("New Context"), FILL,
+                          _step("Wait For Elements State", description="results list"),
+                          CLICK, READ, _step("Should Be True"), CLOSE) == [None] * 4
+        assert caplog.text == ""
+
+    MONTH = _loop("UNTIL", _step("Get Text", description="month label", value="September 2026"))
+    ARROW = _loop("REPEAT", _step("Click", description="next arrow"))
+
+    def test_a_repeated_click_is_told_with_its_end(self):
+        until = 'click it again until month label shows "September 2026"'
+        assert _thens(self.ARROW, self.MONTH) == [[until], None]
+        assert _thens(_step("Click", description="next arrow"), self.ARROW, self.MONTH) == [[until], None]
+        assert _thens(_step("Wait For Elements State", description="next arrow"), self.ARROW, self.MONTH) == [[until], None]
+
+    @pytest.mark.parametrize("steps", [
+        [_loop("REPEAT", CLICK), ARROW, MONTH],  # a calculator: several steps repeat
+        [ARROW, _loop("REPEAT", CLICK), MONTH],
+        [ARROW, READ, MONTH],  # the end does not follow
+        [ARROW, READ],
+        [ARROW, _loop("UNTIL", _step("Get Text", description="month label", value="{{MONTH}}"))],
+        [ARROW, _loop("UNTIL", _step("Get Text", description="month label"))],
+        [ARROW, _loop("UNTIL", _step("Get Text", value="September 2026"))],
+        [ARROW, _loop("UNTIL", _step("Wait For Elements State", description="month label", value="visible"))],
+        [ARROW, {**MONTH, "step_description": "Read the month label until it no longer shows September 2026"}],
+        [_loop("REPEAT", _key("ArrowRight", "slider")), MONTH],
+    ])
+    def test_a_loop_that_is_not_one_click_with_a_text_at_its_end_is_not_told(self, steps):
+        assert not any(_thens(*steps))
+
+    def test_the_words_go_to_the_tool_and_never_to_the_writer(self):
+        sent = []
+        result = identify_elements(
+            [OPEN, FILL, _key("Enter", "search box")], "q",
+            run_tool=lambda elements, *_: sent.extend(elements) or {
+                "status": "success", "locator_mapping": {"elem_1": _mapping_entry()}})
+        assert sent[0]["then"] == ["press Enter"]
+        assert not any("then" in step for step in result["steps"])
+
+
+# ─── the text a check expects (`shows`), and two checks of one description ───
+
+AREA = "upload result area"
+
+
+def _verify(text, description=AREA, said=None, **extra):
+    return {**_step("Get Text", description=description, value=text, **extra),
+            "step_description": said or f"Verify the page shows '{text}'"}
+
+
+def _shown(*steps):
+    """(description, action, shows) of every element, in order."""
+    return [(e["description"], e["action"], e.get("shows")) for e in build_elements([OPEN, *steps])[0]]
+
+
+class TestExpectedText:
+
+    @pytest.mark.parametrize("steps", [
+        [_verify("Apache-2.0")],
+        [_verify("Apache-2.0"), _verify("  Apache-2.0 ")],
+        [_step("Wait For Elements State", description=AREA, value="visible"), _verify("Apache-2.0")],
+        [_verify("Apache-2.0"), _step("Wait For Elements State", description=AREA, value="visible")],
+        [_step("Get Text", description=AREA), _verify("Apache-2.0")],
+    ])
+    def test_the_text_a_check_expects_is_sent(self, steps):
+        assert _shown(*steps) == [(AREA, "get_text", "Apache-2.0")]
+
+    @pytest.mark.parametrize("step", [
+        # the text must NOT be there
+        _verify("Error", said="Verify the page does not show 'Error'"), _verify("Error", said="Check that Error is gone"),
+        _verify("Error", said="Verify the result area shows no Error"), _verify("Error", said="Verify it doesn't say Error"),
+        # a stored secret, a variable
+        _verify("{{USER}}"), _verify("Welcome {{USER}}"), _verify("${name}"),
+        # a state, a count, an attribute, a class
+        _verify("visible"), _step("Wait For Elements State", description=AREA, value="visible"),
+        _step("Get Element Count", description=AREA, value="3"), _step("Get Attribute", description=AREA, value="title"),
+        _step("Get Classes", description=AREA, value="invalid"),
+        # the name of what is read, not a text the page must show
+        _verify("product_price"), _verify("Product Name", said="Get the product name"),
+        # a check that depends on something
+        _verify("Sold out", condition_type="IF"), _verify("5", condition_expression="'5' not in $text"),
+        _verify(None, said="Verify the result area"), _verify("", said="Verify the result area"),
+    ])
+    def test_no_text_is_sent_for_any_other_step(self, step):
+        assert [shows for _, _, shows in _shown(step)] == [None]
+
+    def test_a_no_inside_the_text_itself_is_no_must_not(self):
+        assert _shown(_verify("No results found")) == [(AREA, "get_text", "No results found")]
+
+    def test_a_group_gets_no_text(self):
+        """Every row is meant; a text would send the browser AI to the one that shows it."""
+        assert _shown(_verify("Cierra", description="table rows")) == [("table rows", "get_text", None)]
+
+    def test_an_element_that_is_clicked_or_filled_gets_no_text(self):
+        for act in (_step("Click", description=AREA), _step("Fill Text", description=AREA, value="x")):
+            for pair in ([act, _verify("On")], [_verify("On"), act]):
+                assert _shown(*pair) == [(AREA, action_for_keyword(act["keyword"]), None)]
+
+    def test_the_end_of_a_loop_shows_its_text_only_when_the_loop_is_told(self):
+        arrow, five = _loop("REPEAT", CLICK), _loop("UNTIL", _step("Get Text", description="screen", value="5"))
+        assert _shown(arrow, five)[-1] == ("screen", "get_text", "5")
+        assert _shown(_loop("REPEAT", FILL), arrow, five)[-1] == ("screen", "get_text", None)  # one round: it shows another number
+
+    @pytest.mark.parametrize("lost", [
+        [FILL, _step("Fill Text", description="search box", value="bread")], [_step("Reload")], [_step("Click")],
+        [_key("Enter", "Order button")],
+    ])
+    def test_after_a_step_nobody_does_no_text_is_promised(self, lost):
+        assert _shown(*lost, _verify("2 items"))[-1] == (AREA, "get_text", None)
+
+
+    def test_a_text_that_shows_only_after_a_told_step_is_not_promised(self):
+        """The element is found at its own turn, before the browser goes back."""
+        elements, _ = build_elements([OPEN, _step("Get Text", description="page title"), _step("Go Back"), _verify("Home", "page title")])
+        assert [(e["then"], e.get("shows")) for e in elements] == [(["go back"], None)]
+
+
+class TestTwoChecksOfOneDescription:
+
+    def test_different_texts_are_two_elements_and_every_step_keeps_one(self):
+        steps = [OPEN, _step("Wait For Elements State", description=AREA, value="visible"), _verify("File Uploaded!"),
+                 _verify("Apache-2.0"), _verify("File Uploaded!"), _verify("16")]
+        elements, step_element_ids = build_elements(steps)
+        assert elements == [
+            {"id": f"elem_{n}", "description": AREA, "action": "get_text", "group": False, "shows": text}
+            for n, text in enumerate(["File Uploaded!", "Apache-2.0", "16"], 1)]
+        assert step_element_ids == {1: "elem_1", 2: "elem_1", 3: "elem_2", 4: "elem_1", 5: "elem_3"}
+
+    @pytest.mark.parametrize("second", [_verify("apache-2.0"), _verify("Apache-2.0", said="Get the file name"), _verify(None),
+                                        _verify("Error", said="Verify there is no Error")])
+    def test_the_same_text_or_none_stays_one_element(self, second):
+        assert _shown(_verify("Apache-2.0"), second) == [(AREA, "get_text", "Apache-2.0")]
+
+    def test_a_text_that_changes_with_a_click_is_found_after_the_click(self):
+        toggle, on, off = _step("Click", description="mode switch"), _verify("On", "mode switch"), _verify("Off", "mode switch")
+        steps = [OPEN, off, toggle, on, toggle, off]
+        elements, step_element_ids = build_elements(steps)
+        assert [(e["action"], e.get("shows")) for e in elements] == [("click", None), ("click", None)]
+        assert step_element_ids == {1: "elem_1", 2: "elem_1", 3: "elem_2", 4: "elem_2", 5: "elem_1"}
+        assert [(e["action"], e.get("shows")) for e in build_elements(steps[:4])[0]] == [("click", None), ("get_text", "On")]
+
+    @pytest.mark.parametrize("steps, count", [
+        # all rows are meant by both checks
+        ([_verify("Cierra", "table rows"), _verify("39", "table rows")], 1),
+        ([_verify("Cierra", "table row"), _verify("39", "table row"), _step("Get Elements", description="table row")], 1),
+        # the second click on the button is not performed: the page still shows 1 item
+        ([CLICK, _verify("1 item"), CLICK, _verify("2 items")], 2),
+        # a dropdown: the check after the pick reads by the pick's own locator
+        ([_verify("Choose"), _step("Select Options By", description=AREA, value="Red"), _verify("Red")], 1),
+        ([_step("Select Options By", description=AREA, value="Red"), _verify("Red"), _verify("#f00")], 1),
+    ])
+    def test_where_one_element_serves_both_checks_as_before(self, steps, count):
+        assert len(build_elements([OPEN, *steps])[0]) == count
+
+    def test_a_check_on_the_next_page_is_found_there(self):
+        elements, _ = build_elements([OPEN, _verify("A", "page title"), _step("Go To", value="https://example.com/b"),
+                                      _verify("B", "page title")])
+        assert [(e["shows"], e.get("navigate_before")) for e in elements] == [("A", None), ("B", "https://example.com/b")]
+
+    def test_every_step_gets_the_locator_of_its_own_element(self):
+        plan = [OPEN, _verify("File Uploaded!"), _verify("Apache-2.0")]
+        mapping = {"elem_1": _mapping_entry(locator="css=h3"), "elem_2": _mapping_entry(locator="css=#uploaded-files")}
+        result = identify_elements(plan, "q", run_tool=lambda *_: {"status": "success", "locator_mapping": mapping})
+        assert [s.get("locator") for s in result["steps"]] == [None, "css=h3", "css=#uploaded-files"]
+        assert not any("shows" in step for step in result["steps"])
+        assert result["summary"] == {"total_elements": 2, "found": 2, "not_found": 0}
+        mapping["elem_2"] = {"found": False}
+        result = identify_elements(plan, "q", run_tool=lambda *_: {"status": "success", "locator_mapping": mapping})
+        assert [s.get("found") for s in result["steps"]] == [None, True, False]
+        assert result["not_found"] == [{"cause": "not_found", "description": AREA}]
+
+    def test_a_change_wait_pairs_each_read_with_its_own_mark(self):
+        plan = [OPEN, _verify("0 items", "cart label"), CLICK, _verify("1 item", "cart label")]
+        _, ids = build_elements(plan)
+        mapping = {"elem_1": _entry("id=empty"), "elem_2": _entry("id=add"), "elem_3": _entry("id=cart", changed_by_action="elem_2")}
+        assert ids == {1: "elem_1", 2: "elem_2", 3: "elem_3"}
+        assert change_waits_from(plan, ids, mapping) == [{"read_locator": "id=cart", "action_locator": "id=add"}]
 
 
 # ─── merge: stapling the full contract (port checklist #8) ───────────────────
@@ -1388,6 +1782,12 @@ class TestNotFound:
             self._ok({"elem_1": {"found": False}}))
         assert result["not_found"] == [{"cause": "not_found", "description": "search box"}]
 
+    def test_two_elements_of_one_description_are_named_once(self):
+        plan = [OPEN, _step("Hover", description="Products menu"), _step("Get Text", description="Products menu")]
+        result, calls, _ = self._run(plan, self._ok({"elem_1": {"found": False}, "elem_2": {"found": False}}))
+        assert len(calls[0]) == 2
+        assert result["not_found"] == [{"cause": "not_found", "description": "Products menu"}]
+
     def test_step_without_locator_gives_no_entry(self):
         result, _, _ = self._run([OPEN, CLOSE], self._ok({}))
         assert result["not_found"] == []
@@ -1429,6 +1829,12 @@ class TestRecordedDropdown:
         assert check["locator"] == '[id="x"]'
         assert "option_locator" not in check and "option_typed" not in check
         assert check["found"] is True
+
+    def test_a_hover_after_the_pick_still_gets_the_read_locator(self):
+        """The opener's own locator may hold the text it showed before the pick."""
+        entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
+        plan = [OPEN, self.CHOOSE, _step("Hover", description="colour dropdown")]
+        assert self._merge(plan, self.IDS, entry)[2]["locator"] == '[id="x"]'
 
     def test_read_locator_drops_the_old_text_alternatives(self):
         entry = self._entry(option_locator="css=li >> text=Red", read_locator='[id="x"]')
@@ -2060,8 +2466,10 @@ def _laptops_then_phones(second_read_description="first product"):
     return steps, mapping
 
 
-def test_a_read_again_after_an_action_first_met_after_it_refuses_the_whole_test(caplog):
+@pytest.mark.parametrize("keyword", ["Click", "Check Checkbox", "Uncheck Checkbox", "Upload File By Selector", "Hover"])
+def test_a_read_again_after_an_action_first_met_after_it_refuses_the_whole_test(caplog, keyword):
     steps, mapping = _laptops_then_phones()
+    steps[2]["keyword"] = keyword
     ids = {0: "elem_1", 1: "elem_2", 2: "elem_3", 3: "elem_2"}   # the two reads fold into elem_2
     with caplog.at_level("WARNING", logger=_EI_LOGGER):
         assert change_waits_from(steps, ids, mapping) == []
