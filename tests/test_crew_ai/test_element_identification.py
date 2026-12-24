@@ -3218,6 +3218,79 @@ def test_a_planned_step_model_is_typed_too(caplog):
     assert signals == [_plain_signal("Fill Secret", "Fill Text")]
 
 
+# ─── a key press that names no element goes to the field the step before it typed into ──
+
+_KEY_SIGNAL = "(signal: plan-key-element)"
+
+
+def _key_run(*steps, caplog):
+    """The steps handed to the assembler (without OPEN), the elements sent to browser-service, and the signal lines."""
+    result, sent, _ = _typing_run([OPEN, *steps], caplog)
+    lines = [r.getMessage() for r in caplog.records if _KEY_SIGNAL in r.getMessage()]
+    return result, result["steps"][1:], sent[0] if sent else [], lines
+
+
+@pytest.mark.parametrize("before", [
+    FILL, _step("Input Text", description="search box", value="milk"), _step("Type Text", description="search box", value="milk"),
+])
+@pytest.mark.parametrize("keyword", ["Press Keys", "Press Key", "press  KEYS"])
+def test_a_key_that_names_no_element_goes_to_the_field_typed_into_before(before, keyword, caplog):
+    press = _step(keyword, value="Enter")
+    result, steps, elements, lines = _key_run(before, press, caplog=caplog)
+    assert len(elements) == 1 and elements[0]["then"] == ["press Enter"]
+    assert steps[1] == {**steps[1], "keyword": keyword, "value": "Enter", "found": True, "locator": "id=f1",
+                        "element_description": before["element_description"]}
+    assert result["not_found"] == [] and result["summary"] == {"total_elements": 1, "found": 1, "not_found": 0}
+    assert len(lines) == 1
+    assert "element_description" not in press  # the caller's plan stays as it is
+
+
+def test_several_keys_in_a_row_go_to_the_same_element(caplog):
+    _, steps, elements, lines = _key_run(FILL, _key("ArrowDown"), _key("Enter"), caplog=caplog)
+    assert [s["locator"] for s in steps] == ["id=f1"] * 3
+    assert elements[0]["then"] == ["press ArrowDown", "press Enter"]
+    assert len(lines) == 2
+
+
+def test_a_key_that_names_its_element_keeps_it(caplog):
+    _, steps, _, lines = _key_run(FILL, _key("Enter", "password field"), caplog=caplog)
+    assert (steps[1]["element_description"], steps[1]["locator"]) == ("password field", "id=f2")
+    assert lines == []
+
+
+@pytest.mark.parametrize("before", [
+    [],
+    [_step("New Page", value="https://example.com/b")],
+    [FILL, _step("Go To", value="https://example.com/b")],
+    [FILL, _step("Keyboard Key", value="press    Tab")],
+    [FILL, _step("Should Be True", condition_expression="$price < 9999")],
+    [_step("Click")],                                              # names no element itself
+    [FILL, _key("Tab", "search box")],                             # Tab moves on to the next field
+    [FILL, _key("Shift+Tab")],
+    [FILL, _key("Tab    Enter", "search box")],
+    [CLICK],                                                       # it may have opened a dialog that took the focus
+    [CLICK, _key("Escape")],
+    [_step("Check Checkbox", description="terms checkbox")],
+    [_step("Check Element Visibility", description="cart count")],
+    [_step("Select Options By", description="country dropdown", value="label    India")],
+    [FILL, _step("Get Text", description="cart count")],           # only read: the focus is elsewhere
+    [_step("Hover", description="account menu")],                  # only the mouse is there
+    [_step("Upload File By Selector", description="file field", value="C:/a.txt")],  # a key opens the native dialog
+    [_step("Double Click Element", description="add button")],     # a keyword this module does not know
+], ids=lambda steps: steps[-1]["keyword"] + str(steps[-1].get("value") or "") if steps else "no step")
+def test_any_other_key_without_an_element_stays_without_one(before, caplog):
+    result, steps, _, lines = _key_run(*before, _key("Enter"), caplog=caplog)
+    assert steps[-1]["found"] is False
+    assert "locator" not in steps[-1] and "element_description" not in steps[-1]
+    assert {"cause": "no_description", "keyword": "Press Keys"} in result["not_found"]
+    assert len(lines) == (1 if before and before[-1].get("value") == "Shift+Tab" else 0)
+
+
+def test_the_line_about_the_key_never_holds_a_value(caplog):
+    _, _, _, lines = _key_run(_step("Fill Text", description="password field", value="hunter2"), _key("hunter2"), caplog=caplog)
+    assert len(lines) == 1 and "hunter2" not in caplog.text
+
+
 class TestRobotCell:
     """The four-part Robot escaping rule (design 4.5). `typed=True` rows are the `v2` output of
     bench/private/dropdown/stress/make_controls.js on its `VALS`; a locator cell is `v1(css(s))`."""

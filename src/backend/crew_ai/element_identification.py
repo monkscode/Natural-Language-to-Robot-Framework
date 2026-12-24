@@ -11,6 +11,7 @@ Every job the old agent did is a mechanical rule, ported here as code:
   - element descriptions: element_description VERBATIM, with the single
     FORM_ELEMENT_HANDLING exception (rewrite_form_description)
   - keyword→action mapping (action_for_keyword)
+  - a key press that names no element goes to the field the step before it typed into (_name_the_pressed_element)
   - dedup by identical element_description (build_elements); two checks of one description with different texts stay apart
   - `then`: the steps right after an element that browser-service does not perform, in words (_Following)
   - `shows`: the text a check expects its element to show (_expected_text)
@@ -697,6 +698,29 @@ def _then_words(step: dict[str, Any]) -> list[str]:
     if keyword == "go back":
         return ["go back"]
     return ["click it again"] if keyword in _PLAIN_CLICKS and step.get("element_description") else []
+
+
+def _name_the_pressed_element(dict_steps: list[dict[str, Any]]) -> None:
+    """Give each Press Keys / Press Key step that names no element the field the step directly before it typed into, in place.
+
+    The planner's own example writes "Press Keys → Enter" after the typing step. Without an element the step would get the
+    found:false placeholder, and the test would fail at a key the browser AI did press. A second key goes to the same field.
+    Every other step stays as it is: after a click (it may have opened a dialog), a read, a navigation or a Tab nobody knows
+    from the plan what holds the focus, and `Press Keys` would take it away from there.
+    """
+    for index, (before, step) in enumerate(zip(dict_steps, dict_steps[1:]), start=1):
+        if (_normalize_keyword(step.get("keyword")) not in ("press keys", "press key")
+                or (step.get("element_description") or "").strip() or not _element_name(before)):
+            continue
+        if _normalize_keyword(before.get("keyword")) in _KEY_STEPS:
+            if any(key.endswith("Tab") for key in _keys_of(before.get("value"))):
+                continue
+        elif action_for_keyword(before.get("keyword")) != "input":
+            continue
+        step["element_description"] = before["element_description"]
+        # never the step's value: it may be a password
+        logger.info("Plan step %d (%s) names no element: the key goes to the element of the step before it "
+                    "(signal: plan-key-element)", index, step["keyword"])
 
 
 def _hovered_and_read(steps: list[dict[str, Any]]) -> set[str]:
@@ -1578,6 +1602,7 @@ def identify_elements(
 
     dict_steps = [_as_dict(s) for s in steps]
     _type_plan_secrets_as_text(dict_steps)
+    _name_the_pressed_element(dict_steps)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
     elements, step_element_ids = build_elements(dict_steps)
