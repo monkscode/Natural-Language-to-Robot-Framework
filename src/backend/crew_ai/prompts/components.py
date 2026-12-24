@@ -54,8 +54,10 @@ Declare in *** Variables *** every variable that no step sets:
 ```robot
 ${browser}    chromium
 ${headless}    True
+${url}    <the address of the plan's page step>
 ${search_box_locator}    <the step's locator>
 ```
+The browser is chromium, unless a step names another browser.
 For Get Text results: no row here. The line that reads the text creates the variable. Never write a row without a value.
 """
 
@@ -64,7 +66,7 @@ For Get Text results: no row here. The line that reads the text creates the vari
 The 'locator' of a step with found=true was found and tested on the live page. Copy the EXACT value into a variable of the Variables section.
 DO NOT modify, improve or convert it (id=X stays id=X, never xpath=//*[@id='X']). If you think it is wrong, use it anyway and add a comment.
 
-For a step with found=false, use a placeholder. Still generate syntactically valid code: the step stays a LIVE keyword call, NEVER comment out the step:
+For a step with found=false, use a placeholder of this form, with a number or name of its own for each element. Still generate syntactically valid code: the step stays a LIVE keyword call, NEVER comment out the step:
 ```robot
 *** Variables ***
 ${product_locator}    xpath=//PLACEHOLDER_FOR_elem_2
@@ -101,6 +103,7 @@ When you encounter any other step with keyword 'Should Be True' and a 'condition
 *Output Code:*
 `    ${price_numeric}=    Evaluate    float(''.join((re.fullmatch('[^0-9−-]*([−-]?)[^0-9 −-]{0,3}(?<![^A-Za-z][.])(?<!^[.])([0-9]+(?:(?:,[0-9]{2,3})*,[0-9]{3})?(?:[.][0-9]+)?)(?<![0-9][.][0-9]{3})[^0-9]*', $product_price) or {}['not one clear number: ' + $product_price]).groups()).replace(',', ''))`
 `    Should Be True    ${price_numeric} < 9999`
+Convert every number read with `Get Text` first, on both sides of a comparison, also for `==` and `!=`: as text, '1299' < '999' is true.
 Copy that Evaluate line exactly for a number read with `Get Text`, whatever the currency or unit; change only the two variable names (`$product_price` stands in it twice). It reads `₹1,299.50`, `Rs.500`, `-$50` and `45 USD`, and stops with an error on a text it cannot be sure of (`1.299,50`, an empty one): never catch that error. If the step's expression itself picks one number out of a longer text (a split, a regex), keep that expression.
 """
 

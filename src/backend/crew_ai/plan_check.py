@@ -396,8 +396,26 @@ def summary(misses: list[PlanMiss]) -> str:
 _ANY_NAME_RE = re.compile(r"([$@&]\{[^{}]+\}|\$[A-Za-z_]\w*)")
 
 
-def only_adds(before: str, after: str) -> bool:
-    """True when every line of `before` stands in `after`, in the same order.
+def _repeats_an_action(before: str, after: str, steps) -> bool:
+    """True when `after` clicks, types into or selects an element of the plan more often than the plan does, and than
+    `before` did: a second order. An element the plan does not name is not judged, nor is a `Keyboard Key`: the recipes for
+    a drop-down without a `<select>` add a click on the option's text or an Enter for each of them."""
+    def key(locator: str) -> str:
+        return _locator_text(norm_locator(locator))
+
+    def acts(code: str) -> Counter:
+        variables, statements = _parse(code)
+        return Counter((_kind(line.keyword), key(_resolve(line.args[0], variables))) for line in statements if line.args)
+
+    planned = Counter((kind, key(step["locator"])) for step in steps
+                      if step.get("locator") and (kind := _kind(_step_keyword(step))) != "get_text")
+    had, has = acts(before), acts(after)
+    return any(has[act] > max(count, had[act]) for act, count in planned.items())
+
+
+def only_adds(before: str, after: str, steps=None) -> bool:
+    """True when every line of `before` stands in `after`, in the same order, and no action of the plan (`steps`) is
+    taken once more than the plan asks.
 
     One thing may change: a name nothing sets, where it stands; the rest of its line may not. The spaces between cells,
     comments and blank lines do not count. The indent does: a line put into an IF may never run.
@@ -412,4 +430,4 @@ def only_adds(before: str, after: str) -> bool:
                        for at, part in enumerate(_ANY_NAME_RE.split(line)))
         if not any(re.fullmatch(form, other) for other in left):
             return False
-    return True
+    return not _repeats_an_action(before, after, steps or ())

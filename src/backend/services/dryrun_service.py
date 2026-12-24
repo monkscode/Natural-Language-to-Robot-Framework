@@ -642,7 +642,8 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     `plan_steps` (`RunCrewResult.plan_steps`): the steps the test was written from. What they ask for and the test
     lacks (`plan_check.plan_misses`) goes to ONE repair, together with the dryrun's errors if there are any, and inside
     the same MAX_DRYRUN_FIXES budget: the most model calls a generation can cost stay what they were. A test that passed
-    the dryrun is only replaced by one that passes too, lacks less and still holds its every line (`plan_check.only_adds`).
+    the dryrun is only replaced by one that passes too, lacks less, still holds its every line and takes no action of the
+    plan once more than the plan does (`plan_check.only_adds`).
     What is still missing at the end is delivered, with one WARNING.
 
     `option_cells` (`RunCrewResult.option_cells`, Task 6): every repaired test is checked for them
@@ -815,8 +816,8 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     break
                 # The finished test is asked first (there the chain has mended what the model copied wrongly), then the
                 # model's own answer: a check it adds can make the chain change a line above (a select's `Get Text`).
-                if good is not None and not (only_adds(_handed(good[0]), _handed(new_code))
-                                             or only_adds(_handed(good[0]), _written_code(task_output))):
+                if good is not None and not (only_adds(_handed(good[0]), _handed(new_code), plan_steps)
+                                             or only_adds(_handed(good[0]), _written_code(task_output), plan_steps)):
                     logger.info("🔬 Plan check: run_id=%s the repair changed more than what was missing — the test that passed "
                                 "before it is delivered (signal: plan-check-repair-refused)", run_id)
                     break

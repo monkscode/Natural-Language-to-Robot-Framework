@@ -21,6 +21,7 @@ _BODIES = {
     "Open Browser, then a Go To": "    Open Browser    https://x.test    chrome\n    Go To    https://x.test/cart\n",
     "a context and a late Go To": "    New Context    locale=de-DE\n    Set Browser Timeout    30s\n    Go To    https://x.test\n",
     "quoted and pasted page text": _READ + "    Should Be True    'undefined' not in \"$x\" and len(${x}.strip()) > 0\n",
+    "a page text beside a number": _READ + "    Should Be True    $x != 0 and 9999 > ${x}.strip()\n    Should Be True    $x == 6\n",
     "a name inside a generator": _READ + r"    Should Be True    any(re.search(p, $x) for p in ['\d+', 'Tue'])" + "\n",
     "patterns": _READ + "    Should Match Regexp    ${x}    \\$\\d+\\.\\d{2}\n    Get Text    id=a    matches    #\\d+\n",
     "texts that start with a hash": _READ + "    ${want}=    Set Variable    #1234\n    Should Contain    ${x}    ${want}\n"

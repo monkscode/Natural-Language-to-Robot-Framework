@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.backend.crew_ai.plan_check import _compared_words
+from src.backend.crew_ai.plan_check import _compared_words, unset_names
 from src.backend.crew_ai.prompts.components import PromptComponents
 from src.backend.services.dryrun_service import extract_and_normalize_robot_code
 
@@ -575,6 +575,11 @@ class TestAssemblerValidationExamples:
         assert said.endswith("If the step's expression itself picks one number out of a longer text (a split, a regex), "
                              "keep that expression.")
 
+    def test_every_number_read_is_converted_on_both_sides(self):
+        assert ("Convert every number read with `Get Text` first, on both sides of a comparison, also for `==` and `!=`: "
+                "as text, '1299' < '999' is true.") in PromptComponents.VALIDATION_RULES.splitlines()
+        assert '1299' < '999'
+
     def test_the_examples_survive_json_robot_and_the_cleanup(self):
         lines = _example_lines(PromptComponents.VALIDATION_RULES)
         assert len(lines) == 4
@@ -664,6 +669,31 @@ class TestPromptsAgreeWithTheCode:
                 "Never write a row without a value.") in PromptComponents.VARIABLE_DECLARATION_RULES.splitlines()
         assert not [ln for text in _texts().values() for ln in text.splitlines() if re.fullmatch(r"\$\{\w+\}\s*", ln)]
         assert "no initial value needed" not in PromptComponents.VARIABLE_DECLARATION_RULES
+
+    def test_the_opening_names_no_address_of_its_own(self):
+        """A copied `https://example.com` opens the wrong site, and a check that a text is absent passes there. A copied
+        `${url}` without its row is a name without a value, which the plan check reports."""
+        from src.backend.crew_ai.library_context.browser_context import BrowserLibraryContext
+
+        assert "${url}    <the address of the plan's page step>" in PromptComponents.VARIABLE_DECLARATION_RULES.splitlines()
+        context = BrowserLibraryContext()
+        for text in (context.core_rules, context.code_assembly_context):
+            assert [ln.split() for ln in text.splitlines() if "New Page" in ln] == [["New", "Page", "${url}"]]
+            assert "http" not in text
+            opening = "\n".join(ln for ln in text.splitlines() if re.match(r"\s+New (?:Browser|Context|Page)    ", ln))
+            assert unset_names(f"*** Variables ***\n${{browser}}    chromium\n${{headless}}    True\n\n"
+                               f"*** Test Cases ***\nT\n{opening}\n") == ["${url}"]
+
+    def test_the_browser_is_the_one_a_step_names(self):
+        rules = PromptComponents.VARIABLE_DECLARATION_RULES.splitlines()
+        assert "${browser}    chromium" in rules
+        assert "The browser is chromium, unless a step names another browser." in rules
+
+    def test_each_element_that_was_not_found_has_a_placeholder_of_its_own(self):
+        """Two elements with the example's `elem_2` share one locator, and one repair of it would serve both."""
+        assert ("use a placeholder of this form, with a number or name of its own for each element."
+                in PromptComponents.LOCATOR_RULES)
+        assert "xpath=//PLACEHOLDER_FOR_elem_2" in PromptComponents.LOCATOR_RULES
 
     def test_planner_and_writer_show_the_same_price_condition(self):
         """`${float(product_price...) < 9999}` is no Robot variable: copied into a test it fails on a right page."""

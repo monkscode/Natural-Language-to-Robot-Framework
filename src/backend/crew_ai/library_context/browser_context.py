@@ -62,7 +62,7 @@ class BrowserLibraryContext(LibraryContext):
    ```robot
    New Browser    ${browser}    headless=${headless}
    New Context    viewport={'width': 1920, 'height': 1080}
-   New Page    https://example.com
+   New Page    ${url}
    ```
 
 2. **VIEWPORT:** always give New Context that size ("viewport=None" does NOT do it). In a small
@@ -127,7 +127,7 @@ ${headless}    True
 Generated Test
     New Browser    ${browser}    headless=${headless}
     New Context    viewport={'width': 1920, 'height': 1080}
-    New Page    https://example.com
+    New Page    ${url}
     # Test steps here
     Close Browser
 ```

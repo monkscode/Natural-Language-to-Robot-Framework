@@ -6,6 +6,7 @@ element is a name Robot cannot see there; `\\d{2}` reaches `re` as `d{2}`, so "d
 Run against Robot 7.3.2 with a right and a broken page on 2026-12-23.
 """
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -115,6 +116,90 @@ def test_only_a_variable_that_always_holds_page_text_is_touched(read, check):
 def test_an_expression_that_works_or_is_not_clear_stays(step):
     code = _file(_READ, step)
     assert rewrite_check_expressions(code) == code
+
+
+def _number(name: str) -> str:
+    """What the rewrite writes for a page text beside a number."""
+    return (f"float((re.fullmatch('-?[0-9]+([.][0-9]+)?(?<![.][0-9]{{3}})', ${name}.strip()) "
+            f"or {{}}['not one clear number: ' + ${name}])[0])")
+
+
+_TWO_READS = (_READ, "${y}=    Get Text    id=b")
+
+
+@pytest.mark.parametrize("old, new", [
+    ("$x != 0", "X != 0"),
+    ("$x == 6", "X == 6"),
+    ("$x < 9999", "X < 9999"),
+    ("9999 >= $x", "9999 >= X"),
+    ("$x > -5", "X > -5"),
+    ("12.5 <= $x", "12.5 <= X"),
+    ("0 < $x < 100", "0 < X < 100"),
+    ("not ($x) == 0", "not (X) == 0"),
+    ("x == 6", "X == 6"),  # the rule above writes `$x` first
+    ("\"${x}\" != 0", "X != 0"),
+    # every part of an `and`, an `or` and a `not` by itself
+    ("$x != 0 and $y == 6 and 'a' in $y", "X != 0 and Y == 6 and 'a' in $y"),
+    ("$x != 0 or $y < 5", "X != 0 or Y < 5"),
+    ("not ($x == 0 or $x == '')", "not (X == 0 or $x == '')"),
+])
+def test_a_page_text_beside_a_number_is_compared_as_a_number(old, new):
+    new = new.replace("X", _number("x")).replace("Y", _number("y"))
+    fixed = rewrite_check_expressions(_file(*_TWO_READS, f"Should Be True    {old}    msg=no    # why"))
+    assert fixed == _file(*_TWO_READS, f"Should Be True    {new}    msg=no    # why")
+    assert rewrite_check_expressions(fixed) == fixed
+    out = _chain(_file(*_TWO_READS, f"Should Be True    {old}"))
+    assert f"    Should Be True    {new}    msg='{new}' should be true. " in out and _chain(out) == out
+
+
+@pytest.mark.parametrize("check", [
+    "Should Be True    $x == '6' or '0' != $x",  # a quoted number is a text
+    "Should Be True    $x < $y and $x != $y",
+    "Should Be True    $x == ${limit}",
+    "Should Be True    $x == True",
+    "Should Be True    float($x) == 6 and len($x) > 0 and $x.count('a') == 2 and $x[0] != 0",
+    "Should Be True    $x + 1 == 6 and $x == 6 + 1",
+    "Should Be True    $x < 9,999",  # a pair, which is always true: today it stops with an error, and must go on doing so
+    "Should Be True    ($x != 0, 'no') and [$x == 6] and bool($x == 6)",
+    "Should Be True    $x == 0 or $x == ''",  # an `==` under an `or`: an error would hide the other half
+    "Should Be True    'free' in $x or ($x == 0 and $y != '')",
+    "Should Be True    $n == 6 and $n != 0",
+    "Should Be True    $x ==",
+    "Should Not Be True    $x == 0",
+    "${b}=    Evaluate    $x == 0",
+    "Run Keyword If    $x == 0    Log    a",
+])
+def test_a_comparison_that_is_no_text_beside_a_number_stays(check):
+    code = _file(*_TWO_READS, "${n}=    Get Element Count    css=li", check)
+    assert rewrite_check_expressions(code) == code
+
+
+@pytest.mark.parametrize("read", ["${x}=    Get Text    id=a\n    ${x}=    Evaluate    float($x)", "${x}=    Get Property    id=a    value",
+                                  "${x}=    Get Text    id=a    then    len(value)", "${other}=    Get Text    id=a",
+                                  "${x}=    Get Text    id=a\n    IF    $x == ''    ${x}=    Evaluate    0"])
+def test_a_name_that_may_hold_a_number_stays(read):
+    code = _file(read, "Should Be True    $x != 0")
+    assert rewrite_check_expressions(code) == code
+
+
+# (a page text, what `!= 0`, `== 6` and `< 9999` say about it). None: red with an error that names the text. Before the
+# rewrite `!= 0` was true for every text, `== 6` for none and `< 9999` an error for each.
+@pytest.mark.parametrize("text, said", [
+    ("0", (False, False, True)), ("6", (True, True, True)), (" 6 \n", (True, True, True)), ("1299", (True, False, True)),
+    ("12999", (True, False, False)), ("6.00", (True, True, True)), ("-5", (True, False, True)), ("1299.1234", (True, False, True)),
+    *((text, None) for text in ("", " ", "₹1,299", "12,999", "NaN", "Infinity", "undefined", "6 items", "1e5", "1_0")),
+    ("12.999", None),  # 12999 in half of Europe: `float` alone reads 12.999, and 12.999 < 9999 passes on a wrong page
+])
+def test_a_wrong_page_never_passes_a_number_check(text, said):
+    for check, right in zip(("$x != 0", "$x == 6", "$x < 9999"), said or (None,) * 3, strict=True):
+        line = rewrite_check_expressions(_file(_READ, f"Should Be True    {check}")).splitlines()[-1]
+        expression = line.split("Should Be True    ")[1].replace("$x", "x")
+        if right is None:
+            with pytest.raises(KeyError) as error:
+                eval(expression, {"re": re, "x": text})
+            assert error.value.args == (f"not one clear number: {text}",)
+        else:
+            assert eval(expression, {"re": re, "x": text}) is right
 
 
 def test_a_pattern_held_in_a_variable_is_doubled_where_it_is_written():

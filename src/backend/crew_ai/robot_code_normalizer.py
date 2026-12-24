@@ -1891,8 +1891,8 @@ def _text_variables(suite: _Suite, test: _Test) -> set[str]:
         plain = (step.scalar_assign and len(step.assigns) == 1 and step.prefix in _BROWSER_PREFIXES
                  and _TEXT_READS.get(step.keyword) == len(step.args) and not _is_continued_below(suite.lines, step.line_no))
         (texts if plain else others).update(step.assigns)
-        if _is_marker(step, "FOR"):
-            others.update(_canon_variable(name) for arg in step.args for name in _VARIABLE_REF_RE.findall(arg))
+        others.update(_canon_variable(name) for arg in step.args if arg.endswith("=") or _is_marker(step, "FOR")
+                      for name in _VARIABLE_REF_RE.findall(arg))  # a one-line IF sets `${x}=` in its cells
     read = {step.line_no for step in test.steps}
     dropped = [re.sub(r":[^{}]*\}", "}", suite.lines[n]) for n in test.line_nos if n not in read]  # `${x: int}=`
     return {name for name in texts - others if not any(_mentions_variable(line, name) for line in dropped)}
@@ -1934,6 +1934,52 @@ def _read_as_text(expression: str, texts: set[str]) -> str:
         if clear:
             edits.append((token.start[1], token.end[1], f"${name}"))
     return _replace_spans(expression, edits)
+
+
+def _is_number(node: ast.expr) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and type(node.value) in (int, float)
+
+
+def _texts_as_numbers(expression: str, texts: set[str]) -> str:
+    """`$count != 0` with the page text read as a number first: as a text, "0" is not 0, and no text is ever 6.
+
+    Not a bare `float($count)`: it reads "NaN", "Infinity" and "12.999" (12999 in half of Europe), and each can pass a
+    check on a wrong page. What is not one clear number stops with an error that names it, as in the prompt's number line.
+    Comparisons joined by `and`, `or` and `not` are taken one by one. Left alone: one inside a call, a list or a pair
+    (`$x < 9,999` is a pair, and always true once it stops failing), and an `==` in an `or`: on a text it is only false,
+    and an error would hide the other half (`$x == 0 or $x == ''`).
+    shortcut: two read values (`$after < $before`) stay a comparison of texts, since names in alphabetical order are a
+    right check; the writer's prompt tells it to convert both. Upgrade when a plan says which values are numbers.
+    """
+    tokens = _expression_tokens(expression)
+    if tokens is None:
+        return expression
+    reads = [(sign.start[1], name.end[1], name.string) for sign, name in pairwise(tokens)
+             if sign.string == "$" and _canon_variable(name.string) in texts]
+    python = _replace_spans(expression, [(a, b, f"RF_READ_{i}") for i, (a, b, _) in enumerate(reads)] + [
+        (token.start[1], token.end[1], "''") for token in tokens if token.type == tokenize.STRING])
+    try:
+        parts = [(ast.parse(_BRACED_NAME_RE.sub("RF_VAR", python).strip(), mode="eval").body, False, False)]
+    except SyntaxError:
+        return expression
+    beside = set()
+    for node, either, negated in parts:  # grows while it is read
+        if isinstance(node, ast.BoolOp):
+            parts += [(value, either or isinstance(node.op, ast.Or), negated) for value in node.values]
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            parts.append((node.operand, either, True))
+        elif isinstance(node, ast.Compare):
+            for op, *sides in zip(node.ops, [node.left, *node.comparators], node.comparators):
+                if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.NotEq)) or (
+                        isinstance(op, ast.Eq) and (negated or not either)):
+                    beside |= {side.id for side, other in (sides, sides[::-1])
+                               if isinstance(side, ast.Name) and _is_number(other)}
+    return _replace_spans(expression, [
+        (a, b, f"float((re.fullmatch('-?[0-9]+([.][0-9]+)?(?<![.][0-9]{{3}})', ${name}.strip()) "
+               f"or {{}}['not one clear number: ' + ${name}])[0])")
+        for i, (a, b, name) in enumerate(reads) if f"RF_READ_{i}" in beside])
 
 
 def _inner_scope_names(tree: ast.AST) -> set[str]:
@@ -2032,7 +2078,10 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
             elif _squash(step.keyword) in _EXPRESSION_KEYWORDS and step.prefix in _BUILTIN_PREFIXES:
                 at = 0
                 modules = next((arg for arg in step.args if arg.startswith("modules=")), "")
-                cell = _double_escapes(_bind_inner_names(_read_as_text(step.args[0], texts), modules))
+                cell = _read_as_text(step.args[0], texts)
+                if step.keyword == "should be true":
+                    cell = _texts_as_numbers(cell, texts)
+                cell = _double_escapes(_bind_inner_names(cell, modules))
             if cell is not None and cell != step.args[at]:
                 parts = list(step.parts)
                 parts[step.arg_idx[at]] = cell
@@ -2049,10 +2098,11 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
 def rewrite_check_expressions(robot_code: str) -> str:
     """Write a check's Python expression and its regular expression so that Robot hands Python what the test means.
 
-    Three faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
+    Four faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
     `Get Text` / `Get Title` / `Get Url` read (always a text), except where noted:
     - the variable in quotes, pasted in as code or without its sign (`"$x"`, `'${x}'`, `${x}.lower()`, `len(x)`)
       becomes `$x`, the value itself: `'undefined' not in "$x"` compares with the two characters `$x` and always passes;
+    - `$x` beside a number in a `Should Be True` is read as a number first: `$x != 0` passes on a page that shows 0;
     - any variable or module read inside a generator or a lambda, where Python cannot see it, is handed in through one
       `(lambda x: …)($x)`;
     - a single backslash of a regular expression is doubled (`\\d` reaches Python as `d`), also where a

@@ -462,3 +462,29 @@ def test_a_name_nothing_sets_may_change_and_no_more(line, repaired, taken):
     assert only_adds(before, _file(_READ, repaired, variables="${loc}    id=a\n")) is taken
     assert only_adds(before, before.replace("${loc}    id=a\n", "${loc}    id=a\n${tt}    Order placed\n"))  # it got its value
     assert not only_adds(before, _file(_READ.replace("id=a", "id=b"), repaired, variables="${loc}    id=a\n"))  # `t` is no `tt`
+
+
+_BUY, _BOX, _MENU = _step("Click", locator="id=buy"), _step("Check Checkbox", locator="id=box"), _step("Click", locator="id=menu")
+
+
+@pytest.mark.parametrize("plan, written, added, taken", [
+    ([_BUY], ["Click    ${b}"], ["Click    ${b}"], False),                      # a second order
+    ([_BUY], ["Click    ${b}"], ["Click    css=#buy"], False),                  # written another way
+    ([_BUY], ["Click    ${b}"], ["IF    1 == 1", "    Click    id=buy", "END"], False),
+    ([_BOX], ["Click    id=box"], ["Click    id=box"], False),                  # it unticks the box
+    ([_step("Fill Text", "a", "id=q")], ["Fill Text    id=q    a"], ["Fill Text    id=q    b"], False),
+    ([_BUY, _BUY], ["Click    ${b}"], ["Click    ${b}"], True),                 # the plan takes it twice
+    ([_BUY], [], ["Click    ${b}"], True),                                      # the step that was left out
+    ([_BUY], ["Click    ${b}", "Click    ${b}"], ["Log    a"], True),           # twice before the repair too
+    ([_MENU, _step("Click", locator="id=menu >> text=Log out")], ["Click    id=menu"], ["Click    id=menu >> text=Log out"], True),
+    # the recipes for two drop-downs without a <select>: the plan knows neither the option's locator nor the key
+    ([_BUY], ["Click    id=a", "Click    text=Yes"], ["Click    id=b", "Click    text=Yes"], True),
+    ([_BUY], ["Fill Text    id=a    X", "Keyboard Key    press    Enter"], ["Fill Text    id=b    X", "Keyboard Key    press    Enter"], True),
+    ([_step("Get Text", "Saved", "id=m")], ["${m}=    Get Text    id=m"], ["${m}=    Get Text    id=m"], True),  # a read does nothing
+    ([_step("Hover", locator="id=m"), _step("Get Text", "Saved", "id=m")], ["Hover    id=m"], ["${m}=    Get Text    id=m"], True),
+])
+def test_a_repair_takes_no_action_more_often_than_the_plan(plan, written, added, taken):
+    check = ["${t}=    Get Text    id=t", "Should Contain    ${t}    Order placed"]
+    before, after = (_file(*steps, variables="${b}    id=buy\n") for steps in (written, [*written, *added, *check]))
+    assert only_adds(before, after, plan) is taken
+    assert only_adds(before, after) and only_adds(before, after, None)  # without a plan every added line is taken

@@ -1545,6 +1545,17 @@ class TestAPlanRepairMayOnlyAdd:
         (line,) = [r.getMessage() for r in caplog.records if "plan-check-repair-refused" in r.getMessage()]
         assert "placed" not in line and "buy" not in line and "msg" not in line
 
+    @pytest.mark.parametrize("planned, taken", [(1, False), (2, True)])
+    def test_a_repair_that_also_doubles_a_click_leaves_the_first_test(self, planned, taken, caplog):
+        """The check it was asked for is there, and so is a second order the plan has no step for."""
+        written = self._HEAD + "    Click    id=buy\n    ${m}=    Get Text    ${loc}"
+        plan = (*(self._step("Click", None, "id=buy"),) * planned, self._step("Get Text", "Order placed", "id=msg"))
+        with caplog.at_level(logging.INFO):
+            first, out = self._gate(written, lambda code: code.replace(
+                "    Click    id=buy\n", "    Click    id=buy\n" * 2) + self._CHECK, plan=plan)
+        assert (out["code"] != first) is taken
+        assert ("plan-check-repair-refused" in caplog.text) is not taken
+
     def test_a_check_that_makes_the_chain_change_the_read_above_it_is_taken(self):
         written = self._HEAD + "    Select Options By    id=s    label    Red\n    ${m}=    Get Text    id=s"
         first, out = self._gate(written, lambda code: code + "\n    Should Contain    ${m}    Red",
