@@ -51,7 +51,7 @@ from bench.run_bench import (
 )
 from bench.sweep_judge import JudgeRefused, insert_judge
 from bench.sweep_lib import SweepQuery, failure_tag, load_sweep_queries, score_run
-from src.backend.core.pass_quality import hollow_shapes
+from src.backend.core.pass_quality import hollow_shapes, page_count_notes
 
 DEFAULT_BASE_URL = "http://127.0.0.1:5002"
 PRODUCTION_HOSTS = ("127.0.0.1", "localhost")
@@ -218,6 +218,8 @@ def run_one(q: SweepQuery, repeat: int, base_url: str, token: str | None,
         row["tag"] = failure_tag(row["judge_error_message"])
     elif row["outcome"] != "handled":
         row["tag"] = failure_tag(row["error_message"])
+    if row["outcome"] == "handled" and page_count_notes(robot_code):
+        row["outcome"] = "page_number"  # it checks a number of elements taken from the page, not the query's
     return row
 
 

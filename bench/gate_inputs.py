@@ -43,7 +43,7 @@ could not reach the gate; PENDING while provider misses await a re-run; else
 PASS or FAIL.
 
 Referenced by: bench/gate.py, bench/gate_checks.py, bench/gate_hollow.py.
-Depends on: bench/bench_lib.py (compare_pins, load_meta), csv, json, re, pathlib.
+Depends on: bench/bench_lib.py (compare_pins, load_meta), src/backend/core/pass_quality.py (page_count_notes), csv, json, re, pathlib.
 (Its tests also import src/backend/core/provider_errors.py to build the real
 sentences; this module does not — it must not import litellm.)
 """
@@ -56,6 +56,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bench.bench_lib import compare_pins, load_meta
+from src.backend.core.pass_quality import page_count_notes
 
 BASELINE_CSV = "bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv"
 TIMING_REFERENCE_CSV = "bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv"
@@ -272,9 +273,22 @@ def is_provider_message(message: str) -> bool:
     return raw is not None and raw.group(1) in TEMPORARY_LITELLM_ERRORS
 
 
+def captured_code(run: Run) -> str:
+    """The run's captured test ('' when there is none)."""
+    try:
+        return (run.capture / "artifacts" / "test.robot").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def classify(run: Run) -> tuple[str, str]:
-    """(PASSED | PROVIDER_MISS | FAILED, reason) for one run."""
+    """(PASSED | PROVIDER_MISS | FAILED, reason) for one run. A test that passed on a number of elements taken from the
+    page did not do what its query asks: no pass."""
     if run.row.get("test_status") == PASSED:
+        notes = page_count_notes(captured_code(run))
+        if notes:
+            return FAILED, "the test checks the page's number, not the request's: " + ", ".join(
+                f"{shows} instead of {said}" for said, shows in notes)
         return PASSED, ""
     message = error_message(run)
     head = " ".join(message.split())[:140]

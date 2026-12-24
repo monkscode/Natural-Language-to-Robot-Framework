@@ -510,7 +510,10 @@ class BatchBrowserUseTool(BaseTool):
                         # bs record tier: the exact option clicked, whether typing revealed
                         # it, and the locator a later read uses and its stability (present only when
                         # recorded; "" = no locator could be proven for reading the value after the pick).
-                        for key in ("option_locator", "option_typed", "read_locator", "read_stability"):
+                        # Counted elements: the page's own number when the test expects another one, and
+                        # whether bs proved it.
+                        for key in ("option_locator", "option_typed", "read_locator", "read_stability",
+                                    "page_count", "page_count_sure"):
                             if key in elem_result:
                                 locator_mapping[element_id][key] = elem_result[key]
                     else:

@@ -52,7 +52,7 @@ from src.backend.crew_ai.optimization.postgres_execution_memory import (
 )
 from src.backend.crew_ai.optimization.failure_analyzer import FailureAnalyzer
 from src.backend.crew_ai.optimization.pattern_learning import QueryPatternMatcher
-from src.backend.core.pass_quality import hollow_shapes
+from src.backend.core.pass_quality import hollow_shapes, page_count_notes
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +62,12 @@ def hollow_pass_shapes(robot_code: str, user_query: str) -> set[str]:
 
     A hollow pass is no evidence its keywords work, so learning skips it. A
     checker that cannot answer must not let a possibly hollow pass be learned.
+    So does a pass with a number taken from the page: whether the request or the
+    page is right is still the user's to say, and an engine may keep the code.
     """
     try:
-        return hollow_shapes(robot_code, user_query)
+        shapes = hollow_shapes(robot_code, user_query)
+        return shapes | {"PAGE_COUNT_NOTE"} if page_count_notes(robot_code) else shapes
     except Exception as e:
         logger.warning(
             # The exception type only: its message could quote the test code.

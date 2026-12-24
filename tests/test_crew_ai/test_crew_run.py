@@ -145,15 +145,17 @@ class TestRunCrewReturnShape:
     assertion below still holds.
     """
 
-    def test_returns_thirteen_member_tuple(self):
-        """Success path: a 13-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps the 13th)."""
+    def test_returns_fourteen_member_tuple(self):
+        """Success path: a 14-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps
+        the 13th, page_counts the 14th)."""
         result, _ = _run_crew_with_mocks()
         assert isinstance(result, tuple)
-        assert len(result) == 13
+        assert len(result) == 14
         assert result.secret_fields is result[10]
         assert result.option_cells is result[11]
         assert result.plan_steps is result[12]
         assert result.plan_steps == tuple(_IDENTIFICATION_RESULT["steps"])  # what the assembler was given
+        assert result.page_counts is result[13] and result.page_counts == ()
 
     def test_named_access_matches_positional(self):
         """It is a NamedTuple: names and indices address the same members."""
@@ -334,6 +336,15 @@ class TestRunCrewElementStage:
         steps_json = call.kwargs.get("identified_steps_json") or call.args[1]
         assert "not_found" not in steps_json
         assert json.loads(steps_json) == {"steps": _IDENTIFICATION_RESULT["steps"]}
+
+    def test_page_counts_carry_the_identification_list_as_a_tuple(self):
+        """Lost here, the test would check the page's number with no comment, no line for the user and "Success!"."""
+        entries = [{"said": 20, "shows": 55, "sure": True, "description": "books", "locator": "css=.book"}]
+        result, mocks = _run_crew_with_mocks(
+            identification_result={**_IDENTIFICATION_RESULT, "page_counts": entries})
+        assert result.page_counts == tuple(entries)
+        call = mocks["tasks"].assemble_code_task.call_args
+        assert "page_counts" not in (call.kwargs.get("identified_steps_json") or call.args[1])
 
     def test_identify_elements_failure_propagates(self):
         """identify_elements itself never raises on tool errors (contract),

@@ -15,6 +15,8 @@ Every job the old agent did is a mechanical rule, ported here as code:
   - dedup by identical element_description (build_elements); two checks of one description with different texts stay apart
   - `then`: the steps right after an element that browser-service does not perform, in words (_Following)
   - `shows`: the text a check expects its element to show (_expected_text)
+  - `expects_count`: how many elements a check expects (_count_check); when browser-service proved that the page holds
+    another number, that one goes into the merged steps (_page_counts), never into the elements sent
   - the `group` mark: may an element's locator match several elements (_is_group)
   - user_query: the user's original query, verbatim (identify_elements)
   - merge: staple the FULL locator_mapping contract onto each step
@@ -50,7 +52,7 @@ kickoffs). Depends on: tasks.py models, tools.browser_use_tool (lazily).
 import logging
 import ntpath
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import structlog
 
@@ -679,6 +681,33 @@ def _expected_text(step: dict[str, Any]) -> str | None:
     return value
 
 
+_COUNT_KEYWORDS = frozenset({"get element count", "get elements"})
+# A plain number as the whole of a value, and one variable compared with it as the whole of an expression.
+# "1,234", a decimal, 0 and every comparison but `==` are none.
+_COUNT_VALUE_RE = re.compile(r"(?:==\s*)?([1-9]\d{0,5})")
+_COUNT_EXPRESSION_RE = re.compile(
+    r"[${\s]*(?:len\()?[$@&{\s]*[A-Za-z_]\w*[}\s]*\)?[}\s]*==\s*([1-9]\d{0,5})[}\s]*")
+
+
+def _count_check(steps: list[dict[str, Any]], index: int) -> tuple[int, int] | None:
+    """(the last step that holds the number, the number) when step `index` counts elements and the plan checks `== N`: in
+    the count step itself, in the `Should Be True` right after it, or in both. None for any other step, and in a loop or
+    under a condition."""
+    def plain(step: dict[str, Any]) -> bool:
+        return not (_loop_type(step) or step.get("condition_type") or step.get("condition_value"))
+
+    step, check = steps[index], steps[index + 1] if index + 1 < len(steps) else {}
+    if _normalize_keyword(step.get("keyword")) not in _COUNT_KEYWORDS or not plain(step):
+        return None
+    own = _COUNT_VALUE_RE.fullmatch(str(step.get("value") or "").strip())
+    if _normalize_keyword(check.get("keyword")) == "should be true" and plain(check):
+        expression = str(check.get("condition_expression") or check.get("value") or "").strip()
+        after = _COUNT_EXPRESSION_RE.fullmatch(expression)
+        if after and (not own or own[1] == after[1]):
+            return index + 1, int(after[1])
+    return (index, int(own[1])) if own else None
+
+
 def _until_words(steps: list[dict[str, Any]], index: int) -> str | None:
     """`click it again until <element> shows "<text>"` for step `index`: the ONE click a loop repeats, with the UNTIL
     step right after it. None for every other step: a loop of several steps (a calculator) has no such sentence."""
@@ -807,6 +836,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     texts are two elements: a click between them may have changed the page, and one area often holds both texts apart.
     One element serves both, as before, where a second one would be looked for in vain or badly: a group (both checks mean
     every item), a dropdown (_choice_roles pairs its read with the pick), and after a step nobody did (_Following.behind).
+    `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`.
 
     Returns (elements, step_element_ids) where step_element_ids maps a step's
     index in `steps` to the element id it resolved to. Locator-needing steps
@@ -925,18 +955,22 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 element["action"] = action
                 element.pop("value", None)
                 element.pop("shows", None)
+                element.pop("expects_count", None)
                 _apply_action_value(element, action, value)
                 performed = True
                 if element.pop("then", None):
                     # browser-service performs this step at the element's first turn: before them now
                     following.lose(index, "the steps told before it")
 
+        # The element is found on the page of its own turn: nothing may have happened between that and this check.
+        at_its_turn = (element["action"] == "get_text" and not following.behind
+                       and (performed or (following.last is element and "then" not in element)))
         if text:
             texts.setdefault(text.casefold(), element)
-            # The element is found on the page of its own turn: nothing may have happened between that and this check.
-            if (element["action"] == "get_text" and not following.behind
-                    and (performed or (following.last is element and "then" not in element))):
+            if at_its_turn:
                 element.setdefault("shows", text)
+        if at_its_turn and (count := _count_check(dict_steps, index)):
+            element.setdefault("expects_count", count[1])
 
         if performed and not until:
             # A key gets only the click that focuses its element (Enter as well would press a button twice), and a
@@ -1031,6 +1065,44 @@ def merge_locators(
                      "stability": entry.get("read_stability") or entry.get("stability")}
         merged.append(_identified_from_entry(plan_fields, entry, carry_option=role == "choose"))
     return merged
+
+
+def _page_counts(
+    steps: list[dict[str, Any]],
+    step_element_ids: dict[int, str],
+    elements: list[dict[str, Any]],
+    locator_mapping: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The checks whose number of elements the page does not hold; a proven page number is written into `steps`, in place.
+
+    `steps` are the merged ones, before the assembler reads them: the number changes in the count step and its check
+    (value, condition, step_description), as a whole number. browser-service counted at the element's own turn in the
+    plan, so a second count of it is changed only when nothing was done and no page opened in between.
+    Each entry: `said` (the request's number), `shows` (the page's), `sure`, the element's `description` and `locator`.
+    """
+    expected = {element["id"]: element["expects_count"] for element in elements if "expects_count" in element}
+    counts: dict[str, dict[str, Any]] = {}
+    first: dict[str, int] = {}
+    keywords = [_normalize_keyword(step.get("keyword")) for step in steps]
+    for index, element_id in step_element_ids.items():
+        check, entry = _count_check(steps, index), locator_mapping.get(element_id) or {}
+        said, shows = expected.get(element_id), entry.get("page_count")
+        if (not check or check[1] != said or not _entry_found(entry) or type(shows) is not int or shows < 1 or shows == said
+                or any(not _is_quiet(k) or k in _NAVIGATION_KEYWORDS for k in keywords[first.setdefault(element_id, index):index])):
+            continue
+        # one element is what a wrong pick looks like: never a proven number
+        sure = entry.get("page_count_sure") is True and shows > 1
+        counts.setdefault(element_id, {
+            "said": said, "shows": shows, "sure": sure, "locator": entry["best_locator"],
+            "description": (steps[index].get("element_description") or "").strip()})
+        if sure:
+            # Not a part of a longer number, a price, a percentage, a date, a time, a range or an order number.
+            number = re.compile(rf"(?<![\w£$€₹¥#/:-])(?<![£$€₹¥#]\s)(?<!\d[.,]){said}(?![.,/:-]?\d)(?!\s?[%£$€₹¥])(?!\w)")
+            for at in {index, check[0]}:
+                for key in ("value", "condition_expression", "step_description"):
+                    if isinstance(steps[at].get(key), str):
+                        steps[at][key] = number.sub(str(shows), steps[at][key])
+    return list(counts.values())
 
 
 def _choice_roles(steps: list[Any], step_element_ids: dict[int, str]) -> dict[int, str]:
@@ -1522,13 +1594,28 @@ def not_found_entries(
     return entries
 
 
-def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
-    """The Generation Logs copy: title, one line per cause present, footer. [] for no entries."""
-    if not entries:
+def _page_count_line(count: dict[str, Any]) -> str:
+    """What the user reads about one number the page does not hold. `checks`: the number the finished test checks
+    there, None when no check of it was found (note_page_counts)."""
+    line = f"Your request says {count['said']}, " + (
+        f"the page shows {count['shows']} (“{count['description']}”). " if count["sure"] else
+        f"we counted {count['shows']} (“{count['description']}”) but are not sure these are the right elements. ")
+    if count["checks"] is None:
+        return line + "We could not find this check in the test: please read which number it expects."
+    if count["checks"] == count["said"]:
+        return line + f"The test still checks {count['said']}."
+    return line + f"The test checks {count['checks']}: please check which one is right."
+
+
+def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, Any]] = ()) -> list[str]:
+    """The Generation Logs copy: title, one line per cause present, one per number the page does not hold (`counts`,
+    see _page_count_line), footer. [] for none of both."""
+    if not entries and not counts:
         return []
     n = len(entries)
     lines = [
-        "Delivered — 1 element was not found while this test was generated" if n == 1
+        "Delivered — we counted another number of elements than your request says" if not entries
+        else "Delivered — 1 element was not found while this test was generated" if n == 1
         else f"Delivered — {n} elements were not found while this test was generated"
     ]
 
@@ -1603,14 +1690,18 @@ def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
             lines.append(
                 f"{len(group)} steps do not name an element ({keywords}). Describe each element in "
                 "your test description and generate again.")
+    lines += [_page_count_line(count) for count in counts]
     lines.append("You can still edit the code or run the test.")
     return lines
 
 
-def not_found_notice(count: int) -> str:
-    """The Generated Code card's subtitle."""
+def not_found_notice(count: int, other_number: bool = False) -> str:
+    """The Generated Code card's subtitle. `other_number`: the page holds another number of elements than the request."""
+    number = "we counted another number of elements than your request says"
     noun = "1 element was" if count == 1 else f"{count} elements were"
-    return f"{noun} not found while generating — details in Generation Logs below"
+    missing = f"{noun} not found while generating"
+    said = " and ".join([missing] * (count > 0) + [number] * other_number)
+    return f"{said[0].upper()}{said[1:]} — details in Generation Logs below"
 
 
 def identify_elements(
@@ -1696,6 +1787,13 @@ def identify_elements(
         logger.warning("change-wait marks skipped — test generated without them", exc_info=True)
         change_waits = []
 
+    # browser-service's numbers are external input too. Every step the assembler reads is merged by now.
+    try:
+        page_counts = _page_counts(merged, step_element_ids, elements, locator_mapping)
+    except Exception:
+        logger.warning("page counts skipped — the test keeps the request's numbers", exc_info=True)
+        page_counts = []
+
     # LAST: everything above pairs steps with plan indices. Task 6 checks `option_cells` in the code.
     secrets = secret_fields(merged)
     expanded, option_cells = expand_recorded_choices(merged)
@@ -1711,4 +1809,5 @@ def identify_elements(
         "change_waits": change_waits,
         "not_found": not_found,
         "secret_fields": secrets,
+        "page_counts": page_counts,
     }

@@ -51,19 +51,21 @@ browser-service marked as changed by an earlier action, and
 generation and after every dryrun repair; `remove_change_waits` hands the repair
 LLM and the learning system the test without the pair. `remove_row_click_guard`
 does the same for the three lines `rewrite_row_click_loops` writes.
+`note_page_counts` runs last of all, on the finished test: a comment above each
+count check whose number is the page's and not the request's.
 
 Referenced by:
     src.backend.services.dryrun_service.extract_and_normalize_robot_code
     src.backend.services.dryrun_service.validate_and_repair
         (insert_change_waits after every repair, remove_change_waits and remove_row_click_guard before it)
     src.backend.services.workflow_service.run_agentic_workflow
-        (insert_change_waits after generation, typed_secret_names after the gate)
+        (insert_change_waits after generation, typed_secret_names and note_page_counts after the gate)
     src.backend.services.workflow_service._stream_docker_execution
         (remove_change_waits and remove_row_click_guard for the learning hand-off)
 
 Depends on:
     src.backend.core.pass_quality
-        (check_pass_quality, norm_locator, the ROW_CLICK_* guard lines — standard library only)
+        (check_pass_quality, norm_locator, the ROW_CLICK_* guard lines, PAGE_COUNT_NOTE — standard library only)
 """
 
 import ast
@@ -79,11 +81,14 @@ from itertools import pairwise
 from keyword import iskeyword
 
 from src.backend.core.pass_quality import (
+    _COUNTERS,
+    PAGE_COUNT_NOTE,
     ROW_CLICK_CHECK,
     ROW_CLICK_FLAG,
     ROW_CLICK_FLAG_OFF,
     ROW_CLICK_FLAG_ON,
     ROW_CLICK_LINES,
+    _whole_numbers,
     check_pass_quality,
     norm_locator,
 )
@@ -3257,6 +3262,75 @@ def insert_change_waits(robot_code: str, change_waits) -> str:
     except Exception:
         logger.warning("Change-wait inserter: left the file unchanged — it raised", exc_info=True)
         return robot_code
+
+
+def _count_checks(suite: _Suite, locator: str | None) -> list[tuple[_Step, set[int]]]:
+    """Each check of how many elements `locator` finds, in order, with the whole numbers it compares: a counting
+    keyword's own assertion, or a `Should …` on a variable that a counting keyword filled. Loops and branches are read
+    line by line too: only a comment and a sentence depend on it. With no locator: every `Should …`."""
+    checks = []
+    for test in suite.tests:
+        counted: set[str] = set()
+        for step, known in zip(test.steps, _follow(test, suite.variables)):
+            args = [value if value is not None else cell for value, cell in zip(known, step.args)]
+            on_it = any(_mentions_variable(cell, name) for cell in step.args for name in counted)
+            if step.keyword in _COUNTERS:
+                if not on_it and (not args or not locator or _change_wait_key(args[0]) != _change_wait_key(locator)):
+                    continue
+                counted.update(step.assigns)
+                compared = args[1:3]
+            elif (on_it or not locator) and "should" in step.keyword.split():
+                compared = args[:1] if step.keyword == "should be true" else args[:2]  # never its message
+            else:
+                continue
+            if numbers := _whole_numbers("  ".join(cell for cell in compared if not cell.startswith("msg="))):
+                checks.append((step, numbers))
+    return checks
+
+
+def _note_page_counts(robot_code: str, counts: list[dict]) -> str:
+    suite = _parse_suite(robot_code) if counts else None
+    if suite is None:
+        return robot_code
+    notes: dict[int, str] = {}
+
+    def check_of(count: dict) -> tuple[_Step, int] | None:
+        # A count that cannot be followed (Evaluate, a list filled in a loop): the only check of that number in the test.
+        for locator in (count["locator"], None):
+            checks = [check for check in _count_checks(suite, locator) if check[0].line_no not in notes]
+            for number in (count["shows"], count["said"]):
+                steps = [step for step, numbers in checks if number in numbers]
+                if steps and (locator or len(steps) == 1):
+                    return steps[0], number
+        return None
+
+    for count in counts:
+        found = check_of(count)
+        if found is None:
+            continue
+        step, count["checks"] = found
+        if count["sure"] and count["checks"] == count["shows"]:
+            notes[step.line_no] = step.parts[1] + PAGE_COUNT_NOTE.format(**count) + step.eol
+    lines = [text for line_no, line in enumerate(suite.lines) for text in (notes.get(line_no), line) if text is not None]
+    if notes:
+        logger.info(f"Page-count note: {len(notes)} check(s) hold the page's number (signal: page-count-noted)")
+    return "\n".join(lines)
+
+
+def note_page_counts(robot_code: str, page_counts) -> tuple[str, list[dict]]:
+    """Write PAGE_COUNT_NOTE above the check of every number that is the page's, and read what the finished test checks.
+
+    `page_counts` are element_identification._page_counts' entries. Each comes back with `checks`: the number the test's
+    check of that element's count holds, or None when there is no such check or `_parse_suite` refuses the file. A
+    comment is written only for a `sure` number the test really checks. For the finished test: a repair would lose the
+    comment. Never raises: a fault costs the comment, never the test.
+    """
+    counts = [{**count, "checks": None} for count in page_counts or ()]
+    try:
+        return _note_page_counts(robot_code, counts), counts
+    except Exception:
+        logger.warning("Page-count note: left the test unchanged — it raised", exc_info=True)
+        return robot_code, [{**count, "checks": None} for count in counts]
 
 
 def missing_option_locators(robot_code: str, option_cells: list[str] | None) -> list[str]:

@@ -70,6 +70,7 @@ def _make_run_crew_result(
     json_dict_code=None,
     raw_code=None,
     not_found=(),
+    page_counts=(),
 ):
     """Build the RunCrewResult returned by run_crew() — the single-task
     ASSEMBLER crew (Task 16). Delivered code comes from tasks[-1] (the
@@ -115,7 +116,7 @@ def _make_run_crew_result(
 
     return RunCrewResult(MagicMock(), crew, None, {}, llm_monitor,
                          stage_metrics, shared_llm, {"assembly_output": 1},
-                         not_found=not_found)
+                         not_found=not_found, page_counts=page_counts)
 
 
 def _run_workflow(query="login to github.com", provider="gemini", model="gemini-2.5-flash",
@@ -524,6 +525,43 @@ class TestWorkflowCompletionPaths:
         assert any(f"Generated {lines} lines of test code." in e.get("message", "")
                    for e in events)
         assert not any("Success!" in e.get("message", "") for e in events)
+
+    COUNTED = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n"
+               "    Get Element Count    css=.book    ==    55\n    Close Browser\n")
+    PAGE_COUNT = {"said": 20, "shows": 55, "sure": True, "description": "book items", "locator": "css=.book"}
+
+    def test_the_pages_number_reaches_the_test_and_the_event(self):
+        events = _run_workflow(crew_result=_make_run_crew_result(raw_code=self.COUNTED, page_counts=(self.PAGE_COUNT,)))
+        complete = next(e for e in events if e.get("status") == "complete")
+        assert ("    # Your request says 20, the page showed 55\n    Get Element Count    .book    ==    55\n"
+                in complete["robot_code"].replace("css=", ""))
+        assert complete["not_found_lines"] == [
+            "Delivered — we counted another number of elements than your request says",
+            "Your request says 20, the page shows 55 (“book items”). The test checks 55: please check which one is right.",
+            "You can still edit the code or run the test."]
+        assert complete["not_found_notice"].startswith("We counted another number of elements than your request says")
+        assert not any("Success!" in e.get("message", "") for e in events)
+
+    def test_the_comment_is_written_after_the_gates_repair(self):
+        """The repair LLM never sees it, and a repair that put the old number back is told as it is."""
+        seen = []
+
+        def repairing(workflow_id, code, *a, **k):
+            seen.append(code)
+            return {"code": code.replace("55", "20"), "dryrun_status": "passed", "repair_usage": {}}
+        events = _run_workflow(gate=repairing, crew_result=_make_run_crew_result(
+            raw_code=self.COUNTED, page_counts=(self.PAGE_COUNT,)))
+        complete = next(e for e in events if e.get("status") == "complete")
+        assert "Your request says" not in seen[0] + complete["robot_code"]
+        assert complete["not_found_lines"][1].endswith("The test still checks 20.")
+
+    def test_a_key_in_the_description_is_redacted(self):
+        key = "AIza" + "B" * 35
+        count = {**self.PAGE_COUNT, "description": f"rows of key={key}"}
+        events = _run_workflow(crew_result=_make_run_crew_result(raw_code=self.COUNTED, page_counts=(count,)))
+        complete = next(e for e in events if e.get("status") == "complete")
+        assert key not in " ".join(complete["not_found_lines"])
+        assert "The test checks 55" in complete["not_found_lines"][1]
 
     def test_failed_gate_and_not_found_both_reach_the_event(self):
         entries = ({"cause": "not_checked", "description": "search box"},)

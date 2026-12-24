@@ -235,6 +235,16 @@ class TestLocatorMappingFoundEntries:
         assert "came_back" not in mapping["elem_1"]
         assert "came_back" not in mapping["elem_2"]
 
+    def test_the_pages_number_is_carried_only_when_sent(self, tool):
+        """The page holds another number of elements than the test expects; an older service sends neither key."""
+        mapping = _run_mapping(tool, [
+            _found("elem_1", "css=li", page_count=55, page_count_sure=True),
+            _found("elem_2", "css=a", page_count=1, page_count_sure=False),
+            _found("elem_3", "id=password"),
+        ])
+        got = [{k: v for k, v in mapping[e].items() if k.startswith("page_")} for e in ("elem_1", "elem_2", "elem_3")]
+        assert got == [{"page_count": 55, "page_count_sure": True}, {"page_count": 1, "page_count_sure": False}, {}]
+
     def test_came_back_never_carried_on_a_not_found_entry(self, tool):
         result = _not_found("elem_1")
         result["came_back"] = True
