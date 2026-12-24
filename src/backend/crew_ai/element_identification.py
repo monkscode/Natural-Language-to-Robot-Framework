@@ -612,6 +612,10 @@ _QUIET_EXACT = _NO_LOCATOR_EXACT - {"go back", "keyboard key"}
 _QUIET_PREFIXES = ("get ", "wait ", "should ", "set ", "log ", "maximize ")
 # A plan value that is no plain text: a stored secret (`{{NAME}}`) or a variable.
 _VARIABLE_RE = re.compile(r"\{\{|[$@&%]\{")
+# The typing keywords that replace what the field holds, as the browser AI's own typing tool does (browser-use 0.13.7,
+# `input`, clear=True). An exact list: "Fill ..." and "Type ..." of any other name may append.
+_REPLACING_TEXT = frozenset({"fill text", "type text", "input text", "fill secret", "input password"})
+_MAX_WORDS_TEXT = 300  # the longest text browser-service lets through (_RETURN_STEP_RE there)
 # Values that say what to read or where to keep it, not what it must show.
 _NO_TEXT_RE = re.compile(r"label|value|text|index|visible|hidden|[a-z]+(?:_[a-z\d]+)+")
 # The parts of a sentence that says an element shows a text (_says_it_shows): the verb, the words that may stand between
@@ -689,7 +693,8 @@ def _until_words(steps: list[dict[str, Any]], index: int) -> str | None:
 
 def _then_words(step: dict[str, Any]) -> list[str]:
     """What the browser AI is told for a step right after its element: the whole allowlist of the wire, except the end of
-    a loop (_until_words). [] = the step is not sent; one under a condition may not run at all."""
+    a loop (_until_words) and a step back to an element (_again_words). [] = the step is not sent; one under a condition
+    may not run at all."""
     keyword = _normalize_keyword(step.get("keyword"))
     if step.get("condition_type") or step.get("condition_value"):
         return []
@@ -698,6 +703,25 @@ def _then_words(step: dict[str, Any]) -> list[str]:
     if keyword == "go back":
         return ["go back"]
     return ["click it again"] if keyword in _PLAIN_CLICKS and step.get("element_description") else []
+
+
+def _again_words(step: dict[str, Any], element: dict[str, Any], it: bool) -> list[str]:
+    """What the browser AI is told for a click or a typing step on an element that has its action already: `type "x" into
+    it`, or `click elem_1 again` / `type "x" into elem_1 again` when `it` would be another element. [] = not sent: a step
+    in a loop or under a condition, an element that is no plain button or field, a text the words cannot carry as it is
+    (a stored secret's name, a variable, a quote, a line break, spaces that Robot reads as the next argument), and any
+    text over a secret: the browser AI's typing tool logs what a field still holds when it cannot empty it.
+    A typing keyword takes exactly one field, so only a click on a group is refused."""
+    keyword, text = _normalize_keyword(step.get("keyword")), str(step.get("value") or "")
+    if (_loop_type(step) or step.get("condition_type") or step.get("condition_value") or step.get("condition_expression")
+            or (element["group"] and keyword in _PLAIN_CLICKS) or element["action"] not in ("click", "input")):
+        return []
+    if keyword in _PLAIN_CLICKS:
+        return [f"click {element['id']} again"]
+    if (keyword not in _REPLACING_TEXT or not text or text != " ".join(text.split()) or '"' in text
+            or len(text) > _MAX_WORDS_TEXT or _VARIABLE_RE.search(f"{element.get('value')} {text}")):
+        return []
+    return [f'type "{text}" into ' + ("it" if it else f"{element['id']} again")]
 
 
 def _name_the_pressed_element(dict_steps: list[dict[str, Any]]) -> None:
@@ -743,20 +767,23 @@ def _hovered_and_read(steps: list[dict[str, Any]]) -> set[str]:
 class _Following:
     """The steps after an element that browser-service does not perform: it names them to the browser AI (`then`).
 
-    `last` is the element they follow. A step on another element ends the chain, and so does a step that is not sent: what
-    comes after it would act on a page the plan does not mean. From such a step on `behind` is True: the page may not show
-    yet what the plan checks later, so no text is promised (`shows`).
+    `last` is the element they follow: it carries the words. `on` is the element the step before acted on: `last` itself, or
+    an earlier one the words went back to. Reading any other element ends the chain, and so does a step that is not sent:
+    what comes after it would act on a page the plan does not mean. From such a step on `behind` is True: the page may not
+    show yet what the plan checks later, so no text is promised (`shows`).
     """
 
     def __init__(self) -> None:
         self.last: dict[str, Any] | None = None
+        self.on: dict[str, Any] | None = None
         self.behind = False
 
-    def tell(self, index: int, step: dict[str, Any], words: list[str]) -> None:
+    def tell(self, index: int, step: dict[str, Any], words: list[str], on: dict[str, Any] | None = None) -> None:
         if self.last is None or not words:
             self.lose(index, step.get("keyword"))
         else:
             self.last.setdefault("then", []).extend(words)
+            self.on = on or self.on
 
     def lose(self, index: int, what: Any) -> None:
         # never the step's value: it may be a password
@@ -773,7 +800,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     so browser-service can tell a plan without groups from an older NLRF that sends no mark.
 
     browser-service performs each element ONCE, in order. The steps that directly follow it (a key, a second click,
-    going back) are sent as words in `then`, for the browser AI to do; any other is only logged (_Following).
+    going back, a click or a text on an earlier element) are sent as words in `then`, for the browser AI to do; any
+    other is only logged (_Following).
 
     `shows` is the text a check expects its element to show, for finding it. Two checks of one description with different
     texts are two elements: a click between them may have changed the page, and one area often holds both texts apart.
@@ -809,8 +837,16 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     groups = {_element_name(step) for step in dict_steps if _is_group(step, loop_sources)}
     hover_apart = _hovered_and_read(dict_steps)
     checked: dict[str, dict[str, dict[str, Any]]] = {}  # description -> text a check expects -> its element
+    strongest: dict[str, int] = {}  # description -> the action its element ends with, by precedence
+    for step in dict_steps:
+        name, rank = _element_name(step), _ACTION_PRECEDENCE[action_for_keyword(step.get("keyword"))]
+        strongest[name] = max(rank, strongest.get(name, 0))
     following = _Following()
     told_loop_end = -1
+
+    def is_final(element: dict[str, Any]) -> bool:
+        """False when a later step gives the element another action: browser-service performs that one at its first turn."""
+        return _ACTION_PRECEDENCE[element["action"]] == strongest[element["description"]]
 
     for index, step in enumerate(dict_steps):
         keyword = _normalize_keyword(step.get("keyword"))
@@ -867,9 +903,10 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
             _apply_action_value(element, action, value)
             elements.append(element)
             by_description[same] = element
-            following.last = element
+            following.last = following.on = element
         else:
-            if following.last is not element:
+            stronger = _ACTION_PRECEDENCE[action] > _ACTION_PRECEDENCE[element["action"]]
+            if element is not following.last and element is not following.on and (stronger or _is_quiet(keyword)):
                 following.last = None
             if pending_navigation:
                 # The duplicate resolves to an element that already rendered
@@ -884,7 +921,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                     "occurrence and dropping the navigation",
                     index, pending_navigation, description,
                 )
-            if _ACTION_PRECEDENCE[action] > _ACTION_PRECEDENCE[element["action"]]:
+            if stronger:
                 element["action"] = action
                 element.pop("value", None)
                 element.pop("shows", None)
@@ -907,9 +944,14 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
             if keyword in _KEY_STEPS or (action == "get_text" and not _is_quiet(keyword)):
                 following.lose(index, step.get("keyword"))
         elif not _is_quiet(keyword):
-            words = [until] if until else _then_words(step)
+            it = element is following.on is following.last
+            words = []
+            if it or (element is following.on and keyword in _KEY_STEPS):  # the key goes where the focus is
+                words = [until] if until else _then_words(step)
+            if not words and following.last is not None and is_final(element) and is_final(following.last):
+                words = _again_words(step, element, it)
             # a click or a key on a file field opens the browser's NATIVE dialog
-            following.tell(index, step, [] if element["action"] == "upload" else words)
+            following.tell(index, step, [] if element["action"] == "upload" else words, on=element)
             if until and following.last is not None:
                 told_loop_end = index + 1
 

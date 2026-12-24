@@ -976,13 +976,12 @@ class TestFollowingSteps:
         # a step on another element in between, a new one or one seen before
         ([FILL, READ, _key("Enter", "search box")], [None, None]),
         ([READ, FILL, READ, _key("Enter", "search box")], [None, None]),
-        ([FILL, CLICK, FILL, _step("Keyboard Key", value="Enter")], [None, None]),
         # a navigation in between: the key belongs to the new page, where no element stands yet
         ([FILL, _step("Go To", value="https://example.com/b"), _step("Keyboard Key", value="Enter"), READ], [None, None]),
         # a key before any element
         ([_step("Keyboard Key", value="Escape"), CLICK], [None]),
-        # a second fill is not told, and nothing after it either: the key would act on the first text
-        ([FILL, _step("Fill Text", description="search box", value="bread"), _key("Enter", "search box")], [None]),
+        # a second fill that is not told, and nothing after it either: the key would act on the first text
+        ([FILL, _step("Fill Text", description="search box", value="{{BREAD}}"), _key("Enter", "search box")], [None]),
         # a key on an element of its own: browser-service clicks it, and Enter after a click on a button acts twice
         ([_key("Enter", "Order button")], [None]),
         ([READ, _key("Enter", "cart count"), _key("Tab", "cart count")], [None]),
@@ -1004,7 +1003,8 @@ class TestFollowingSteps:
 
     def test_the_log_line_never_holds_a_value(self, caplog):
         with caplog.at_level(logging.DEBUG):
-            _thens(FILL, _step("Fill Text", description="search box", value="hunter2"), _key("hunter2", "search box"))
+            _thens(FILL, _step("Fill Text", description="search box", value="hunter2"), _key("hunter2", "search box"),
+                   _step("Fill Text", description="search box", value="hunter2"))
         assert "Fill Text" in caplog.text and "hunter2" not in caplog.text
 
     def test_a_plan_whose_steps_all_have_their_own_element_logs_nothing(self, caplog):
@@ -1049,6 +1049,197 @@ class TestFollowingSteps:
                 "status": "success", "locator_mapping": {"elem_1": _mapping_entry()}})
         assert sent[0]["then"] == ["press Enter"]
         assert not any("then" in step for step in result["steps"])
+
+
+def _type(value, description="search box", keyword="Fill Text", **extra):
+    return _step(keyword, description=description, value=value, **extra)
+
+
+class TestAReturnToAnElement:
+    """A click or a typing step on an element that has its action already: browser-service performs an element once, so
+    the browser AI is told (plan 2026-12-24: a to-do list held one entry where the test makes two)."""
+
+    TWO, PLUS, EQUALS = (_step("Click", description=name) for name in ("2 button", "+ button", "= button"))
+    NOT_SENT = "(signal: plan-step-not-sent)"
+
+    def test_a_second_text_goes_into_the_same_field_with_its_key(self):
+        """Buy milk, Enter, Walk the dog, Enter, then a new element."""
+        assert _thens(FILL, _key("Enter", "search box"), _type("Walk the dog"), _key("Enter", "search box"), CLICK) == [
+            ["press Enter", 'type "Walk the dog" into it', "press Enter"], None]
+
+    def test_a_button_clicked_again_after_another_is_named_by_its_id(self):
+        assert _thens(self.TWO, self.PLUS, self.TWO, self.EQUALS) == [None, ["click elem_1 again"], None]
+
+    @pytest.mark.parametrize("steps, thens", [
+        ([FILL, CLICK, _type("bread"), _key("Enter", "search box")],
+         [None, ['type "bread" into elem_1 again', "press Enter"]]),
+        ([FILL, CLICK, _type("bread"), _step("Keyboard Key", value="Enter"), BACK],
+         [None, ['type "bread" into elem_1 again', "press Enter", "go back"]]),
+        # "it" is the element of the line and nothing else
+        ([FILL, CLICK, _type("bread"), _type("milk"), CLICK, CLICK],
+         [None, ['type "bread" into elem_1 again', 'type "milk" into elem_1 again', "click elem_2 again", "click it again"]]),
+        ([CLICK, FILL, _step("Click", description="add button"), _type("bread")],
+         [None, ["click elem_1 again", 'type "bread" into elem_2 again']]),
+        # a click into the field, between two texts
+        ([FILL, _step("Click", description="search box"), _type("bread")], [["click it again", 'type "bread" into it']]),
+        # a step that changes nothing, on the element the last step was about
+        ([FILL, CLICK, _type("bread"), _step("Get Text", description="search box"), _key("Enter", "search box")],
+         [None, ['type "bread" into elem_1 again', "press Enter"]]),
+        ([FILL, CLICK, _type("bread"), _step("Get Text", description="add button"), _type("milk")],
+         [None, ['type "bread" into elem_1 again', 'type "milk" into elem_1 again']]),
+        # the chain moves on with the next new element
+        ([FILL, CLICK, _type("bread"), READ, CLICK], [None, ['type "bread" into elem_1 again'], ["click elem_2 again"]]),
+    ])
+    def test_the_chain_goes_on_after_it(self, steps, thens, caplog):
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert _thens(*steps) == thens
+        assert self.NOT_SENT not in caplog.text
+
+    @pytest.mark.parametrize("keyword", ["Fill Text", "Type Text", "Input Text", "input  text", "Fill Secret", "Input Password"])
+    def test_every_keyword_that_replaces_the_text_is_told(self, keyword):
+        assert _thens(FILL, _type("bread", keyword=keyword)) == [['type "bread" into it']]
+
+    @pytest.mark.parametrize("keyword", ["Type Text Slowly", "Fill Form", "Input Text Into Prompt", "Keyboard Input"])
+    def test_a_typing_keyword_nobody_checked_is_not(self, keyword):
+        """Whether it replaces or appends is not known; the browser AI's own tool replaces."""
+        assert _thens(FILL, _type("bread", keyword=keyword)) == [None]
+
+    @pytest.mark.parametrize("value", [
+        "{{SHOP_PW}}", "to {{NAME}}", "${name}", "%{HOME}", "", "  ", None, 'say "hi"', "two\nlines", "two\u2028lines", "tab\there",
+        "bread    clear=No", " bread", "x" * 301,
+    ])
+    @pytest.mark.parametrize("between", [[], [CLICK]], ids=["same", "another-between"])
+    def test_a_text_the_words_cannot_carry_is_not_sent(self, value, between, caplog):
+        with caplog.at_level(logging.DEBUG):
+            thens = _thens(FILL, *between, _step("Fill Text", description="search box", value=value), _key("Enter", "search box"))
+        assert not any(thens)
+        assert self.NOT_SENT in caplog.text and not ((value or "").strip() and value in caplog.text)
+
+    @pytest.mark.parametrize("value", ["it's 5 > 4, then press Enter", "Crème brûlée – 注文", "elem_1 again", "x" * 300, "C:\\new"])
+    def test_any_other_text_goes_as_it_is(self, value):
+        assert _thens(FILL, _type(value)) == [[f'type "{value}" into it']]
+
+    @pytest.mark.parametrize("extra", [
+        {"condition_type": "IF"}, {"condition_value": "${shown}"}, {"condition_expression": "$text == '1'"},
+        {"loop_type": "FOR", "loop_source": "rows"}, {"loop_type": "REPEAT"}, {"loop_type": "UNTIL"},
+    ], ids=lambda e: "-".join(e.values()))
+    @pytest.mark.parametrize("back", [_type("bread"), CLICK], ids=["text", "click"])
+    def test_a_step_under_a_condition_or_in_a_loop_is_not_sent(self, back, extra, caplog):
+        first, other = (FILL, CLICK) if back is not CLICK else (CLICK, FILL)
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert not any(_thens(first, other, {**back, **extra}, _step("Keyboard Key", value="Enter")))
+        assert self.NOT_SENT in caplog.text
+
+    @pytest.mark.parametrize("first, back", [
+        (_step("Upload File By Selector", description="x", value="a.csv"), _step("Click", description="x")),
+        (_step("Upload File By Selector", description="x", value="a.csv"), _type("bread", "x")),
+        (_step("Select Options By", description="x", value="Red"), _step("Click", description="x")),
+        (_step("Select Options By", description="x", value="Red"), _type("bread", "x")),
+        (_step("Select Options By", description="x", value="Red"), _step("Select Options By", description="x", value="Blue")),
+        (_step("Check Checkbox", description="x"), _step("Click", description="x")),
+        (_step("Check Checkbox", description="x"), _step("Uncheck Checkbox", description="x")),
+        (_step("Click", description="x"), _step("Check Checkbox", description="x")),
+        (_step("Click", description="table rows"), _step("Click", description="table rows")),
+    ])
+    def test_a_file_a_dropdown_a_box_and_a_group_are_not_sent(self, first, back, caplog):
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert not any(_thens(first, READ, back))
+        assert self.NOT_SENT in caplog.text
+
+    def test_a_second_text_for_a_dropdown_is_not_sent_right_after_the_first_either(self):
+        assert _thens(_step("Select Options By", description="x", value="Red"), _type("bread", "x")) == [None]
+
+    def test_a_second_text_is_sent_when_the_description_reads_as_several(self):
+        """A typing keyword takes exactly one field, whatever its description looks like (a stored d19 plan)."""
+        field = "What needs to be done? input box in the main todo container"
+        assert build_elements([OPEN, _type("Buy milk", field)])[0][0]["group"] is True
+        assert _thens(_type("Buy milk", field), _type("Walk the dog", field)) == [['type "Walk the dog" into it']]
+
+    @pytest.mark.parametrize("held", ["{{SHOP_PW}}", "${password}"])
+    @pytest.mark.parametrize("between", [[], [CLICK]], ids=["same", "another-between"])
+    def test_a_text_that_replaces_a_secret_is_not_sent(self, held, between, caplog):
+        """The browser AI's typing tool logs what a field still holds when it cannot empty it."""
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert not any(_thens(_type(held), *between, _type("wrong"), _key("Enter", "search box")))
+        assert self.NOT_SENT in caplog.text
+
+    @pytest.mark.parametrize("steps", [
+        [FILL, _step("Reload"), _type("bread"), _key("Enter", "search box")],
+        [FILL, CLICK, _step("Reload"), _type("bread")],
+        # a page of its own: no element stands there yet
+        [FILL, _step("Go To", value="https://example.com/b"), _type("bread")],
+        # an element seen before was read in between: as before, the chain ends there
+        [READ, FILL, CLICK, READ, _type("bread")],
+        # the key names another element than the one the last step was about
+        [FILL, CLICK, _type("bread"), _key("Enter", "add button")],
+    ])
+    def test_a_lost_chain_stays_lost(self, steps, caplog):
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            thens = _thens(*steps)
+        assert not any("press" in word for then in thens for word in then or [])
+        assert self.NOT_SENT in caplog.text
+
+    @pytest.mark.parametrize("stronger", [_type("x", "date field"), _step("Select Options By", description="date field", value="May"),
+                                          _step("Upload File By Selector", description="date field", value="a.csv")])
+    def test_an_element_that_gets_a_stronger_action_later_is_not_named(self, stronger, caplog):
+        """browser-service performs that action at the element's first turn: before the click the words would ask for (and a
+        click on a file field opens a window nobody can close). Not sent, as before."""
+        date = _step("Click", description="date field")
+        with caplog.at_level(logging.INFO, logger=element_identification.logger.name):
+            assert not any(_thens(date, CLICK, date, stronger))
+            # nor does such an element carry the words: they would be dropped with its first action, after a text was promised
+            assert not any(_thens(CLICK, date, CLICK, READ, stronger))
+            assert _shown(CLICK, date, CLICK, _verify("2 items"), stronger)[2] == (AREA, "get_text", None)
+        assert self.NOT_SENT in caplog.text
+
+    def test_the_log_never_holds_the_text(self, caplog):
+        sent = []
+        with caplog.at_level(logging.DEBUG):
+            identify_elements(
+                [OPEN, FILL, CLICK, _type("hunter2"), _step("Reload"), _type("hunter2")], "q", on_progress=lambda *said: sent.append(said),
+                run_tool=lambda *_: {"status": "success", "locator_mapping": {}})
+        assert "hunter2" not in caplog.text and "hunter2" not in str(sent)
+
+    def test_a_check_after_a_return_is_told_what_it_shows(self):
+        """The counter after two entries: browser-service looks for it on a page where both were made."""
+        steps = [CLICK, _verify("1 item"), CLICK, _verify("2 items")]
+        elements, ids = build_elements([OPEN, *steps])
+        assert [(e["id"], e.get("then"), e.get("shows")) for e in elements] == [
+            ("elem_1", None, None), ("elem_2", ["click elem_1 again"], "1 item"), ("elem_3", None, "2 items")]
+        assert ids == {1: "elem_1", 2: "elem_2", 3: "elem_1", 4: "elem_3"}
+
+    def test_a_text_that_shows_only_after_the_return_is_not_promised(self):
+        elements, _ = build_elements([OPEN, CLICK, _step("Get Text", description=AREA), CLICK, _verify("2 items")])
+        assert [(e.get("then"), e.get("shows")) for e in elements] == [(None, None), (["click elem_1 again"], None)]
+
+    def test_a_click_after_two_checks_of_one_description_names_the_second(self):
+        steps = [_verify("On", "switch"), _verify("Off", "switch"), _step("Click", description="switch"), CLICK, _step("Click", description="switch")]
+        elements, ids = build_elements([OPEN, *steps])
+        assert [(e["action"], e.get("then")) for e in elements] == [("get_text", None), ("click", None), ("click", ["click elem_2 again"])]
+        assert ids == {1: "elem_1", 2: "elem_2", 3: "elem_2", 4: "elem_3", 5: "elem_2"}
+
+    def test_a_return_on_a_later_page_goes_to_the_element_found_there(self):
+        """After a navigation the first new element carries it; the return itself keeps the words."""
+        elements, _ = build_elements([OPEN, CLICK, _step("Go To", value="https://example.com/b"), READ, CLICK])
+        assert [(e.get("navigate_before"), e.get("then")) for e in elements] == [
+            (None, None), ("https://example.com/b", ["click elem_1 again"])]
+
+    def test_after_a_told_loop_the_next_click_is_told_too(self):
+        arrow, month = TestFollowingSteps.ARROW, TestFollowingSteps.MONTH
+        until = 'click it again until month label shows "September 2026"'
+        assert _thens(arrow, month, _step("Click", description="next arrow")) == [[until], ["click elem_1 again"]]
+        # the loop's own button is the one the last step was about, but not the one the words stand on
+        assert _thens(_step("Click", description="next arrow"), CLICK, arrow, month) == [None, None, None]
+
+    def test_a_hovered_and_read_element_is_never_named(self):
+        tip = "help icon"
+        assert _thens(_step("Hover", description=tip), _step("Get Text", description=tip), CLICK, _step("Hover", description=tip)) == [None] * 3
+
+    def test_every_step_keeps_its_element_when_the_first_was_not_found(self):
+        steps = [OPEN, FILL, CLICK, _type("bread"), CLOSE]
+        result = identify_elements(steps, "q", run_tool=lambda *_: {
+            "status": "success", "locator_mapping": {"elem_1": {"found": False}, "elem_2": _mapping_entry()}})
+        assert [s.get("found") for s in result["steps"]] == [None, False, True, False, None]
 
 
 # ─── the text a check expects (`shows`), and two checks of one description ───
@@ -1179,7 +1370,7 @@ class TestExpectedText:
         assert _shown(_loop("REPEAT", FILL), arrow, five)[-1] == ("screen", "get_text", None)  # one round: it shows another number
 
     @pytest.mark.parametrize("lost", [
-        [FILL, _step("Fill Text", description="search box", value="bread")], [_step("Reload")], [_step("Click")],
+        [FILL, _step("Fill Text", description="search box", value="{{BREAD}}")], [_step("Reload")], [_step("Click")],
         [_key("Enter", "Order button")],
     ])
     def test_after_a_step_nobody_does_no_text_is_promised(self, lost):
@@ -1220,8 +1411,8 @@ class TestTwoChecksOfOneDescription:
         # all rows are meant by both checks
         ([_verify("Cierra", "table rows"), _verify("39", "table rows")], 1),
         ([_verify("Cierra", "table row"), _verify("39", "table row"), _step("Get Elements", description="table row")], 1),
-        # the second click on the button is not performed: the page still shows 1 item
-        ([CLICK, _verify("1 item"), CLICK, _verify("2 items")], 2),
+        # the second click on the button is not performed (it may not run): the page still shows 1 item
+        ([CLICK, _verify("1 item"), {**CLICK, "condition_type": "IF"}, _verify("2 items")], 2),
         # a dropdown: the check after the pick reads by the pick's own locator
         ([_verify("Choose"), _step("Select Options By", description=AREA, value="Red"), _verify("Red")], 1),
         ([_step("Select Options By", description=AREA, value="Red"), _verify("Red"), _verify("#f00")], 1),
