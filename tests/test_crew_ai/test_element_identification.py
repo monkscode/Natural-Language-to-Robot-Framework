@@ -1014,7 +1014,8 @@ class TestFollowingSteps:
                           CLICK, READ, _step("Should Be True"), CLOSE) == [None] * 4
         assert caplog.text == ""
 
-    MONTH = _loop("UNTIL", _step("Get Text", description="month label", value="September 2026"))
+    MONTH = _loop("UNTIL", _step("Get Text", description="month label", value="September 2026",
+                                 step_description="Check if the month label shows September 2026"))
     ARROW = _loop("REPEAT", _step("Click", description="next arrow"))
 
     def test_a_repeated_click_is_told_with_its_end(self):
@@ -1028,11 +1029,13 @@ class TestFollowingSteps:
         [ARROW, _loop("REPEAT", CLICK), MONTH],
         [ARROW, READ, MONTH],  # the end does not follow
         [ARROW, READ],
-        [ARROW, _loop("UNTIL", _step("Get Text", description="month label", value="{{MONTH}}"))],
-        [ARROW, _loop("UNTIL", _step("Get Text", description="month label"))],
-        [ARROW, _loop("UNTIL", _step("Get Text", value="September 2026"))],
+        [ARROW, {**MONTH, "value": "{{MONTH}}", "step_description": "Check if the month label shows {{MONTH}}"}],
+        [ARROW, {**MONTH, "value": None}],
+        [ARROW, {**MONTH, "element_description": None}],
         [ARROW, _loop("UNTIL", _step("Wait For Elements State", description="month label", value="visible"))],
         [ARROW, {**MONTH, "step_description": "Read the month label until it no longer shows September 2026"}],
+        [ARROW, {**MONTH, "step_description": "Read the month label until it is later than September 2026"}],
+        [ARROW, {**MONTH, "step_description": "Get the month label"}],
         [_loop("REPEAT", _key("ArrowRight", "slider")), MONTH],
     ])
     def test_a_loop_that_is_not_one_click_with_a_text_at_its_end_is_not_told(self, steps):
@@ -1094,6 +1097,69 @@ class TestExpectedText:
     def test_no_text_is_sent_for_any_other_step(self, step):
         assert [shows for _, _, shows in _shown(step)] == [None]
 
+    @pytest.mark.parametrize("text, said", [
+        # the text is gone, or was never there
+        ("Backpack", "Verify Backpack is removed from the cart"), ("Backpack", "Verify that Backpack was deleted"),
+        ("Backpack", "Verify Backpack is missing"), ("Backpack", "Verify the cart excludes Backpack"),
+        ("Backpack", "Verify the page no longer shows Backpack"), ("Backpack", "Verify the page should not show Backpack"),
+        ("Backpack", "Verify neither list contains Backpack"), ("Backpack", "Verify Backpack is no longer displayed"),
+        ("Backpack", "Verify the page shows Backpack is removed"), ("Backpack", "Verify the page fails to show Backpack"),
+        ("Backpack", "Verify the page shows everything except Backpack"),
+        # another text, or only a bound
+        ("$10.00", "Verify the price is different from $10.00"), ("Pending", "Verify the status has changed from Pending"),
+        ("100", "Verify the total is greater than 100"), ("100", "Verify that the total is at least 100"),
+        ("5", "Check that the count is less than 5"), ("100", "Verify the total is 100 or more"),
+        ("5", "Verify the count is 5 at most"), ("5", "Verify the count is 5 as a minimum"), ("5", "Verify the count isn’t 5"),
+        ("5", "Verify the count is less than or equal to 5"), ("Order #", "Verify the text starts with Order #"),
+        ("== Danke", "Verify the text"), ("== Danke", "Verify the text is Danke"), ("contains Danke", "Verify the text contains Danke"),
+        (r"Order \d+", r"Verify the text matches Order \d+"),
+        # part of a longer text
+        ("5", "Verify the count is 15"), ("5", "Verify the count is 50"), ("5", "Verify the price is 5.50"),
+        ("5", "Verify the discount is 5%"), ("5", "Verify the count is -5"),
+        # the text names WHICH element: what is asked of it stands elsewhere
+        ("Sale", "Verify the banner that says Sale is removed"), ("Sale", "Verify the removal of the banner that says Sale"),
+        ("Sale", "Verify the removal of the banner whose title is Sale"), ("Sale", "Verify the removal of the banner with the text Sale"),
+        ("Sale", "Verify the banner with the text Sale is removed"),
+        # only for a while
+        ("Sale", "Verify the page shows Sale until the login"), ("Sale", "Verify the page shows Sale in the banner and hides it later"),
+        ("Sale", "Verify the page shows Sale in the banner. It goes away later"),
+        # the sentence does not hold the text, asks for no check, or is no English
+        ("Danke", "Verify the heading shows the expected text"), ("Danke", "Verify the Danke heading text"),
+        ("the price", "Get the text of the row that contains the price"), ("Danke", "Prüfe, dass Danke angezeigt wird"),
+    ])
+    def test_a_sentence_that_does_not_say_the_page_shows_the_text_sends_none(self, text, said):
+        assert _shown(_verify(text, said=said)) == [(AREA, "get_text", None)]
+        # and two checks stay one element
+        assert _shown(_verify("Total"), _verify(text, said=said)) == [(AREA, "get_text", "Total")]
+        assert _shown(_verify(text, said=said), _verify("Total")) == [(AREA, "get_text", "Total")]
+
+    @pytest.mark.parametrize("text, said", [
+        ("Danke", "Verify the notification shows Danke"), ("Danke", "Check that the notification displays 'Danke'"),
+        ("Danke", "Ensure the notification says “Danke”."), ("Danke", 'verify the notification reads "Danke"'),
+        ("Danke", "Confirm the notification contains Danke"), ("Danke", "Check if the list includes Danke"),
+        ("Danke", "Verify the text is Danke"), ("Danke", "Verify the text equals Danke"), ("Danke", "Verify the text is equal to Danke"),
+        ("Danke", "Verify the title should be Danke"), ("Danke", "Verify the page should show Danke"),
+        ("Danke", "Verify the page shows the text Danke"), ("Danke", "Verify the page shows the message: Danke"),
+        ("Danke", "Verify the page shows: Danke"), ("Danke", "Verify the page shows a message with the text 'Danke'"),
+        ("Danke", "Verify the page loads and shows Danke"), ("Danke", "Get the notification and verify it says Danke"),
+        ("Danke", "Verify the page shows the Danke heading in the header area"), ("Danke", "Verify the Danke message is displayed"),
+        ("Danke", "Verify that 'Danke' is shown on the page"), ("Danke", "Verify the toast with the text Danke is visible"),
+        ("Not found", "Verify that Not found is shown"), ("Blue", "Verify Blue is currently selected in the dropdown"),
+        ("Blue", "Verify Blue is displayed as the selected option"),
+        # the text also stands earlier in the sentence
+        ("Products", "Verify the Products heading displays the text 'Products'"),
+        ("Products", "Verify the products page shows the Products heading"),
+        # signs and other languages in the text itself
+        ('Say "Hi"', """Verify the page shows 'Say "Hi"'"""), ("Don't panic", "Verify the page shows Don't panic"),
+        ("Total (net): $5.00 [a+b]*", "Verify the page shows Total (net): $5.00 [a+b]*"), (r"C:\new", r"Verify the path is C:\new"),
+        ("Prüfung bestanden – 100 %", "Verify the page shows 'Prüfung bestanden – 100 %'"),
+        ("注文が完了しました", "Verify the page shows 注文が完了しました"),
+        ("File Uploaded!", "Verify the page shows the File Uploaded! message"), ("2  items", "Verify the cart shows 2 items"),
+    ])
+    def test_a_sentence_that_says_the_page_shows_the_text_sends_it(self, text, said):
+        assert _shown(_verify(text, said=said)) == [(AREA, "get_text", " ".join(text.split()))]
+        assert len(_shown(_verify("Total"), _verify(text, said=said))) == 2
+
     def test_a_no_inside_the_text_itself_is_no_must_not(self):
         assert _shown(_verify("No results found")) == [(AREA, "get_text", "No results found")]
 
@@ -1107,7 +1173,8 @@ class TestExpectedText:
                 assert _shown(*pair) == [(AREA, action_for_keyword(act["keyword"]), None)]
 
     def test_the_end_of_a_loop_shows_its_text_only_when_the_loop_is_told(self):
-        arrow, five = _loop("REPEAT", CLICK), _loop("UNTIL", _step("Get Text", description="screen", value="5"))
+        arrow = _loop("REPEAT", CLICK)
+        five = _loop("UNTIL", _step("Get Text", description="screen", value="5", step_description="Get text of the screen until it shows 5"))
         assert _shown(arrow, five)[-1] == ("screen", "get_text", "5")
         assert _shown(_loop("REPEAT", FILL), arrow, five)[-1] == ("screen", "get_text", None)  # one round: it shows another number
 

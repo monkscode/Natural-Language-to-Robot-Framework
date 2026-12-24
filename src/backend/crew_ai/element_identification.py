@@ -613,7 +613,20 @@ _QUIET_PREFIXES = ("get ", "wait ", "should ", "set ", "log ", "maximize ")
 _VARIABLE_RE = re.compile(r"\{\{|[$@&%]\{")
 # Values that say what to read or where to keep it, not what it must show.
 _NO_TEXT_RE = re.compile(r"label|value|text|index|visible|hidden|[a-z]+(?:_[a-z\d]+)+")
-_NOT_THERE_RE = re.compile(r"\b(?:not|no|never|without|hidden|gone|absent|cannot|disappears?)\b|n't\b", re.IGNORECASE)
+# The parts of a sentence that says an element shows a text (_says_it_shows): the verb, the words that may stand between
+# it and the text ("shows the uploaded file name 'a.txt'"), and those right behind the text.
+_SHOWS = (r"(?:(?:show|display|say|read|contain|include|equal)s|is(?: equal to)?"
+          r"|should (?:show|display|say|read|contain|include|equal|be))")
+_IS_SHOWN = r"is (?:(?:currently|indeed|successfully) )?(?:shown|displayed|visible|selected)"
+_BEFORE_TEXT = r"(?:(?:the|an?|text|message|heading|element|item|file|name|uploaded|newly|created|with|containing):? )*"
+_AFTER_TEXT = r"(?: \(?(?:heading|text|message)\)?)*"
+_QUOTE = "[\"'`“”‘’„«»]?"
+# In front of the verb any words may stand but these: they turn the sentence round, or make the verb no claim of its own.
+_TURNS = (r"not|no|never|none|nothing|neither|nor|without|cannot|\w+n['’]t|or|but|except|that|which|who|whose|what|where|when"
+          r"|while|if|unless|until|before|after|once|then")
+_ANY_WORDS = rf"(?:(?!\b(?:{_TURNS})\b).)*"
+# Behind the text only a place ("in the header area") may stand, or how it is shown ("as the selected option").
+_TO_THE_END = rf"(?:(?!\b(?:{_TURNS}|and)\b)[^.,;:!?])*"
 
 
 def _is_quiet(keyword: str) -> bool:
@@ -636,15 +649,26 @@ def _keys_of(value: Any) -> list[str]:
     return keys if all(keys) else []
 
 
+def _says_it_shows(said: str, text: str) -> bool:
+    """Does the whole sentence ask for a check, or wait until, something `shows <text>`, or `<text> is shown`?
+
+    An allowlist: "is greater than 100", "is removed", "100 or more" and every wording nobody thought of are a no.
+    shortcut: English only, a plan in another language sends no text; upgrade when such plans come.
+    """
+    named = rf"{_BEFORE_TEXT}{_QUOTE}{re.escape(text)}{_QUOTE}{_AFTER_TEXT}"
+    return re.fullmatch(
+        rf"{_ANY_WORDS}(?:{_VERIFY_Q.pattern}|\buntil\b)(?: that| if| whether)?"
+        rf"(?:{_ANY_WORDS}\b{_SHOWS}:? {named}(?: (?:in|on|inside) {_TO_THE_END})?"
+        rf"|(?:{_ANY_WORDS} with)? {named} {_IS_SHOWN}(?: (?:in|on|inside|as|by) {_TO_THE_END})?)[.!]?",
+        " ".join(said.split()), re.IGNORECASE) is not None
+
+
 def _expected_text(step: dict[str, Any]) -> str | None:
     """The text a Get Text step wants its element to show; None when it names none this code is sure of: a stored
-    secret or a variable, a state word, the name of what it reads (its description asks for no check), a check that the
-    text is NOT there, or one that depends on a condition."""
+    secret or a variable, a state word, a check that depends on a condition, or a sentence that does not say it."""
     value = " ".join(str(step.get("value") or "").split())
-    said = str(step.get("step_description") or "")
     if (_normalize_keyword(step.get("keyword")) != "get text" or not value or _VARIABLE_RE.search(value)
-            or _NO_TEXT_RE.fullmatch(value) or _NOT_THERE_RE.search(said.replace(value, ""))
-            or not (_VERIFY_Q.search(said) or _loop_type(step) == "until")
+            or _NO_TEXT_RE.fullmatch(value) or not _says_it_shows(str(step.get("step_description") or ""), value)
             or step.get("condition_type") or step.get("condition_value") or step.get("condition_expression")):
         return None
     return value

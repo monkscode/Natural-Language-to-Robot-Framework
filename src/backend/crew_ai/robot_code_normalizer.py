@@ -2817,8 +2817,8 @@ _TYPING_ACTIONS = frozenset({"fill text", "type text", "fill secret", "type secr
 # Steps that are neither browser-service actions nor reads and still cannot change what a wait waits for
 # (`Wait For Elements State` only waits for an element's state; it never changes the page).
 _PROVEN_OUTSIDE = frozenset({"log", "close browser", "evaluate", "wait for elements state"})
-# The actions browser-service really performs while it discovers the page: NLRF maps `Press Keys` to a click, so
-# it is NOT among them (a `Press Keys` after the first action line is judged by its own rule).
+# The actions browser-service itself performs while it discovers the page. `Press Keys` is NOT among them: a key is at
+# most told to the browser AI in words (`then`), so one after the first action line is judged by its own rule.
 _PROVEN_ACTIONS = _CHANGE_WAIT_ACTIONS - {"press keys"}
 _GET_TEXT_KEYWORDS = frozenset({"get text"})
 _IGNORE_ERROR = "Run Keyword And Ignore Error"
@@ -3188,9 +3188,9 @@ def insert_change_waits(robot_code: str, change_waits) -> str:
     most recent ACTION step before it is a Fill/Type Text or Fill/Type Secret line on the SAME element X
     (two variables holding one locator are one element) or another such `Press Keys    X    Enter`;
     `Get Text` reads, `Should …`, `Log`, BuiltIn `Evaluate` and the framework's pair lines between are skipped.
-    NLRF maps `Press Keys` to a click for browser-service, so any other `Press Keys` at or after that
-    line (another key, Enter after a Click, Enter on another element, several keys) is never pressed
-    while it discovers the page. A
+    Any other `Press Keys` at or after that line (another key, Enter after a Click, Enter on another
+    element, several keys) refuses the file: browser-service itself presses no key of the plan, and
+    whether the browser AI was told this one (`then`) and pressed it is not known here. A
     `Press Keys` before the first action line is not checked. Anything else (`Keyboard Key    press
     Escape`, `Go Back`, `Reload`, `Hover`, `Evaluate JavaScript`, a `Sleep`, …) can change the page where the wait would stop on an in-between value, so the whole file
     stays. Both whole-file refusals log `(signal: change-wait-refused)`. A `...`-continued line counts as
