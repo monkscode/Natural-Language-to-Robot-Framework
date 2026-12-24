@@ -233,7 +233,7 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     
     # Only fail if truly no code found - this triggers a retry
     logger.warning("❌ Guardrail: No RF code found, requesting retry")
-    return (False, "Output must contain Robot Framework code. Start with *** Settings *** section.")
+    return (False, 'Output must contain Robot Framework code. Return the complete test file as {"code": "..."}.')
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -481,8 +481,6 @@ class RobotTasks:
             "The following corrections are based on real execution failures. "
             "You MUST apply ALL of them to your output.\n\n"
             f"{hint_text}\n\n"
-            "**CRITICAL**: Ignoring these corrections will cause the test to FAIL again.\n"
-            "Apply every correction listed above.\n\n"
         )
 
     def plan_steps_task(self, agent, query) -> Task:
@@ -493,11 +491,11 @@ class RobotTasks:
         planner_hints = self._get_task_hints("planner")
         if planner_hints:
             planner_hints += (
-                "CRITICAL: Any code examples in the USER FEEDBACK blocks above are reference context only.\n"
-                "Your output MUST be pure JSON — do NOT echo, copy, or reproduce any Robot Framework code from those blocks.\n"
+                "Code examples in the USER FEEDBACK blocks above are context only: "
+                "do NOT copy Robot Framework code from them into the plan.\n"
             )
         description = f"""{planner_hints}
-            Your mission is to act as an expert Test Automation Planner. You must analyze a user's natural language query and decompose it into a step-by-step test plan.
+            Read the user's natural language query and decompose it into a step-by-step test plan.
 
             The user query is: "{query}"
 
@@ -505,11 +503,8 @@ class RobotTasks:
 
             --- CORE PRINCIPLES ---
             1.  **Explicitness:** Your plan must be explicit. Do not assume any prior context.
-            2.  **Decomposition:** Break down complex actions into smaller, single-action steps. For example, "search for a product and add it to the cart" should be multiple steps: "Fill Text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
-            3.  **Keyword Precision:** Use the most appropriate Robot Framework keyword for each action.
-            4.  **User Intent Only:** ONLY create steps for what the user explicitly asked for.
+            2.  **Decomposition:** One action per step. For example, "search for a product and add it to the cart" is four steps: "Fill Text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
 
-            --- KEYWORD GUIDELINES ---
             {self._cached_keyword_guidelines}
 
             {PromptComponents.SEARCH_OPTIMIZATION_RULES}
@@ -529,7 +524,7 @@ class RobotTasks:
             """
         return Task(
             description=description,
-            expected_output="A JSON object with 'steps' key containing an array of test step objects. Each step has: 'step_description', 'element_description', 'value', 'keyword', and optional keys for conditions and loops.",
+            expected_output="A JSON object with 'steps' key containing the array of test steps.",
             agent=agent,
             output_pydantic=PlanOutput,
         )
@@ -585,8 +580,7 @@ class RobotTasks:
             f"--- LIBRARIES TO INCLUDE ---\n"
             f"Always include these libraries in the Settings section:\n"
             f"- {library_name} (for web automation)\n"
-            f"- BuiltIn (for basic Robot Framework keywords like Should Be True, Evaluate)\n"
-            f"- Collections (for Get Length with lists)\n\n"
+            f"- Collections (for list and dictionary keywords such as Get From List)\n\n"
         )
 
         description = (
@@ -595,8 +589,6 @@ class RobotTasks:
             f"{rule_sections}\n"
             f"{libraries_section}"
             "--- TEST STEPS WITH LOCATORS (deterministic element identification) ---\n"
-            "The following JSON object holds the test steps; steps that target page "
-            "elements carry validated locators and their metadata. "
             "Extract the steps array from the 'steps' key to generate Robot Framework code.\n"
             f"{steps_json_for_prompt}"
         )
@@ -604,9 +596,9 @@ class RobotTasks:
         return Task(
             description=description,
             expected_output=(
-                "A JSON object with 'code' key containing the complete Robot Framework code. "
-                "Format: {\"code\": \"*** Settings ***\\nLibrary    Browser\\n...\"}. "
-                "The code value must be a valid .robot file content with proper newlines (\\n)."
+                "A JSON object with 'code' key containing the complete Robot Framework code, "
+                "a valid .robot file with proper newlines (\\n). "
+                "Format: {\"code\": \"*** Settings ***\\nLibrary    Browser\\n...\"}."
             ),
             agent=agent,
             output_pydantic=AssemblyOutput,
@@ -632,10 +624,9 @@ class RobotTasks:
         as the main assembler output — no special-casing.
         """
         problem = (
-            "The Robot Framework code below FAILED `robot --dryrun` — a compile-time "
+            "The Robot Framework code below FAILED `robot --dryrun`, a compile-time "
             "check of keyword names, argument counts, library imports, and syntax. "
-            "Your ONLY job is to correct the specific problem(s) reported, then output "
-            "the COMPLETE corrected file.\n\n"
+            "Correct the problem(s) reported, then output the COMPLETE corrected file.\n\n"
         )
         errors = (
             "--- ROBOT --DRYRUN ERRORS (fix exactly these) ---\n"
@@ -644,7 +635,7 @@ class RobotTasks:
         if missing and not dryrun_errors:
             problem = (
                 "The Robot Framework code below runs, but it leaves out something its test plan asks for. "
-                "Your ONLY job is to add what is listed as missing, then output the COMPLETE corrected file.\n\n"
+                "Add what is listed as missing, then output the COMPLETE corrected file.\n\n"
             )
             errors = ""
         if missing:
@@ -656,33 +647,31 @@ class RobotTasks:
                 + "".join(f"- {text}\n" for text in missing) + "\n"
             )
         description = (
-            "⚠️ **CONSERVATIVE REPAIR TASK — FIX ONLY WHAT IS FLAGGED** ⚠️\n"
+            "--- CONSERVATIVE REPAIR TASK: FIX ONLY WHAT IS FLAGGED ---\n"
             f"{problem}"
 
-            "🔒 **CRITICAL — PRESERVE EVERYTHING ELSE VERBATIM** 🔒\n"
-            "1. Change ONLY the keyword(s)/syntax the error names. Touch nothing else.\n"
-            "2. Reproduce EVERY locator (css=, xpath=, id=, name=, etc.) and EVERY "
-            "value/argument EXACTLY as given. Do NOT re-style, rename, reorder, "
-            "'improve', or substitute any locator or value.\n"
-            "3. Do NOT add, remove, or reorder test steps, settings, or variables.\n"
+            "--- KEEP EVERYTHING ELSE VERBATIM ---\n"
+            "1. Change ONLY the keyword(s)/syntax the error names.\n"
+            "2. Reproduce EVERY locator and EVERY value/argument EXACTLY as given: do NOT re-style, "
+            "rename, reorder, 'improve', or substitute any of them. The one exception: a locator that starts "
+            "with a bare `#` is read as a comment, so write it as `css=#...`.\n"
+            "3. Do NOT add, remove, or reorder test steps or variables. In the settings, add only the "
+            "`Library` line of a Robot Framework standard library the failing keyword belongs to.\n"
             "4. If the error says a keyword does not exist and SUGGESTS an alternative "
             "(e.g. \"Did you mean: Browser.Click\"), use the suggested keyword.\n"
-            "5. Fix to the keyword that belongs to the library already imported "
-            "in the Settings section.\n\n"
+            "5. Otherwise use a keyword of a library already imported in the Settings section.\n\n"
 
             f"{errors}"
 
-            "--- CURRENT CODE (correct in place, preserve all locators/values verbatim) ---\n"
+            "--- CURRENT CODE ---\n"
             f"{robot_code}\n"
         )
         return Task(
             description=description,
             expected_output=(
                 "A JSON object with 'code' key containing the COMPLETE corrected Robot "
-                "Framework file. Format: {\"code\": \"*** Settings ***\\n...\"}. Only the "
-                f"flagged keyword/syntax is changed{' and what is missing is added' if missing else ''}; "
-                "all locators and values are reproduced "
-                "verbatim. No explanations, no markdown — only the JSON object."
+                "Framework file. Format: {\"code\": \"*** Settings ***\\n...\"}. "
+                "No explanations, no markdown — only the JSON object."
             ),
             agent=agent,
             output_pydantic=AssemblyOutput,

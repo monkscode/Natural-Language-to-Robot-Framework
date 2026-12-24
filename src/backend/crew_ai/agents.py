@@ -131,23 +131,18 @@ class RobotAgents:
             library_guidance = f"""
 
 **{library_name} PLANNING CONSIDERATIONS:**
-{self.library_context.planning_rules}
-
-**Remember:** Create HIGH-LEVEL steps. The Code Assembler handles implementation details.
-"""
+{self.library_context.planning_rules}"""
 
         return Agent(
             role="Test Automation Planner",
-            goal=f"Break down a natural language query into a structured series of high-level test steps for Robot Framework using {library_name}. ONLY include elements and actions explicitly mentioned in the user's query.",
+            goal=f"Break down a natural language query into a structured series of test steps for Robot Framework using {library_name}.",
             # The detailed rulebook (explicit-elements-only, no popup steps,
             # etc.) lives ONCE, in the task description's
             # EXPLICIT_ELEMENTS_ONLY_RULES component — the backstory used to
             # duplicate it as an 8-rule list (~400 tokens, finding F9).
             backstory=(
-                "You are an expert test automation planner with a strict focus on user "
-                "requirements: you convert ONLY the actions explicitly mentioned in the "
-                "user's query into structured, HIGH-LEVEL test steps — the Code Assembler "
-                "handles keyword and implementation details."
+                "You turn a user's query into test steps, each with its Robot Framework "
+                "keyword; the Code Assembler writes the code."
                 f"{library_guidance}"
             ),
             llm=self.planner_llm,
@@ -166,7 +161,7 @@ class RobotAgents:
 
         return Agent(
             role="Robot Framework Code Generator",
-            goal=f"Generate complete, executable Robot Framework code using {self.library_context.library_name if self.library_context else 'Robot Framework'} and return it as a JSON object with a single 'code' key.",
+            goal=f"Generate complete, executable Robot Framework code using {self.library_context.library_name if self.library_context else 'Robot Framework'}.",
             # Single output contract. The old backstory demanded raw code
             # ("start IMMEDIATELY with *** Settings ***") while the task
             # description demanded {"code"} JSON — the model chose JSON 30/30
@@ -174,11 +169,7 @@ class RobotAgents:
             # salvage net (finding F3).
             backstory=(
                 "You are a Robot Framework code generator for automated web tests. "
-                "Your reply is parsed by a machine, not read by a human.\n\n"
-                "**OUTPUT CONTRACT (the ONLY accepted format):**\n"
-                "Reply with ONE JSON object: {\"code\": \"<complete .robot file content>\"}\n"
-                "- \"code\" holds the entire Robot Framework file as a string, with \\n for newlines\n"
-                "- No markdown fences, no explanations, no thinking text — just the JSON object"
+                "Reply with ONE JSON object and nothing else: {\"code\": \"<complete .robot file content>\"}"
                 f"{library_knowledge}"
             ),
             llm=self.llm,

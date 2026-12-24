@@ -88,6 +88,7 @@ class TestAssemblyOutputGuardrail:
         is_valid, result = assembly_output_guardrail(task_out)
         assert is_valid is False
         assert isinstance(result, str)  # Feedback message
+        assert '{"code": "..."}' in result  # it asks for the one format every other line asks for
 
 
 _CODE = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://x.test\n"

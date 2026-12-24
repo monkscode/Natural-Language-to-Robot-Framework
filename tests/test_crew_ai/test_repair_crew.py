@@ -135,6 +135,12 @@ class TestRepairCrew:
         assert text == self._description(errors="bad kw", missing=())
         assert "plan" not in text.lower() and "missing" not in text.lower()
 
+    def test_the_rules_allow_the_two_repairs_an_error_can_need(self):
+        """"No settings" and "every locator exactly" blocked a library import and a bare `#` (audit finding F9)."""
+        text = self._description(errors="bad kw")
+        assert "add only the `Library` line of a Robot Framework standard library the failing keyword belongs to" in text
+        assert "a locator that starts with a bare `#` is read as a comment, so write it as `css=#...`" in text
+
     def test_repair_backstory_ends_with_the_structure_text(self):
         """The repair call keeps code_assembly_context (owner, 2026-10-16);
         the fake context has no core_rules, so the base text cannot be built."""
