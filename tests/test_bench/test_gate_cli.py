@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from bench.gate import exit_code, main, run_gate
-from bench.gate_inputs import BASELINE_CSV, GateLine
+from bench.gate_inputs import BASELINE_CSVS, GateLine
 from tests.test_bench.gate_fixtures import (
     GOOD_TESTS,
     PINS,
@@ -26,7 +26,7 @@ from tests.test_bench.gate_fixtures import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BASE_NAME = Path(BASELINE_CSV).stem
+BASE_NAME = Path(BASELINE_CSVS["gemini-3.8-flash"]).stem
 
 
 def gate(tmp_path, argv, capsys):
@@ -71,6 +71,32 @@ def test_a_model_change_is_refused_with_exit_2(tmp_path, capsys):
     cand, _ = write_bench(tmp_path, "cand", meta=meta)
     code, out = gate(tmp_path, [cand], capsys)
     assert code == 2 and "a new baseline is needed" in out and "REFUSED" in out
+
+
+def test_a_candidate_is_gated_against_its_own_models_baseline(tmp_path, capsys):
+    """Only Muse's baseline exists in this checkout: reading Gemini's file would refuse."""
+    meta = json.loads(json.dumps(PINS))
+    meta["nlrf_pins"].update(online_model="meta/muse-x", model_provider="openrouter")
+    write_bench(tmp_path, "muse", meta=meta)
+    cand, _ = write_bench(tmp_path, "cand", meta=meta)
+    with patch.dict(BASELINE_CSVS, {"meta/muse-x": "bench/baselines/muse.csv"}):
+        code, out = gate(tmp_path, [cand], capsys)
+    assert code == 0, out
+    assert out.splitlines()[1] == "baseline bench/baselines/muse.csv (also the timing reference; timing is not gated)"
+
+
+def test_a_refusal_before_a_baseline_is_known_names_none(tmp_path, capsys):
+    cand, _ = write_bench(tmp_path, "cand", meta=None)
+    code, out = gate(tmp_path, [cand], capsys)
+    assert code == 2 and out.splitlines()[1].startswith("baseline none") and "has no .meta.json" in out
+
+
+def test_help_names_every_baseline(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--help"])
+    assert exit_info.value.code == 0
+    text = "".join(capsys.readouterr().out.split())   # argparse wraps the lines
+    assert all(f"{model}:{csv}" in text for model, csv in BASELINE_CSVS.items())
 
 
 def test_a_missing_capture_folder_is_refused_not_passed(tmp_path, capsys):

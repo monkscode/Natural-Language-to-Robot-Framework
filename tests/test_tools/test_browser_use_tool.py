@@ -347,6 +347,35 @@ class TestLocatorMappingNotFoundEntries:
         assert mapping["elem_1"]["error"] == "Element not found"
 
 
+class TestNoCallOfTheBrowserAiAnswered:
+    """Every model call refused (a wrong key, no credit): bs still answers "completed", each element
+    "No locator reported by the agent". Nobody looked at the page, so nothing was "not found" on it."""
+
+    def _mapping(self, tool, results, diagnostics):
+        response = _completed_response(results)
+        response["data"]["results"]["summary"]["agent_diagnostics"] = diagnostics
+        with patch(f"{__name__}._completed_response", return_value=response):
+            return _run_mapping(tool, results)
+
+    def test_no_element_is_called_not_found(self, tool, caplog):
+        mapping = self._mapping(tool, [_not_found("elem_1", "No locator reported by the agent")],
+                                {"llm_calls_actual": 5, "llm_coverage_gap": -5})
+        assert mapping == {}
+        assert "(signal: browser-ai-no-answer)" in caplog.text
+
+    @pytest.mark.parametrize("results, diagnostics", [
+        ([_not_found("elem_1", "No locator reported by the agent")], {"llm_calls_actual": 5, "llm_coverage_gap": -4}),
+        ([_not_found("elem_1", "No locator reported by the agent")], {"llm_calls_actual": 5, "llm_coverage_gap": None}),
+        ([_not_found("elem_1", "No locator reported by the agent")], {"llm_calls_actual": 0, "llm_coverage_gap": 0}),
+        ([_not_found("elem_1", "No locator reported by the agent")], None),
+        # the agent answered and searched, its host only sent no usage count
+        ([_not_found("elem_1", "No locator reported by the agent"), _not_found("elem_2")], {"llm_calls_actual": 5, "llm_coverage_gap": -5}),
+        ([_found("elem_1", "id=a"), _not_found("elem_2", "No locator reported by the agent")], {"llm_calls_actual": 5, "llm_coverage_gap": -5}),
+    ], ids=["one answered", "not measured", "no calls", "an older service", "answered without a usage count", "an element was found"])
+    def test_anything_else_is_kept_as_it_came(self, tool, results, diagnostics):
+        assert set(self._mapping(tool, results, diagnostics)) == {r["element_id"] for r in results}
+
+
 # ─── locator_mapping: mixed batch ────────────────────────────────────────────
 
 class TestLocatorMappingMixedBatch:

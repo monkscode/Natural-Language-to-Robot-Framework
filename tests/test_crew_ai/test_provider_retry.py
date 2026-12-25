@@ -97,6 +97,8 @@ class TestClassify:
         E.JSONSchemaValidationError(model="m", llm_provider="vertex_ai", raw_response="{}", schema="{}"),
         E.BudgetExceededError(current_cost=2.0, max_budget=1.0),
         E.APIError(status_code=400, message="400", llm_provider="vertex_ai", model="m"),
+        # LiteLLM copies the code of an error inside an HTTP 200 as it is, a word included
+        E.APIError(status_code="server_error", message="x", llm_provider="openrouter", model="m"),
         ValueError("not a provider error"),
         RuntimeError("crewai or our own bug"),
     ])

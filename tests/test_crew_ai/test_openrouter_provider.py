@@ -9,17 +9,22 @@ No provider call is made.
 Referenced by: nothing (test module).
 Depends on: src/backend/crew_ai/llm_provider_routing.py, src/backend/crew_ai/cleaned_llm_wrapper.py,
             src/backend/crew_ai/model_map_fallback.py, src/backend/crew_ai/pinned_model_entries.json,
-            src/backend/crew_ai/optimization/learning_config.py, src/backend/core/config.py, litellm 1.105.3.
+            src/backend/crew_ai/optimization/learning_config.py, src/backend/core/config.py, litellm 1.105.3,
+            src/backend/services/workflow_service.py, src/backend/core/provider_errors.py,
+            src/backend/core/secret_redaction.py, src/backend/config/logging_config.py (what the user reads).
 """
 
 import contextlib
+import io
 import json
+import logging
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import litellm
 import pytest
+import structlog
 from pydantic import BaseModel, ValidationError
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.utils import supports_response_schema, type_to_response_format_param
@@ -40,6 +45,7 @@ PRICES = {D: (1.5e-07, 6e-07, 3e-09), Q: (1.5e-07, 4.7e-07, 1.6e-08), R: (6e-08,
 MESSAGES = [{"role": "user", "content": "x"}]
 REQUIRE = {"require_parameters": True}
 CREW_STOP = ["\nObservation:"]
+ACCOUNT = "user_2abcDEFghiJKLmnoPQRstuVWXyz"  # OpenRouter adds the account id to an error; not a real one
 
 
 def _arm(reasoning, hosts, omit=(), point_unit="grid"):
@@ -104,8 +110,9 @@ def _llm(model, response_format=None, model_settings=None):
 
 
 @contextlib.contextmanager
-def _openrouter(status=200, content="ok"):
-    """OpenRouter's HTTP layer replaced: yields the list of recorded requests; nothing leaves the process."""
+def _openrouter(status=200, content="ok", error_in_200=False):
+    """OpenRouter's HTTP layer replaced: yields the list of recorded requests; nothing leaves the process.
+    error_in_200: the error comes as the body of an HTTP 200."""
     seen = []
     reply = {"id": "1", "object": "chat.completion", "created": 1, "model": "m",
              "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
@@ -115,7 +122,10 @@ def _openrouter(status=200, content="ok"):
         seen.append({"url": url, "headers": kw["headers"], "body": json.loads(kw["data"])})
         request = httpx.Request("POST", url)
         if status != 200:
-            error = httpx.Response(status, json={"error": {"code": status, "message": "no"}}, request=request)
+            error = httpx.Response(200 if error_in_200 else status, request=request,
+                                   json={"error": {"code": status, "message": "no"}, "user_id": ACCOUNT})
+            if error_in_200:
+                return error
             raise httpx.HTTPStatusError("no", request=request, response=error)
         return httpx.Response(200, json=reply, request=request)
 
@@ -162,12 +172,14 @@ class TestGetLlm:
         assert llm.additional_params["num_retries"] == 0
 
     @pytest.mark.parametrize("status, tries", [
-        (429, 5), (502, 5), (503, 5),  # a rejection: our wrapper's 4 retries
-        (400, 1), (401, 1), (402, 1), (404, 1),  # 402 = no credit left, 404 = no host honours the parameters
+        (429, 5), (500, 5), (502, 5), (503, 5),  # a rejection: our wrapper's 4 retries
+        (400, 1), (401, 1), (402, 1), (403, 1), (404, 1),  # 402 = no credit left, 404 = no host honours the parameters
     ])
-    def test_which_openrouter_errors_are_retried(self, fresh_map, status, tries):
+    @pytest.mark.parametrize("error_in_200", [False, True], ids=["status", "in a 200"])
+    def test_which_openrouter_errors_are_retried(self, fresh_map, status, tries, error_in_200):
         llm = _llm(Q)
-        with _settings(), _openrouter(status) as seen, pytest.raises(Exception), \
+        with _settings(), _openrouter(status, error_in_200=error_in_200) as seen, \
+                pytest.raises(Exception, match="OpenrouterException"), \
                 patch("src.backend.crew_ai.cleaned_llm_wrapper.time.sleep"):
             llm.call(MESSAGES)
         assert len(seen) == tries
@@ -177,6 +189,66 @@ class TestGetLlm:
     def test_the_schema_is_kept_for_every_arm(self, fresh_map, model, schema):
         """Without our pinned entry LiteLLM knows none of these ids and get_llm drops response_format."""
         assert _llm(model, schema).response_format is schema
+
+
+@contextlib.contextmanager
+def _application_log():
+    """What application.log would hold at INFO: the root logger's records through our own processors."""
+    from src.backend.config.logging_config import _SHARED_PROCESSORS
+    out, root = io.StringIO(), logging.getLogger()
+    handler, level = logging.StreamHandler(out), root.level
+    handler.setFormatter(structlog.stdlib.ProcessorFormatter(
+        processor=structlog.processors.JSONRenderer(), foreign_pre_chain=_SHARED_PROCESSORS))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    try:
+        yield out
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+
+
+class TestWhatTheUserReads:
+    """A refusal on the real path: LiteLLM's own exception, our retries, the workflow's event, the stored row, the log."""
+
+    @pytest.mark.parametrize("status, start", [
+        (400, "An error occurred: litellm.BadRequestError"),
+        (401, "OpenRouter rejected the API key"), (402, "OpenRouter refused this request (HTTP 402)"),
+        (403, "OpenRouter refused this request (HTTP 403)"), (404, "OpenRouter has no host"),
+        (500, "The model provider did not answer. "), (502, "The model provider did not answer. "),
+        (520, "The model provider did not answer. "),
+    ])
+    @pytest.mark.parametrize("error_in_200", [False, True], ids=["status", "in a 200"])
+    def test_one_sentence_and_no_account_id(self, fresh_map, status, start, error_in_200):
+        import src.backend.services.workflow_service as ws
+        llm, stored = _llm(M), {}
+        with _settings(), _env(), _openrouter(status, error_in_200=error_in_200), _application_log() as log, \
+                patch("src.backend.crew_ai.cleaned_llm_wrapper.time.sleep"), \
+                patch.object(ws, "run_crew", side_effect=lambda *a, **k: llm.call(MESSAGES)), \
+                patch.object(ws, "get_temp_metrics_storage"):
+            event = [e for e in ws.run_agentic_workflow("open example.com", "openrouter", M)][-1]
+        ws._store_failure(stored, event)
+        assert event["status"] == "error" and event["message"].startswith(start)
+        assert ("after 5 tries" in event["message"]) is (status >= 500)
+        assert "An unexpected error occurred during the CrewAI workflow" in log.getvalue()
+        for text in (event["message"], stored["error_message"], log.getvalue()):
+            assert ACCOUNT not in text
+
+    def test_a_learning_event_row_holds_no_account_id(self, fresh_map):
+        """The hint checks call LiteLLM themselves and store the error's text in trigger_events."""
+        from src.backend.crew_ai.optimization.feedback_loop import FeedbackLoop
+        with _settings(), _openrouter(402), pytest.raises(litellm.APIError) as err:
+            _llm(M).call(MESSAGES)
+        assert ACCOUNT in str(err.value)
+        loop, execute = MagicMock(), MagicMock()
+        loop.execution_memory._writer_conn.execute = execute
+        with patch("src.backend.crew_ai.optimization.execution_memory._assert_writer_thread"):
+            FeedbackLoop.write_trigger_event(
+                loop, trigger_type="t", workflow_id=None, domain=None, url=None, feedback_text=None,
+                active_hint_ids=[], flagged_hint_ids=[], actually_flagged_hint_ids=[], reason=None, llm_model=M,
+                input_tokens=0, output_tokens=0, llm_latency_ms=1, status="llm_error", error_message=str(err.value))
+        row = repr(execute.call_args)
+        assert "OpenrouterException" in row and ACCOUNT not in row
 
 
 class TestTheWire:

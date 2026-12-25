@@ -133,8 +133,10 @@ def classify_provider_error(exc: BaseException) -> FailureKind:
     if isinstance(exc, (litellm.RateLimitError, litellm.ServiceUnavailableError,
                         litellm.InternalServerError, litellm.APIConnectionError)):
         return "rejected"
-    if isinstance(exc, litellm.APIError) and (getattr(exc, "status_code", None) or 0) >= 500:
-        return "rejected"
+    if isinstance(exc, litellm.APIError):
+        status = getattr(exc, "status_code", None)  # a word when an error inside an HTTP 200 has one as its code
+        if isinstance(status, int) and status >= 500:
+            return "rejected"
     return "fatal"
 
 

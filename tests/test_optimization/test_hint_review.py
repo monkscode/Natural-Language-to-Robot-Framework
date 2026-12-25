@@ -213,7 +213,7 @@ class TestRunHintReview:
         llm_side_effect = [
             globals_response,
             RuntimeError("LLM network error"),
-            RuntimeError("LLM network error retry"),
+            RuntimeError('LLM network error retry {"error":{"code":402},"user_id":"user_2abcDEF123"}'),
         ]
 
         # --- Mock _admin_conn to open fresh connections to the test schema ---
@@ -246,11 +246,13 @@ class TestRunHintReview:
             )
 
             pages = check_conn.execute(
-                "SELECT scope_type, status FROM hint_review_pages "
+                "SELECT scope_type, status, error_message FROM hint_review_pages "
                 "WHERE session_id=? ORDER BY scope_type",
                 (session_id,),
             ).fetchall()
             assert len(pages) == 2, f"Expected 2 page rows, got {len(pages)}"
+            stored = next(p["error_message"] for p in pages if p["scope_type"] == "domain")
+            assert stored.startswith("LLM network error retry") and "user_2abc" not in stored
 
             pages_by_scope = {p["scope_type"]: p["status"] for p in pages}
             assert pages_by_scope["global"] == "succeeded", (
@@ -269,6 +271,16 @@ class TestRunHintReview:
             assert rec_ids == {1, 4}, f"Expected recommendations for hints {{1, 4}}, got {rec_ids}"
         finally:
             check_conn.close()
+
+
+    def test_a_failed_session_stores_no_provider_account_id(self):
+        conn = MagicMock()
+        conn.execute.side_effect = [RuntimeError('refused {"user_id":"user_2abcDEF123"}'), None]
+        with patch("src.backend.api.learning_endpoints._admin_conn", return_value=conn):
+            _run_hint_review(1, MagicMock())
+        sql, values = conn.execute.call_args.args
+        assert "SET status='failed', error_message=?" in sql
+        assert values == ('refused {"user_id":"[REDACTED]"}', 1)
 
 
 # ---------------------------------------------------------------------------

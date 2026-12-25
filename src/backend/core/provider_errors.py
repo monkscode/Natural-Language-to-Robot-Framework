@@ -10,9 +10,11 @@ wrong or which file to edit.
 
 Every pattern here was matched against a real captured litellm exception, not a
 guess. Anything unrecognised returns None so the caller keeps its existing
-message — a wrong diagnosis is worse than a raw one.
+message — a wrong diagnosis is worse than a raw one. An OpenRouter answer is read by
+its HTTP status, never by its text: the text can quote the host behind OpenRouter
+(a Google host's "API key not valid" is not about the user's key).
 
-Referenced by: services/workflow_service.py.
+Referenced by: services/workflow_service.py, services/dryrun_service.py.
 Depends on: core/secret_redaction.py, crew_ai/provider_retry.py (the retry
 report, the per-day quota test, the cut-answer words), litellm (exception classes), re.
 """
@@ -125,6 +127,52 @@ def _cut_answer() -> str:
     )
 
 
+def _openrouter_status(exc: BaseException, provider: str | None = None) -> int | None:
+    """The HTTP status OpenRouter answered with; None for any other error.
+
+    LiteLLM 1.105.3 gives an error inside an HTTP 200 the same classes and status. APIConnectionError (its
+    catch-all) and APIResponseValidationError (our cut answer) carry a 500 that OpenRouter never sent.
+    """
+    if (not hasattr(exc, "llm_provider") or "openrouter" not in (exc.llm_provider, provider)
+            or isinstance(exc, (litellm.APIConnectionError, litellm.APIResponseValidationError))):
+        return None
+    status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _openrouter_refused(status: int | None) -> str | None:
+    """What to check when OpenRouter refused the request, for whoever runs this Mark 1. No paid way out is
+    suggested without the free one (owner: users stay on free or minimal-cost tiers)."""
+    whose = "This is not a fault in your test description: whoever runs this Mark 1 should check"
+    free = (
+        "The free way out is MODEL_PROVIDER=gemini with a Gemini model in ONLINE_MODEL and a free Google AI Studio "
+        "key in GEMINI_API_KEY (https://aistudio.google.com/apikey)."
+    )
+    restart = f"After a change in {_ENV_FILE}, restart with: docker compose up -d."
+    if status == 401:
+        return (
+            f"OpenRouter rejected the API key (HTTP 401). {whose} OPENROUTER_API_KEY in {_ENV_FILE}. {free} {restart}"
+        )
+    if status == 402:
+        return (
+            f"OpenRouter refused this request (HTTP 402): the credit or the key's limit is used up. {whose} both on "
+            f"openrouter.ai, and that OPENROUTER_API_KEY in {_ENV_FILE} is the right key. {free} {restart}"
+        )
+    if status == 403:   # also OpenRouter's content check, so no word on whose fault it is
+        return (
+            "OpenRouter refused this request (HTTP 403): the key's limit is used up, the key may not use this model, or a "
+            "check of the content refused it. Whoever runs this Mark 1 should check the key's limit and rights on "
+            f"openrouter.ai, and that OPENROUTER_API_KEY in {_ENV_FILE} is the right key. {free} {restart}"
+        )
+    if status == 404:
+        return (
+            f"OpenRouter has no host that can serve this request (HTTP 404). {whose} the model id in ONLINE_MODEL "
+            f"and OPENROUTER_MODEL, the hosts and options OPENROUTER_MODEL_SETTINGS gives it, all in {_ENV_FILE}, and the "
+            f"account's privacy settings on openrouter.ai. {restart}"
+        )
+    return None
+
+
 # A bare "429" substring is NOT a rate limit: run ids and token counts contain it
 # ("Workflow 429abc-...", "completion_tokens=4290"), and mislabelling those tells
 # the user to sit and wait while the real fault goes unmentioned. Require either
@@ -179,9 +227,14 @@ _RULES = (
 def friendly_setup_error(exc: BaseException, provider: str | None = None) -> str | None:
     """Return an actionable message for a known setup failure, else None.
 
-    provider is the run's model_provider ("vertex", "gemini", "local" or None);
-    only the rate-limit sentence depends on it (see _rate_limited).
+    provider is the run's model_provider ("vertex", "gemini", "local", "openrouter" or None);
+    only the rate-limit sentence (see _rate_limited) and OpenRouter's refusals depend on it.
+    Any other OpenRouter status but 429 gets None, whatever its text quotes: a 5xx is friendly_provider_error's.
     """
+    status = _openrouter_status(exc, provider)
+    refused = _openrouter_refused(status)
+    if status is not None and status != 429:
+        return refused
     text = str(exc)
     if not text:
         return None
@@ -208,7 +261,8 @@ def friendly_provider_error(exc: BaseException) -> str | None:
     """Say plainly that the model provider did not answer, else None.
 
     Covers the failures a call ends on after its retries (W5): a timeout, a
-    503 or a 500. Rate limits are already explained by friendly_setup_error.
+    503 or a 500, and any 5xx of OpenRouter (LiteLLM's APIError). Rate limits
+    are already explained by friendly_setup_error.
     APIConnectionError is deliberately NOT covered: LiteLLM also uses it as the
     catch-all for errors it cannot map, and a wrong diagnosis is worse than a
     raw one (see the module docstring). A local Ollama model (llm_provider
@@ -222,6 +276,8 @@ def friendly_provider_error(exc: BaseException) -> str | None:
         what = "reported itself unavailable (HTTP 503)"
     elif isinstance(exc, litellm.InternalServerError):
         what = "failed with a server error (HTTP 500)"
+    elif (_openrouter_status(exc) or 0) >= 500:
+        what = f"failed with a server error (HTTP {exc.status_code})"
     else:
         return None
     report = report_of(exc)

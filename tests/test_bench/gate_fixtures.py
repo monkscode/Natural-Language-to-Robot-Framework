@@ -14,7 +14,7 @@ from bench.bench_lib import CSV_COLUMNS
 PINS = {
     "git_sha": "0123456789abcdef0123456789abcdef01234567",
     "nlrf_pins": {"optimization_enabled": False, "model_provider": "vertex",
-                  "online_model": "gemini-3.5-flash", "dryrun_enabled": True},
+                  "online_model": "gemini-3.8-flash", "dryrun_enabled": True},
     "browser_service": {"model_provider": "vertex", "headless": True},
 }
 Q05 = ("Go to https://the-internet.herokuapp.com/tables and get the text from the first row, "
