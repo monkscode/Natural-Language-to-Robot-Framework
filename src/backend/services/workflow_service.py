@@ -806,7 +806,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # the assembler crew) and apply the shared normalization pipeline (also used
         # by the dryrun repair path) so both normalize identically.
         robot_code = insert_change_waits(
-            extract_and_normalize_robot_code(crew_with_results.tasks[-1].output, secret_fields), change_waits)
+            extract_and_normalize_robot_code(crew_with_results.tasks[-1].output, secret_fields, plan_steps), change_waits)
         warn_missing_option_locators(robot_code, option_cells)
 
         # Deterministic robot --dryrun gate + bounded Assembler repair loop.

@@ -1204,6 +1204,18 @@ class TestThePlanReachesTheGate:
         assert seen == [self.STEPS, ()]
         assert "error" not in _event_statuses(events)
 
+    def test_the_steps_go_to_the_cleanup_of_the_first_test_too(self):
+        seen = []
+
+        def gate(workflow_id, code, *a, **k):
+            seen.append(code)
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+
+        code = TestSecretFieldsReachTheGate.CODE.replace("Fill Text", "Fill Secret").replace("${password}\n", "$pw\n")
+        plan = ({"keyword": "Fill Text", "step_description": "Type it", "value": "letmein", "locator": "id=password", "found": True},)
+        _run_workflow(crew_result=_make_run_crew_result(raw_code=code)._replace(plan_steps=plan), gate=gate)
+        assert "    Fill Text    id=password    letmein\n" in seen[0]
+
 
 class TestOptionCellsReachTheGateAndAreChecked:
     """Task 6: the recorded option locators are checked in the assembled code (WARNING only) and

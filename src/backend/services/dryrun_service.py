@@ -52,6 +52,7 @@ from src.backend.crew_ai.robot_code_normalizer import (
     insert_change_waits,
     link_secret_fields,
     normalize_robot_code,
+    read_box_states,
     remove_change_waits,
     remove_row_click_guard,
     restore_secret_placeholders,
@@ -68,8 +69,10 @@ from src.backend.crew_ai.robot_code_normalizer import (
     rewrite_typed_value_reads,
     rewrite_visibility_checks_to_wait,
     strip_redundant_css_prefix,
+    type_planned_texts,
 )
-from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary
+from src.backend.crew_ai.element_identification import box_locators, typed_texts
+from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
 from src.backend.services.docker_service import (
@@ -207,7 +210,7 @@ def _written_code(task_output) -> str:
     return robot_code
 
 
-def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
+def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=()) -> str:
     """Extract robot code from a CrewAI task output and apply the full
     normalization pipeline.
 
@@ -219,11 +222,12 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
       Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → rewrite_select_text_reads →
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → read_box_states → rewrite_select_text_reads →
             rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
+    `plan_steps` (`RunCrewResult.plan_steps`): the plan with its locators, for the rewrites that need it; () skips them.
     """
     robot_code = _written_code(task_output)
 
@@ -261,8 +265,12 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # The very first: SeleniumLibrary names become Browser's, so `Input Password` is a typing step for the next rule.
     # Then the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
+    # Then a field typed from a name nothing sets gets the plan's own text, and a box the plan names is read as it stands now.
     for name, rewrite in (("rewrite_keyword_names", rewrite_keyword_names),
                           ("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
+                          ("type_planned_texts",
+                           lambda code: type_planned_texts(code, typed_texts(plan_steps), unset_names)),
+                          ("read_box_states", lambda code: read_box_states(code, box_locators(plan_steps))),
                           ("rewrite_select_text_reads", rewrite_select_text_reads),
                           ("rewrite_typed_value_reads", rewrite_typed_value_reads),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
@@ -788,7 +796,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     _accumulate_usage(repair_usage, attempt_usage)
                     for _name, _count in (attempt_guardrails or {}).items():
                         guardrail_attempts[_name] = guardrail_attempts.get(_name, 0) + _count
-                    new_code = extract_and_normalize_robot_code(task_output, secret_fields)
+                    new_code = extract_and_normalize_robot_code(task_output, secret_fields, plan_steps)
                     new_code = insert_change_waits(new_code, change_waits)
                     warn_missing_option_locators(new_code, option_cells)
                 except Exception as e:

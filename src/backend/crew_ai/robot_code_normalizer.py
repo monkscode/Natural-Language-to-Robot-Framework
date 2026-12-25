@@ -35,11 +35,12 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies twelve smaller deterministic rules defined
+The same cleanup step also applies fourteen smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
 `rewrite_visibility_checks_to_wait`, `rewrite_keyword_names`, `rewrite_select_text_reads`,
 `rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `rewrite_empty_loop_checks`,
-`rewrite_should_be_true_messages`, `rewrite_row_click_loops` and `rewrite_opening`.
+`rewrite_should_be_true_messages`, `rewrite_row_click_loops`, `rewrite_opening`, and with the plan
+`type_planned_texts` and `read_box_states`.
 The org-secret rules have their own section: `link_secret_fields` (right after the keyword names, #166),
 `rewrite_secret_fills` (last, #131), `restore_secret_placeholders` (for the repair LLM) and
 `typed_secret_names` (the workflow's secret-not-typed signal).
@@ -76,7 +77,7 @@ import re
 import sys
 import tokenize
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from keyword import iskeyword
 
@@ -1833,6 +1834,44 @@ def rewrite_text_checks_whole_word(robot_code: str) -> str:
     )
 
 
+_BOX_STATES = {"true": True, "checked": True, "false": False}
+
+
+def read_box_states(robot_code: str, boxes) -> str:
+    """`Get Attribute    LOC    checked    ==    true` -> `Get Element States    LOC    contains    checked` on a checkbox or radio.
+
+    The attribute is what the page's source said, a click never changes it, and it is "" or "checked", never "true": the
+    check fails on a ticked box, and its `!=` passes on any. Not `Get Checkbox State`: on a box drawn with a role it says
+    "unchecked" whatever it shows (Browser 19.12.3), so `unchecked` could never fail.
+    `boxes`: the locators of the plan's steps that name such an INPUT (element_identification.box_locators).
+    Left alone: every other attribute (`aria-checked`, `disabled`, `selected`), operator and value, a read into a variable,
+    a message of its own (it would be read as one more state), a continued line, templated tests, user keywords, files
+    with a TRY. Idempotent.
+    """
+    keys = {_field_key(locator) for locator in boxes or ()}
+    suite = _parse_suite(robot_code) if keys else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        all_args = _follow(test, suite.variables) if test.followable else [step.args for step in test.steps]
+        for step, args in zip(test.steps, all_args):
+            if (step.keyword != "get attribute" or step.prefix not in _BROWSER_PREFIXES or step.assigns or len(args) != 4
+                    or not args[0] or step.args[1].lower() != "checked" or step.args[2] not in ("==", "!=")
+                    or step.args[3].lower() not in _BOX_STATES or _field_key(args[0]) not in keys
+                    or _is_continued_below(suite.lines, step.line_no)):
+                continue
+            parts = list(step.parts)
+            parts[step.arg_idx[3]] = "checked" if _BOX_STATES[step.args[3].lower()] == (step.args[2] == "==") else "unchecked"
+            parts[step.arg_idx[2]] = "contains"
+            del parts[step.arg_idx[1] - 1:step.arg_idx[1] + 1]  # the attribute's name, with the space before it
+            rewrites[step.line_no] = _rebuild(replace(step, parts=parts), "Get Element States")
+    return _apply_rewrites(robot_code, suite, rewrites, ("Get Attribute", "Get Element States"), "Box state",
+                           "Get Attribute … checked line(s)", "Get Element States (signal: box-state)")
+
+
 # ---------------------------------------------------------------------------
 # Check expressions: a page text in quotes, pasted in as code or read inside a
 # generator, and a regex whose backslash Robot eats. `robot --dryrun` sees none
@@ -2039,6 +2078,59 @@ def _bind_inner_names(expression: str, modules: str) -> str:
             f"({', '.join([*(f'${name}' for name in parameters), *imports])})")
 
 
+def _asks_of_each_row(node: ast.expr) -> tuple[str, str, str] | None:
+    """(text, list, the row's name) of `all('X' in row for row in L)` and of `not any(row for row in L if 'X' not in row)`."""
+    call = node.operand if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) else node
+    if not (isinstance(call, ast.Call) and len(call.args) == 1 and isinstance(call.args[0], (ast.GeneratorExp, ast.ListComp))
+            and isinstance(call.func, ast.Name) and call.func.id == ("all" if call is node else "any")):
+        return None
+    rows, *more = call.args[0].generators
+    if more or not isinstance(rows.iter, ast.Name) or not isinstance(rows.target, ast.Name):
+        return None
+    parts = [call.args[0].elt] if call is node else [call.args[0].elt, *rows.ifs]
+    for part in parts:  # grows while it is read
+        if isinstance(part, ast.BoolOp):
+            parts += part.values
+        elif (isinstance(part, ast.Compare) and isinstance(part.ops[0], ast.In if call is node else ast.NotIn)
+                and isinstance(part.left, ast.Constant) and isinstance(part.left.value, str)
+                and [ast.unparse(side) for side in part.comparators] == [rows.target.id]):
+            return part.left.value, rows.iter.id, rows.target.id
+    return None
+
+
+def _text_in_a_row(expression: str) -> str:
+    """`'X' in $rows and all('X' in row for row in $rows)` -> `any('X' in row for row in $rows) and all(…)`.
+
+    `'X' in $rows` asks for a row that is nothing but X; the check beside it says that X is a part of each row. Alone it
+    stays: `'Blue' in $options` asks for a whole option, and a part of one would pass on "Light Blue"."""
+    if " for " not in expression or " in $" not in expression:
+        return expression
+    # Robot's variables as Python names of the same length, so every place in the tree is a place in the expression.
+    python = re.sub(r"\$\{(\w+)\}", r"_\1__", expression).replace("$", "_")
+    try:
+        tree = ast.parse(python, mode="eval")
+    except (SyntaxError, ValueError):
+        return expression
+    source, edits = expression.encode(), []  # ast counts in bytes
+
+    def text_of(node: ast.expr) -> bytes:
+        return source[node.col_offset:node.end_col_offset]
+
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And)):
+            continue
+        rows = {asked[:2]: asked[2] for value in node.values if (asked := _asks_of_each_row(value))}
+        for value in node.values:
+            if (isinstance(value, ast.Compare) and len(value.ops) == 1 and isinstance(value.ops[0], ast.In)
+                    and isinstance(value.left, ast.Constant) and isinstance(value.comparators[0], ast.Name)
+                    and (row := rows.get((value.left.value, value.comparators[0].id)))):
+                edits.append((value.col_offset, value.end_col_offset, b"any(%b in %b for %b in %b)" % (
+                    text_of(value.left), row.encode(), row.encode(), text_of(value.comparators[0]))))
+    for start, end, new in sorted(edits, reverse=True):
+        source = source[:start] + new + source[end:]
+    return source.decode()
+
+
 def _double_escapes(expression: str) -> str:
     """The backslashes Robot would drop doubled, inside the expression's strings."""
     tokens = _expression_tokens(expression) or []
@@ -2083,7 +2175,7 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
             elif _squash(step.keyword) in _EXPRESSION_KEYWORDS and step.prefix in _BUILTIN_PREFIXES:
                 at = 0
                 modules = next((arg for arg in step.args if arg.startswith("modules=")), "")
-                cell = _read_as_text(step.args[0], texts)
+                cell = _text_in_a_row(_read_as_text(step.args[0], texts))
                 if step.keyword == "should be true":
                     cell = _texts_as_numbers(cell, texts)
                 cell = _double_escapes(_bind_inner_names(cell, modules))
@@ -2103,13 +2195,14 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
 def rewrite_check_expressions(robot_code: str) -> str:
     """Write a check's Python expression and its regular expression so that Robot hands Python what the test means.
 
-    Four faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
+    Five faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
     `Get Text` / `Get Title` / `Get Url` read (always a text), except where noted:
     - the variable in quotes, pasted in as code or without its sign (`"$x"`, `'${x}'`, `${x}.lower()`, `len(x)`)
       becomes `$x`, the value itself: `'undefined' not in "$x"` compares with the two characters `$x` and always passes;
     - `$x` beside a number in a `Should Be True` is read as a number first: `$x != 0` passes on a page that shows 0;
     - any variable or module read inside a generator or a lambda, where Python cannot see it, is handed in through one
       `(lambda x: …)($x)`;
+    - a text looked for in a list of whole rows is looked for in each row (`_text_in_a_row`; no page read needed);
     - a single backslash of a regular expression is doubled (`\\d` reaches Python as `d`), also where a
       variable used as a pattern only gets its value.
     Left alone: a Get Attribute / Get Property value (it can be None, a number or a truth value), `${x} > 5`, a variable
@@ -3657,6 +3750,52 @@ def link_secret_fields(robot_code: str, fields) -> str:
     logger.info(f"Secret field link: {linked} typing step(s) became Fill/Type Secret, {len(removed)} variable "
                 "definition(s) removed (signal: secret-field-linked)")
     return out
+
+
+_TEXT_TYPING = {**_TEXT_FROM_SECRET, "fill text": "Fill Text", "type text": "Type Text"}
+
+
+def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list[str]]) -> str:
+    """`Fill Secret    LOC    $name` with a `$name` / `${name}` nothing sets -> `Fill Text    LOC    <the plan's text>`.
+
+    Browser stops at such a line ("Direct assignment of values ... as 'secret' is not allowed"), and types a `$name` in a
+    `Fill Text` as it stands; `robot --dryrun` sees neither. The same for `Type Secret` / `Type Text`.
+    `typed`: `(locator, the text as a Robot cell or None)` per typing step of the plan (element_identification.typed_texts);
+    fields are found as in link_secret_fields. `unset_names`: plan_check.unset_names, handed in because that module reads
+    this one. #229 covers the plan's side of it only (`_type_plan_secrets_as_text`).
+    Left alone: a field the plan does not type into, or types a stored secret or two different texts into; a longer cell;
+    templated tests, user keywords, files with a TRY or an own typing keyword. Idempotent.
+    """
+    texts: dict[str, set[str | None]] = {}
+    for locator, cell in typed or ():
+        texts.setdefault(_field_key(locator), set()).add(cell)
+    wanted = {key: cells.pop() for key, cells in texts.items() if len(cells) == 1 and None not in cells}
+    suite = _parse_suite(robot_code) if wanted else None
+    if suite is None:
+        return robot_code
+    found: list[tuple[_Step, str, str]] = []
+    probe = list(suite.lines)
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        all_args = _follow(test, suite.variables) if test.followable else [step.args for step in test.steps]
+        for step, args in zip(test.steps, all_args):
+            if step.keyword not in _TEXT_TYPING or step.prefix not in _BROWSER_PREFIXES or len(args) < 2 or not args[0]:
+                continue
+            name = _SCALAR_CELL_RE.fullmatch(step.args[1]) or _EXPRESSION_VAR_RE.fullmatch(step.args[1])
+            if name and _field_key(args[0]) in wanted:
+                found.append((step, name.group(1), wanted[_field_key(args[0])]))
+                # a bare `$name` is a variable here, not a text
+                probe[step.line_no] = _rebuild(step, _TEXT_TYPING[step.keyword], replace_second_arg=f"${{{name.group(1)}}}")
+    def base(name: str) -> str:  # `user.name` and `user['pw']` are one variable
+        return _canon_variable(re.split(r"[.\[]", name, maxsplit=1)[0])
+
+    unset = {base(shown.strip("$@&{}")) for shown in unset_names("\n".join(probe))} if found else set()
+    rewrites = {step.line_no: _rebuild(step, _TEXT_TYPING[step.keyword], replace_second_arg=cell)
+                for step, name, cell in found if base(name) in unset}
+    return _apply_rewrites(
+        robot_code, suite, rewrites, tuple(_TEXT_TYPING.values()), "Planned text", "typing line(s) of a name nothing sets",
+        "Fill/Type Text with the plan's text (signal: planned-text)")
 
 
 def typed_secret_names(robot_code: str) -> set[str]:

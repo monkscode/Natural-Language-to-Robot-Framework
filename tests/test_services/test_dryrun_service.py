@@ -1642,6 +1642,12 @@ class TestSecretFieldsReachEveryExtraction:
             out = self._gate(_SF_CODE, **kwargs)
             assert "guess" in out["code"], kwargs
 
+    def test_a_repair_that_types_a_name_nothing_sets_gets_the_plans_text(self):
+        plan = ({"keyword": "Fill Text", "step_description": "Type it", "value": "letmein", "locator": "id=password", "found": True},)
+        repaired = _SF_CODE.replace("Fill Text", "Fill Secret").replace("${pw}\n", "$password\n")
+        assert "    Fill Text    id=password    letmein\n" in self._gate(repaired, plan_steps=plan)["code"]
+        assert "    Fill Secret    id=password    $password\n" in self._gate(repaired)["code"]  # control: no plan
+
 
 class TestChangeWaitsSurviveTheCleanup:
     """A repair round normalizes code that already holds the pair."""

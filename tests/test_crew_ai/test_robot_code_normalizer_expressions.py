@@ -241,3 +241,57 @@ def test_a_blank_row_skip_the_chain_repairs_gets_the_empty_loop_guard_in_the_sam
     out = _chain(code)
     assert "    Should Not Be Empty    ${rows}" in out and "len($text.strip()) == 0" in out
     assert _chain(out) == out
+
+
+# A list of whole rows never holds the searched text itself as an item: only a part of each row does.
+_ANY = "any('Cierra' in row for row in $rows)"
+
+
+@pytest.mark.parametrize("old, new", [
+    ("'Cierra' in $rows and all('Cierra' in row for row in $rows if row.strip())",
+     f"{_ANY} and all('Cierra' in row for row in $rows if row.strip())"),
+    ("'Cierra' in $rows and not any(row for row in $rows if 'Cierra' not in row and row.strip())",
+     f"{_ANY} and not any(row for row in $rows if 'Cierra' not in row and row.strip())"),
+    # the other order, other names, other quotes, a third part, inside a longer condition
+    ("len($rows) > 0 and all(\"Cierra\" in r or not r for r in $rows) and 'Cierra' in $rows",
+     "len($rows) > 0 and all(\"Cierra\" in r or not r for r in $rows) and any('Cierra' in r for r in $rows)"),
+    ("$n == '1' or ('Müller €' in $rows and all(['Müller €' in row for row in $rows]))",
+     "$n == '1' or (any('Müller €' in row for row in $rows) and all(['Müller €' in row for row in $rows]))"),
+    ("'Cierra' in ${rows} and all('Cierra' in row for row in ${rows})",
+     "any('Cierra' in row for row in ${rows}) and all('Cierra' in row for row in ${rows})"),
+])
+@pytest.mark.parametrize("keyword", ["Should Be True", "${ok}=    Evaluate"])
+def test_a_text_searched_in_a_list_of_rows_is_searched_in_each_row(keyword, old, new):
+    steps = ("@{rows}=    Create List", "{}    {}    # why")
+    code = _file(*(step.format(keyword, old) if "{}" in step else step for step in steps))
+    out = rewrite_check_expressions(code)
+    assert out == code.replace(old, new)
+    assert rewrite_check_expressions(out) == out
+
+
+@pytest.mark.parametrize("rows, passes", [
+    (["Cierra Vega", "Vega Cierra", " "], True), (["Cierra Vega", "Alden Cantrell"], False), ([], False), ([" "], False)])
+def test_the_new_condition_means_what_the_old_one_was_written_for(rows, passes):
+    out = rewrite_check_expressions(_file("Should Be True    'Cierra' in $rows and all('Cierra' in row for row in $rows if row.strip())"))
+    condition = out.split("Should Be True    ")[1].split("\n")[0]
+    assert eval(condition.replace("$", ""), {"rows": rows}) is passes
+
+
+@pytest.mark.parametrize("condition", [
+    "'Blue' in $options",  # a whole option: a part of one would pass on "Light Blue"
+    "'Blue' in $options and len($options) == 3",
+    "'Blue' in $options and all('Red' not in o for o in $options)",
+    "'Blue' in $options and all('Blue' in o for o in $others)",
+    "'Blue' in $options and any('Blue' in o for o in $options)",
+    "'Blue' in $options or all('Blue' in o for o in $options)",
+    "'Blue' not in $options and all('Blue' in o for o in $options)",
+    "'Blue' in $options and all('Blue' not in o for o in $options)",
+    "'Blue' in $options and all(not ('Blue' in o) for o in $options)",
+    "'Blue' in $options and not any('Blue' in o for o in $options if o != 'Blue')",
+    "'Blue' in $options and all(o for o in $options if 'Blue' in o)",
+    "'Blue' in $text.split() and all('Blue' in o for o in $text.split())",
+    "'Blue' in $options and all('Blue' in o for o in",
+])
+def test_every_other_search_in_a_list_stays(condition):
+    code = _file(f"Should Be True    {condition}")
+    assert rewrite_check_expressions(code) == code

@@ -1400,6 +1400,50 @@ class TestTwoChecksOfOneDescription:
     def test_the_same_text_or_none_stays_one_element(self, second):
         assert _shown(_verify("Apache-2.0"), second) == [(AREA, "get_text", "Apache-2.0")]
 
+    @pytest.mark.parametrize("said", ["Verify the page no longer shows 'File Uploaded!'", "Verify 'FILE UPLOADED!' is gone",
+                                      "Verify the area is not File Uploaded! any more"])
+    @pytest.mark.parametrize("text", ["File Uploaded!", "file  uploaded!", "Apache-2.0"])
+    def test_a_check_that_a_text_is_gone_reads_the_area_both_stood_in(self, said, text):
+        """On the element of the other text it is always true, and its own may be gone with the text. The one area is found
+        by its description: with `shows` it would be the element of the first text."""
+        steps = [OPEN, _verify("File Uploaded!"), _verify("Apache-2.0"), CLICK, _verify(text, said=said)]
+        elements, ids = build_elements(steps)
+        assert [e.get("shows") for e in elements] == [None, None]
+        assert ids == {1: "elem_1", 2: "elem_1", 3: "elem_2", 4: "elem_1"}
+
+    def test_one_text_and_a_check_that_it_is_gone_are_told_as_before(self):
+        elements, ids = build_elements([OPEN, _verify("Saved"), CLICK, _verify("Saved", said="Verify it no longer shows Saved")])
+        assert elements[0]["shows"] == "Saved" and ids == {1: "elem_1", 2: "elem_2", 3: "elem_1"}
+
+    @pytest.mark.parametrize("last", [
+        _verify("Error", said="Verify the page does not show Error"), _verify("5", said="Verify the page shows at least 5"),
+        _verify(None, said="Get the text of the area"), _verify("${old}", said="Verify the page no longer shows the old text"),
+    ])
+    def test_a_check_of_no_known_text_keeps_one_element_for_all(self, last):
+        both = [_verify("File Uploaded!"), _verify("Apache-2.0")]
+        for steps in ([*both, CLICK, last], [last, *both, CLICK]):
+            elements, ids = build_elements([OPEN, *steps])
+            assert len(elements) == 2 and len(set(ids.values())) == 2
+            assert not any("shows" in element for element in elements)
+        # another description of the same plan is not touched
+        elements, _ = build_elements([OPEN, *both, {**last, "element_description": "cart label"}])
+        assert [e["description"] for e in elements] == [AREA, AREA, "cart label"]
+
+    @pytest.mark.parametrize("step, element", [
+        (_step("Wait For Elements State", description=AREA, value="hidden", step_description="Verify 'File Uploaded!' is gone"), "elem_1"),
+        (_step("Wait For Elements State", description=AREA, value="detached", step_description="Verify Apache-2.0 is gone"), "elem_2"),
+        (_step("Wait Until Element Is Not Visible", description=AREA, step_description="Wait until File Uploaded! is gone"), "elem_1"),
+        # no text named, or both: the last one, as before; so for a check that it is there
+        (_step("Wait For Elements State", description=AREA, value="hidden", step_description="Verify the message is gone"), "elem_2"),
+        (_step("Wait For Elements State", description=AREA, value="hidden",
+               step_description="Verify File Uploaded! and Apache-2.0 are gone"), "elem_2"),
+        (_step("Wait For Elements State", description=AREA, value="hidden", step_description="Verify Apache-2.0.1 is gone"), "elem_2"),
+        (_step("Wait For Elements State", description=AREA, value="visible", step_description="Verify File Uploaded! is there"), "elem_2"),
+    ])
+    def test_a_wait_until_a_text_is_gone_watches_the_element_of_that_text(self, step, element):
+        elements, ids = build_elements([OPEN, _verify("File Uploaded!"), _verify("Apache-2.0"), CLICK, step])
+        assert len(elements) == 3 and ids[4] == element
+
     def test_a_text_that_changes_with_a_click_is_found_after_the_click(self):
         toggle, on, off = _step("Click", description="mode switch"), _verify("On", "mode switch"), _verify("Off", "mode switch")
         steps = [OPEN, off, toggle, on, toggle, off]
@@ -1794,7 +1838,8 @@ class TestIdentifyElements:
     def test_a_url_already_in_the_plan_is_never_rewritten(self):
         """Write-back is for the recovered case only. When the plan names the
         destination itself, the steps must come back untouched — the query is
-        the backstop, never an override."""
+        the backstop, never an override (but for its own address spoilt:
+        TestTheRequestsAddressIsOpened)."""
         steps = [
             _step("New Page", value="https://explicit-nav.com"),
             _step("Get Elements", description="all book titles"),
@@ -3800,3 +3845,94 @@ class TestIdentifyElementsExpandsRecordedChoices:
         result = self._run(_mapping_entry(locator="css=#ship"))
         assert result["option_cells"] == []
         assert [s["keyword"] for s in result["steps"]] == ["Open Browser", "Select Options By", "Get Text"]
+
+
+# ─── the request's own address opens the test ────────────────────────────────
+
+class TestTheRequestsAddressIsOpened:
+    """A plan that spoilt the request's one address gets it back before the browser starts; every other address stays."""
+
+    CLICK = _step("Click", description="Solutions link")
+    # two real plans: the model made an address up out of the request's
+    PROXY = "https://demoqa.com/webtablesproxy?url=https://demoqa.com/webtables"
+    TRACKED = "https://nutronsystems.com/customer-hub/solutions/oem/index.html?utm_source=chatgpt.com/search?q=https://nutronsystems.com/&x=1"
+
+    def _opened(self, request, *plan):
+        """(the address browser-service gets, the values of the plan's opening steps)"""
+        run_tool = Mock(return_value={"status": "success", "locator_mapping": {"elem_1": _mapping_entry()}})
+        steps = identify_elements([*plan, self.CLICK], request, run_tool=run_tool)["steps"]
+        return run_tool.call_args.args[1], [step.get("value") for step in steps[:-1]]
+
+    @pytest.mark.parametrize("request_text, address, wrong", [
+        ('Go to https://demoqa.com/webtables, type "Cierra" in the search box, and verify the table rows only have data of Cierra',
+         "https://demoqa.com/webtables", PROXY),
+        ("Open https://nutronsystems.com/ then click on Solutions from the top right and then click on OEM Solution",
+         "https://nutronsystems.com/", TRACKED),
+        ("Navigate to GitHub using url https://github.com/monkscode, and then get the name of the Pinned project",
+         "https://github.com/monkscode", "https://github.com/monkscodeSpecialNote:"),
+        ("1. Open the browser and go to https://x.test/a. 2. Click Solutions", "https://x.test/a", "https://x.test/aStep2"),
+        ("Please visit (https://x.test/a) and click Solutions", "https://x.test/a", "https://x.test/a_and"),
+        ("Search on https://x.test/a?tab=1#top for Solutions", "https://x.test/a?tab=1#top", "https://x.test/a?tab=1#topfor"),
+    ])
+    def test_a_spoilt_address_is_put_right(self, request_text, address, wrong, caplog):
+        with caplog.at_level(logging.INFO):
+            assert self._opened(request_text, _step("New Page", value=wrong)) == (address, [address])
+        assert caplog.text.count("(signal: plan-address)") == 1
+
+    def test_only_the_first_opening_step_changes_and_its_words_follow(self):
+        plan = [_step("New Browser", value="chromium"),
+                _step("New Page", value="https://x.test/aStep, wait_until=load", step_description="Open https://x.test/aStep"),
+                _step("Go To", value="https://x.test/cart")]
+        steps = identify_elements([*plan, self.CLICK], "Open https://x.test/a and click Solutions", run_tool=Mock(return_value={}))["steps"]
+        assert [step.get("value") for step in steps[:3]] == ["chromium", "https://x.test/a", "https://x.test/cart"]
+        assert steps[1]["step_description"] == "Open https://x.test/a"
+
+    @pytest.mark.parametrize("request_text, plan", [
+        # the plan opens it: written another way
+        ("Open https://x.test/ and click Solutions", ["https://x.test"]),
+        ("Open https://x.test and click Solutions", ["https://x.test/index.html"]),
+        ("Open HTTPS://X.test/shop/ and click Solutions", ["https://www.x.test/shop"]),
+        ("Open http://x.test and click Solutions", ["https://x.test"]),
+        ("Open https://x.test and click Solutions", ["x.test"]),
+        ("Open https://x.test and click Solutions", ["https://y.test", "https://x.test"]),
+        # another page of the site: a planner may go there at once, and leave the click out
+        ("Open https://x.test and click Login", ["https://x.test/login"]),
+        ("Open https://x.test/home and log in as bob", ["https://x.test/login"]),
+        ("Open https://x.test and log in as bob", ["https://x.test/#/login"]),
+        ("Open https://x.test and click Login", ["https://login.x.test"]),
+        # the request names a page of the site in words
+        ("Open https://x.test then go to the login page", ["https://x.test/login?next=https://x.test/"]),
+        ("Open https://x.test then go to the login page", ["https://x.test/login"]),
+        ("Open https://x.test, navigate to Pricing and click Solutions", ["https://x.test/pricing"]),
+        ("Open https://x.test and check the products page", ["https://x.test/products"]),
+        ("Open https://x.test and in /admin click Solutions", ["https://x.test/admin"]),
+        ("Open https://app.x.test and open settings", ["https://login.app.x.test"]),
+        # the user's address with something glued to it, or mistyped: the plan has it right
+        ("Open \u201chttps://x.test/a\u201d and click Solutions", ["https://x.test/a"]),
+        ("Open `https://x.test` and click Solutions", ["https://x.test"]),
+        ("Open **https://x.test** and click Solutions", ["https://x.test"]),
+        ("Open https://x.test,click Solutions", ["https://x.test"]),
+        ("Open https://x.test.Click Solutions", ["https://x.test"]),
+        ("Open https://www.flipkrat.com and click Solutions", ["https://www.flipkart.com"]),
+        ("Open https://x.co and click Solutions", ["https://x.com"]),
+        ("Open https://x.test/wiki/A_(b) and click Solutions", ["https://x.test/wiki/A_(b)"]),
+        ("Open (https://x.test/a). Click Solutions", ["https://x.test/a"]),
+        ("Open https://x.test and click Solutions", ["https://x.test:443"]),
+        ("Open https://x.test and click Solutions", ["https://y.test"]),
+        # the right one is opened too
+        ("Open https://x.test/a and click Solutions", ["https://x.test/aStep", "https://x.test/a"]),
+        # another site the request names in words
+        ("Open https://x.test, then on Flipkart click Solutions", ["https://www.flipkart.com"]),
+        ("Open https://x.test and compare it with my shop", ["https://my-shop.test"]),
+        # no address, two addresses, a stored one
+        ("Open x.test and click Solutions", ["https://y.test"]),
+        ("Open https://x.test and https://z.test and click Solutions", ["https://y.test"]),
+        ("Open https://x.test, click Solutions and compare it with shop.example.org", ["https://y.test"]),
+        ("Open https://{{HOST}}/a and click Solutions", ["https://y.test"]),
+        # an address the request does not start with: it may be a text to type or to check
+        ("Search for https://x.test and click Solutions", ["https://y.test"]),
+        ("Open the shop and check that the link opens https://x.test", ["https://shop.example"]),
+        ("Open https://x.test and click Solutions", ["http://[broken"]),
+    ])
+    def test_every_other_plan_keeps_its_address(self, request_text, plan):
+        assert self._opened(request_text, *(_step("Go To", value=value) for value in plan))[1] == plan

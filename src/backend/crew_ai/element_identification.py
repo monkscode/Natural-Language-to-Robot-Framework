@@ -7,7 +7,8 @@ Replaces the element-identifier LLM agent. The pipeline is now:
 
 Every job the old agent did is a mechanical rule, ported here as code:
   - which steps need locators: keyword whitelist (step_needs_locator)
-  - the target URL: the Open Browser / New Page step's value (extract_plan_url)
+  - the target URL: the Open Browser / New Page step's value (extract_plan_url); one that is
+    the request's own address spoilt is put right (_open_the_requests_address)
   - element descriptions: element_description VERBATIM, with the single
     FORM_ELEMENT_HANDLING exception (rewrite_form_description)
   - keyword→action mapping (action_for_keyword)
@@ -53,6 +54,7 @@ import logging
 import ntpath
 import re
 from typing import Any, Callable, Collection, Sequence
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -524,6 +526,53 @@ def adopt_recovered_url(steps: list[dict[str, Any]], url: str) -> bool:
     return False
 
 
+# The request goes on to a page of the site by itself.
+_GOES_ELSEWHERE_RE = re.compile(
+    r"\b(?:open|go|goto|navigate|visit|browse|head|proceed|switch|return|back|load|access|move|jump|launch|pages?|sections?|path"
+    r"|route|url|address|screen|tab|site|website)\b|(?<![\w/])/\w", re.IGNORECASE)
+
+def _address_key(url: str) -> str:
+    """An address as two spellings of it compare equal: no scheme, no `www.`, no `/index.html`, no slash at the end."""
+    parts = urlsplit(url if "://" in url else f"//{url}")
+    path = re.sub(r"/(?:index\.html?)?$", "", parts.path)
+    return (parts.netloc.lower().removeprefix("www.") + path + (parts.query and f"?{parts.query}")
+            + (parts.fragment and f"#{parts.fragment}"))
+
+
+def _open_the_requests_address(dict_steps: list[dict[str, Any]], user_query: str) -> None:
+    """Give the plan's first opening step the request's one address back when the plan spoilt it, in place.
+
+    A planner once wrote `https://demo.example/tableproxy?url=https://demo.example/table` for "Go to
+    https://demo.example/table": the test then opens a page nobody asked for, and may even pass there. Spoilt: the
+    request's address stands in it a second time, or with letters glued to its path. Every other address stays: another
+    page or another site may be meant, and the user's own address may be the wrong one.
+    shortcut: `/products` for a request that says `/product`, and `/login?next=<the address>` for one that names no
+    page, are taken back too; upgrade on a real case.
+    """
+    found = {match.group().rstrip(_VALUE_SEPARATORS + ":!?") for match in _EMBEDDED_URL_RE.finditer(user_query)}
+    found = {url if "(" in url else url.rstrip(")" + _VALUE_SEPARATORS) for url in found}
+    opening = [(index, url) for index, step in enumerate(dict_steps)
+               if _normalize_keyword(step.get("keyword")) in _NAVIGATION_KEYWORDS and (url := _url_candidate(step.get("value")))]
+    if len(found) != 1 or "{{" in user_query or not opening:
+        return
+    address = found.pop()
+    try:
+        key, plans = _address_key(address), [_address_key(url) for _, url in opening]
+        host = urlsplit(f"//{key}").netloc
+        glued = "/" in key and plans[0].startswith(key) and re.match(r"\w", plans[0][len(key):])
+        again = urlsplit(f"//{plans[0]}").netloc == host and key in plans[0][len(host):]
+    except ValueError:  # an address urlsplit cannot read
+        return
+    if key in plans or not (glued or again) or _GOES_ELSEWHERE_RE.search(user_query.split(address, 1)[1]):
+        return
+    index, url = opening[0]
+    step = dict_steps[index]
+    step["value"] = address
+    if step.get("step_description"):
+        step["step_description"] = str(step["step_description"]).replace(url, address)
+    logger.info("Plan step %d opened a spoilt address of the request: the request's own is opened (signal: plan-address)", index)
+
+
 def rewrite_form_description(description: str) -> str:
     """Port of FORM_ELEMENT_HANDLING — the ONE description transformation.
 
@@ -710,6 +759,32 @@ def _texts_beside(steps: list[dict[str, Any]]) -> dict[str, set[str]]:
     return {name: texts for name, texts in beside.items() if "" not in shown[name] and len(shown[name]) > 1}
 
 
+def _checked_as_one(steps: list[dict[str, Any]], beside: dict[str, set[str]]) -> set[str]:
+    """The descriptions whose checks name two texts or more, while one Get Text step says none that is shown ("no longer
+    shows A", "does not show Error", "get the text"). Nobody can tell which of two elements that step means, and on the
+    wrong one a check that a text is NOT there can never fail. They keep one element, found by its description alone."""
+    told: dict[str, set[str]] = {}
+    unsure = set()
+    for step in steps:
+        if _normalize_keyword(step.get("keyword")) == "get text":
+            name = _element_name(step)
+            if text := _expected_text(step, beside.get(name, ())):
+                told.setdefault(name, set()).add(text.casefold())
+            else:
+                unsure.add(name)
+    return {name for name in unsure if len(told.get(name, ())) > 1}
+
+
+def _text_gone(step: dict[str, Any], texts: Collection[str]) -> str:
+    """The one of `texts` a wait until an element is gone names in its sentence; "" for none, for several, for any other step."""
+    if (_normalize_keyword(step.get("keyword")) != "wait until element is not visible"
+            and str(step.get("value") or "").strip().lower() not in ("hidden", "detached")):
+        return ""
+    said = " ".join(str(step.get("step_description") or "").split()).casefold()
+    named = [text for text in texts if re.search(rf"(?<![\w.]){re.escape(text)}(?!\.?\w)", said)]
+    return named[0] if len(named) == 1 else ""
+
+
 _COUNT_KEYWORDS = frozenset({"get element count", "get elements"})
 # A plain number as the whole of a value, and one variable compared with it as the whole of an expression.
 # "1,234", a decimal, 0 and every comparison but `==` are none.
@@ -864,7 +939,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     `shows` is the text a check expects its element to show, for finding it. Two checks of one description with different
     texts are two elements: a click between them may have changed the page, and one area often holds both texts apart.
     One element serves both, as before, where a second one would be looked for in vain or badly: a group (both checks mean
-    every item), a dropdown (_choice_roles pairs its read with the pick), and after a step nobody did (_Following.behind).
+    every item), a dropdown (_choice_roles pairs its read with the pick), after a step nobody did (_Following.behind), and
+    where a third check could mean either (_checked_as_one). A wait until a text is gone watches the element of that text.
     `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`.
 
     Returns (elements, step_element_ids) where step_element_ids maps a step's
@@ -896,6 +972,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     groups = {_element_name(step) for step in dict_steps if _is_group(step, loop_sources)}
     hover_apart = _hovered_and_read(dict_steps)
     beside = _texts_beside(dict_steps)
+    as_one = _checked_as_one(dict_steps, beside)
     checked: dict[str, dict[str, dict[str, Any]]] = {}  # description -> text a check expects -> its element
     strongest: dict[str, int] = {}  # description -> the action its element ends with, by precedence
     for step in dict_steps:
@@ -944,8 +1021,9 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
         same = f"hover over {description}" if action == "hover" and description in hover_apart else description
         text = None if description in groups else _expected_text(step, beside.get(description, ()))
         texts = checked.setdefault(description, {})
-        element = texts.get((text or "").casefold()) or by_description.get(same)
-        if (text and texts and text.casefold() not in texts and not following.behind
+        said = (text or "").casefold() or _text_gone(step, texts)
+        element = texts.get(said) or by_description.get(same)
+        if (text and texts and text.casefold() not in texts and not following.behind and description not in as_one
                 and element["action"] != "select"):
             element = None  # a second check, of another text
         _mark_locate_only(element, step.get("keyword"))
@@ -997,7 +1075,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                        and (performed or (following.last is element and "then" not in element)))
         if text:
             texts.setdefault(text.casefold(), element)
-            if at_its_turn:
+            if at_its_turn and description not in as_one:
                 element.setdefault("shows", text)
         if at_its_turn and (count := _count_check(dict_steps, index)):
             element.setdefault("expects_count", count[1])
@@ -1421,6 +1499,29 @@ def secret_fields(merged: list[dict[str, Any]]) -> tuple[tuple[str, str | None],
     return tuple(fields) if any(name for _, name in fields) else ()
 
 
+def typed_texts(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, str | None], ...]:
+    """The plan's typing steps on fields browser-service found, as `(locator, the text as a Robot cell or None)` in plan
+    order: None for a stored secret, a variable, no text, and a text in quotes (are they typed too?). For
+    robot_code_normalizer.type_planned_texts, as secret_fields is for link_secret_fields."""
+    fields = []
+    for step in merged:
+        if step.get("found") and step.get("locator") and action_for_keyword(step.get("keyword") or "") == "input":
+            value = str(step.get("value") or "")
+            plain = value.strip() and not _VARIABLE_RE.search(value) and not re.fullmatch(r"\s*(['\"]).*\1\s*", value, re.DOTALL)
+            fields.append((step["locator"], robot_cell(value.strip(), typed=True) if plain else None))
+    return tuple(fields)
+
+
+_REAL_BOX_RE = re.compile(r"\b(?:checkbox|radio)(?: button)? input\b", re.IGNORECASE)
+
+
+def box_locators(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """The locators of the plan's steps that name a checkbox or radio INPUT, for robot_code_normalizer.read_box_states."""
+    return tuple(step["locator"] for step in merged if step.get("found") and step.get("locator")
+                 and _REAL_BOX_RE.search(step.get("element_description") or "")
+                 and str(step.get("element_type") or "input").lower() in ("checkbox", "radio", "input"))
+
+
 def _fetch_locator_mapping(
     elements: list[dict[str, Any]],
     url: str,
@@ -1766,6 +1867,7 @@ def identify_elements(
     dict_steps = [_as_dict(s) for s in steps]
     _type_plan_secrets_as_text(dict_steps)
     _name_the_pressed_element(dict_steps)
+    _open_the_requests_address(dict_steps, user_query)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
     elements, step_element_ids = build_elements(dict_steps)
