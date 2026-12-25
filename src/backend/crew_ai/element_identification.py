@@ -805,7 +805,7 @@ _COUNT_EXPRESSION_RE = re.compile(
 
 
 # A compared name that says a number of things: `$count`, `$book_count`, `len($books)`, `$total`, `$n`; not `$product_price`.
-# shortcut: `$error_count` right after a count of books passes for theirs; upgrade on a real case.
+# shortcut: `$error_count` or `$cart_total` right after a count of books passes for theirs; upgrade on a real case.
 _COUNT_NAME_RE = re.compile(r"len\(|(?<!dis)(?<!ac)count|total|\$\{?n(?:um\w*)?\b", re.IGNORECASE)
 
 

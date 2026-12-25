@@ -412,7 +412,7 @@ class _Line(NamedTuple):
     """One line of a test file with its `...` lines; `blocks`: where the blocks it stands in (or ends) begin."""
 
     text: str
-    section: str  # "" for a line inside a test or keyword of any other section
+    section: str  # the name of the section it stands in, squashed
     call: _Statement
     blocks: tuple[int, ...]
     names: set[str]  # the names it reads or sets
@@ -453,12 +453,14 @@ def _takes_an_action(call: _Statement) -> bool:
 def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset: set[str]) -> bool:
     """True when no added line (its place is not in `old`) can switch off, skip, repeat or change what an old line does: an
     allowlist. An IF or a FOR only as a whole new block; a name of an old line keeps its value; an action only for a step
-    that was left out, or while the test takes fewer actions than the plan; Close Browser only behind every old line."""
+    that was left out, or while the test takes fewer actions than the plan; Close Browser only behind every old line.
+    shortcut: beside a step that was left out a stray action passes too, and an unset name may be filled with the very text
+    its check expects; upgrade on a real repair that does it."""
     old_names = set().union(*(lines[at].names for at in old)) - unset
     own_keywords = {_squash(line.text) for line in lines if line.section.startswith("keyword")}
     lost = [step for step in dropped_steps(before, steps) if _kind(_step_keyword(step)) != "get_text"]
     may_act = (not steps or bool(lost)
-               or sum(_takes_an_action(line.call) for line in lines) <= sum(_acts(_step_keyword(step)) for step in steps))
+               or sum(line.text[:1].isspace() and _takes_an_action(line.call) for line in lines) <= sum(_acts(_step_keyword(step)) for step in steps))
 
     def may_be_added(at: int) -> bool:
         text, section, call, blocks, _ = lines[at]
