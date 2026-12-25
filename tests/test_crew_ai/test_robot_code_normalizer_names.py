@@ -74,6 +74,11 @@ def test_an_old_name_becomes_the_browser_keyword_with_the_same_meaning(old, new)
     assert rewrite_keyword_names(fixed) == fixed
 
 
+def test_bare_words_in_a_variable_are_no_locator_either():
+    code = _file("Click Button    ${button}").replace("${button}    id=buy", "${button}    Submit")
+    assert rewrite_keyword_names(code) == code
+
+
 @pytest.mark.parametrize("step", [
     "Click    id=buy",
     "Handle Alert    ACCEPT",  # no Browser keyword with this meaning in the table

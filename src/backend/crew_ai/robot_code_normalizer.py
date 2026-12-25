@@ -1208,7 +1208,7 @@ def _old_call_line(step: _Step, resolved: list[str | None]) -> str | None:
     if (len(args) < wanted or (extra and not timeout) or any(_OLD_NAMED_ARGUMENT_RE.match(arg) for arg in args)
             or any(arg.startswith("text=") for arg in args[1:])
             or (len(call) > 1 and call[1] == 0 and (
-                _BARE_WORDS_RE.fullmatch(args[0]) or _SELENIUM_LOCATOR_RE.match(resolved[0] or "")))):
+                _BARE_WORDS_RE.fullmatch(resolved[0] or args[0]) or _SELENIUM_LOCATOR_RE.match(resolved[0] or "")))):
         return None
     cells = [args[cell] if isinstance(cell, int) else cell for cell in call]
     return _replace_call(step, [("Browser." if step.prefix == "browser" else "") + cells[0], *cells[1:], *extra])
