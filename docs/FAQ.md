@@ -15,10 +15,10 @@ Mark 1 works with 95%+ of modern websites. It's particularly good with:
 ### Is Mark 1 free?
 Yes! Mark 1 is open source (Apache 2.0 License). You only pay for AI model API calls:
 - **Google Gemini**: Free tier includes 1,500 requests/day
-- **Ollama**: Not usable with the shipped launchers today. Element discovery needs Gemini or Vertex. See "Can I use Mark 1 offline?"
+- **Ollama**: Not usable with the shipped launchers today. Element discovery needs Gemini, Vertex or OpenRouter. See "Can I use Mark 1 offline?"
 
 ### Can I use Mark 1 offline?
-No. A local planner (Ollama) is not usable with the shipped `run.sh` or docker compose today: browser-service reads the same `MODEL_PROVIDER` setting and requires Gemini or Vertex. Element discovery sends Google the test request text, the page URL, the page's element list, and screenshots when it escalates to vision. See "Fully local (Ollama)" in [CONFIGURATION.md](CONFIGURATION.md) and [browser-service issue 88](https://github.com/monkscode/browser-service/issues/88), which asks whether that can change, and [NLRF issue 190](https://github.com/monkscode/Natural-Language-to-Robot-Framework/issues/190), which tracks the shared setting.
+No. A local planner (Ollama) is not usable with the shipped `run.sh` or docker compose today: browser-service reads the same `MODEL_PROVIDER` setting and requires Gemini, Vertex or OpenRouter. Element discovery sends Google (or OpenRouter and the model's host) the test request text, the page URL, the page's element list, and screenshots when it escalates to vision. See "Fully local (Ollama)" in [CONFIGURATION.md](CONFIGURATION.md) and [browser-service issue 88](https://github.com/monkscode/browser-service/issues/88), which asks whether that can change, and [NLRF issue 190](https://github.com/monkscode/Natural-Language-to-Robot-Framework/issues/190), which tracks the shared setting.
 
 ## Technical Questions
 
@@ -143,12 +143,12 @@ Yes:
 ### Is my data secure?
 Yes:
 - API keys stored locally in `.env` file
-- Page content goes to the configured Gemini / Vertex endpoint during element discovery
+- Page content goes to the configured Gemini / Vertex endpoint during element discovery, or, when `openrouter` is set, to OpenRouter and the model's host
 - Browser sessions isolated in Docker containers
 - Logs stored locally only
 
 ### Can I use Mark 1 with sensitive data?
-No local mode works today. Element discovery sends page content to Google: the test request text, the page URL, the page's element list, and screenshots when it escalates to vision. Do not point Mark 1 at an application whose page content must not leave your network. See [browser-service issue 88](https://github.com/monkscode/browser-service/issues/88) for the open question of a local discovery model.
+No local mode works today. Element discovery sends page content to Google, or, when `openrouter` is set, to OpenRouter and the model's host: the test request text, the page URL, the page's element list, and screenshots when it uses vision. Do not point Mark 1 at an application whose page content must not leave your network. See [browser-service issue 88](https://github.com/monkscode/browser-service/issues/88) for the open question of a local discovery model.
 
 ### Are API keys committed to git?
 No. The `.env` file is in `.gitignore` by default. Never commit API keys to version control.

@@ -30,7 +30,6 @@ class TestSettingsDefaults:
             "ROBOT_LIBRARY": "browser",
             "BROWSER_HEADLESS": "true",
             "MAX_AGENT_ITERATIONS": "3",
-            "ENABLE_CUSTOM_ACTIONS": "true",
             "MAX_LOCATOR_STRATEGIES": "21",
             "OPTIMIZATION_ENABLED": "false",
         }

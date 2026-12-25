@@ -23,12 +23,13 @@ nano src/backend/.env  # or use your preferred editor
 Controls which AI provider to use.
 
 ```env
-MODEL_PROVIDER=gemini  # or 'vertex' or 'local'
+MODEL_PROVIDER=gemini  # or 'vertex', 'openrouter' or 'local'
 ```
 
 **Options:**
 - `gemini` - Google AI Studio (requires `GEMINI_API_KEY`)
 - `vertex` - Google Cloud Vertex AI (requires service account credentials)
+- `openrouter` - OpenRouter (requires `OPENROUTER_API_KEY`; see [OpenRouter](#openrouter))
 - `local` - Locally hosted models via Ollama
 
 **Recommendation:** Use `gemini` for development, `vertex` for production/Docker.
@@ -72,6 +73,43 @@ behind it. On Vertex, `gemini-3.8-flash` costs $0.75 per million input tokens
 and $3.75 per million output (LiteLLM's price map); Google lists that as
 introductory pricing through 2026-12-31, and $1.50 / $7.50 from 2027-01-01.
 
+### OpenRouter
+
+For `MODEL_PROVIDER=openrouter`. Gemini, on its free tier, stays the recommended
+default. The backend and the browser service both read `src/backend/.env`.
+
+- `OPENROUTER_API_KEY` - your OpenRouter key. Required.
+- `ONLINE_MODEL` - the full model id, for example `meta/muse-ember-1.1`. Read by the backend.
+- `OPENROUTER_MODEL` - the same id, read by the browser service. Required, and it
+  must be equal to `ONLINE_MODEL`.
+- `OPENROUTER_MODEL_SETTINGS` - optional, one JSON object. Empty means the defaults.
+  Only these three keys are allowed; a bad value stops the app at startup.
+  - `body` - fields added to every OpenRouter request as they are (default: none
+    besides the one below). `body.provider.require_parameters` is always sent as
+    `true`, and setting it to anything else is refused.
+  - `omit` - a list of request fields never to send (default: empty). It cannot name
+    `model`, `messages`, `stream`, `usage` or a key set in `body`.
+  - `point_unit` - `grid` (default) or `pixel`: the unit of the screen coordinates the
+    browser service asks the model for. `grid` is 0-1000 across the screenshot.
+- `AGENT_VISION_MODE` - `auto` (default) sends the browser agent no screenshot until an
+  element search fails, then one on every later step of that run. `on` sends one on
+  every step. The Muse settings below were measured with `on`.
+
+```env
+MODEL_PROVIDER=openrouter
+OPENROUTER_API_KEY=your-openrouter-key
+ONLINE_MODEL=meta/muse-ember-1.1
+OPENROUTER_MODEL=meta/muse-ember-1.1
+OPENROUTER_MODEL_SETTINGS='{"body":{"reasoning":{"effort":"minimal"},"provider":{"require_parameters":true,"only":["meta"]}},"omit":["stop"],"point_unit":"grid"}'
+AGENT_VISION_MODE=on
+```
+
+Keep the single quotes around the JSON: `run.sh` sources the file, and without them
+the shell strips the double quotes and the app refuses to start.
+
+`only` in `body.provider` pins the host. Page content goes through OpenRouter to that
+host and to no other, and when that host is down, generation fails.
+
 ### LOCAL_MODEL
 
 Which Ollama model to use (for local mode).
@@ -92,7 +130,7 @@ ollama pull llama3.1
 
 ### LLM_REQUEST_TIMEOUT_S
 
-Seconds the first try of a cloud LLM request (`MODEL_PROVIDER=gemini` or `vertex`) may
+Seconds the first try of a cloud LLM request (`MODEL_PROVIDER=gemini`, `vertex` or `openrouter`) may
 take. The second and third tries get twice and four times as long, so the default gives
 60 s, 120 s and 240 s; a call that gets no answer gives up after about 7.5 minutes and the
 UI says the model provider did not answer. Rejections from the provider (HTTP 429, 500,
@@ -551,9 +589,9 @@ Start it without the overlay: `docker compose up -d`
 
 `MODEL_PROVIDER=local` is **not usable with the shipped launchers today**. The browser
 service reads the same `MODEL_PROVIDER` (`run.sh` and docker compose load the same
-`src/backend/.env`), requires a Google vision model and does not support Ollama. With
+`src/backend/.env`), requires a vision model on Gemini, Vertex or OpenRouter and does not support Ollama. With
 `local`, browser-service refuses every element discovery call, so no element is found. Element detection needs
-`GEMINI_API_KEY` or Vertex credentials. The gap is tracked in
+`GEMINI_API_KEY`, Vertex credentials or an OpenRouter key. The gap is tracked in
 [NLRF issue 190](https://github.com/monkscode/Natural-Language-to-Robot-Framework/issues/190). The
 block below shows the backend settings only. In `src/backend/.env` it reaches browser-service too.
 
@@ -580,7 +618,7 @@ Mark 1 validates configuration on startup. Common validation errors:
 - SeleniumLibrary support was removed — the locator pipeline emits Playwright-only syntax
 
 ### "Invalid MODEL_PROVIDER"
-- Must be `gemini`, `vertex`, or `local` (lowercase)
+- Must be `gemini`, `vertex`, `openrouter`, or `local` (lowercase)
 - The old value `online` is no longer accepted — use `gemini` instead
 - Check spelling
 
@@ -631,7 +669,7 @@ variables:
 2. **Use secrets management** - For production deployments
 3. **Rotate API keys** - Regularly update keys
 4. **Limit key permissions** - Use least privilege
-5. **Mind what leaves your network** - Element discovery sends page content to Gemini or Vertex
+5. **Mind what leaves your network** - Element discovery sends page content to Gemini or Vertex, or, with `openrouter`, to OpenRouter and the model's host
 
 ## Troubleshooting Configuration
 
