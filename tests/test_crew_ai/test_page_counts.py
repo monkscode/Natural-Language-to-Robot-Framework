@@ -142,6 +142,46 @@ def test_a_number_the_plan_names_in_both_steps_changes_in_both():
     assert out["steps"][1]["value"] == "== 55" and out["steps"][2]["condition_expression"] == "$total == 7"
 
 
+@pytest.mark.parametrize("counts, expression", [
+    (count(None), "$n == 20"), (count(None), "$total == 20"), (count(None), "$num_books == 20"), (count(None), "$product_count == 20"),
+    (count(None), "$total_items == 20"), (count(None), "$number_of_books == 20"),
+    (count(None), "$bookCount == 20"), (count(None), "len($book_list) == 20"), (count(None), "len($elements) == 20"),
+    (_step("Get Elements", "all titles", "stored", step_description="Read them"), "len($stored) == 20"),  # the step names it
+    (_step("Get Elements", "the entries", step_description="Count"), "${len(entry_list)} == 20"),
+])
+def test_a_check_that_names_the_count_gets_the_proven_number(counts, expression):
+    out, _ = identified(counts, is_true(expression), **SURE)
+    assert out["steps"][2]["condition_expression"] == expression.replace("20", "55") and out["page_counts"][0]["sure"]
+
+
+@pytest.mark.parametrize("own", [None, "== 20"])
+@pytest.mark.parametrize("expression", [
+    "$product_price == 20", "$discount == 20", "$account_id == 20", "$x == 20"])
+def test_a_check_of_another_name_keeps_its_number_and_the_user_is_told(expression, own):
+    """Nothing ties `$product_price` to the books counted before it: 55 books are no price."""
+    out, _ = identified(count(own), is_true(expression), **SURE)
+    assert out["steps"][1].get("value") == own and out["steps"][2]["condition_expression"] == expression
+    assert out["steps"][2]["step_description"] == "Verify there are 20 books, not 120 or 20.5"
+    assert [(c["said"], c["shows"], c["sure"]) for c in out["page_counts"]] == [(20, 55, False)]
+
+
+@pytest.mark.parametrize("wait", [
+    _step("Sleep", value="5s"), _step("Wait For Elements State", "spinner", "hidden"), _step("Wait For Condition", value="$x"),
+    _step("Wait Until Element Is Visible", "new row")])
+def test_a_count_after_a_wait_keeps_its_own_number(wait):
+    out, _ = identified(count(), wait, count(), **SURE)
+    assert (out["steps"][1]["value"], out["steps"][3]["value"]) == ("== 55", "== 20")
+    out, _ = identified(_step("Get Elements", BOOKS), wait, count(), **SURE)  # counted for the first step, before the wait
+    assert out["steps"][3]["value"] == "== 20"
+    out, _ = identified(wait, count(), _step("Log", value="x"), count(), **SURE)  # a wait before the first count is over
+    assert (out["steps"][2]["value"], out["steps"][4]["value"]) == ("== 55", "== 55")
+
+
+def test_a_wait_for_the_counted_element_itself_is_its_first_step():
+    out, _ = identified(_step("Wait For Elements State", BOOKS, "visible"), count(), **SURE)
+    assert out["steps"][2]["value"] == "== 55"
+
+
 def test_the_words_of_another_step_stay():
     out, _ = identified(count(), _step("Click", "book 20", step_description="Open book 20"), **SURE)
     assert out["steps"][2]["step_description"] == "Open book 20"
@@ -272,6 +312,17 @@ def test_a_count_the_reader_cannot_follow_is_the_only_check_of_that_number(befor
     assert noted(before + check) == (before + NOTE + check, [55])
     assert noted(before + check.replace("55", "20"), {**TOLD, "sure": False}) == (before + check.replace("55", "20"), [20])
     assert noted(before + check + other) == (before + check + other, [None])  # which of the two is not known
+
+
+def test_a_name_that_is_filled_again_is_no_count_any_more():
+    first = "    ${n}=    Get Element Count    ${loc}\n    Should Be Equal As Integers    ${n}    20\n"
+    other = "    Should Be Equal As Integers    ${n}    55\n"
+    for again in ("    ${n}=    Get Element Count    css=li\n", "    ${n}=    Get Text    id=total\n", "    ${N}=    Set Variable    55\n"):
+        body = first + again + other
+        assert noted(body) == (body, [20])
+    for derived in ("    ${n}=    Convert To Integer    ${n}\n", "    ${n}=    Get Element Count    ${loc}\n", "    ${m}=    Get Text    id=a\n"):
+        body = first.replace("20", "7") + derived
+        assert noted(body + other) == (body + NOTE + other, [55])
 
 
 def test_a_number_that_is_not_proven_gets_no_comment():

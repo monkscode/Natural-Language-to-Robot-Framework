@@ -152,6 +152,32 @@ def test_a_page_text_beside_a_number_is_compared_as_a_number(old, new):
     assert f"    Should Be True    {new}    msg='{new}' should be true. " in out and _chain(out) == out
 
 
+@pytest.mark.parametrize("check, texts", [
+    # (a page text, does the check pass on it): never on a wrong page
+    ("$x == 9007199254740992", {"9007199254740993": False}), ("9007199254740992 == $x", {"9007199254740993": False}),
+    ("$x == -9007199254740992", {"-9007199254740993": False}), ("not ($x != 9007199254740992)", {"9007199254740993": False}),
+    ("$x < 9007199254740993", {"9007199254740993": None}), ("0 < $x < 9007199254740993", {"9007199254740993": None}),
+    ("$x == 123456789012345678901234567890", {"123456789012345678901234567891": False}),
+    # that two numbers differ: as a text it could not fail
+    ("$x != 9007199254740992", {"9007199254740992": False, "5": True}), ("not ($x == 9007199254740992)", {"9007199254740992": False}),
+    ("$x == 9007199254740991", {"9007199254740991": True, "9007199254740992": False, "9007199254740993": False}),
+])
+def test_a_number_too_long_for_a_float_never_passes_on_a_wrong_page(check, texts):
+    fixed = rewrite_check_expressions(_file(_READ, f"Should Be True    {check}"))
+    expression = fixed.splitlines()[-1].split("Should Be True    ")[1].replace("$x", "x")
+    for text, passes in texts.items():
+        if passes is None:
+            with pytest.raises(TypeError):
+                eval(expression, {"re": re, "x": text})
+        else:
+            assert eval(expression, {"re": re, "x": text}) is passes
+
+
+def test_the_other_part_of_a_check_with_a_long_number_is_still_taken():
+    fixed = rewrite_check_expressions(_file(_READ, "Should Be True    $x != 0 and $x == 9007199254740992"))
+    assert f"    Should Be True    {_number('x')} != 0 and $x == 9007199254740992" in fixed
+
+
 @pytest.mark.parametrize("check", [
     "Should Be True    $x == '6' or '0' != $x",  # a quoted number is a text
     "Should Be True    $x < $y and $x != $y",

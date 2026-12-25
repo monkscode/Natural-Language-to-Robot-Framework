@@ -1420,7 +1420,7 @@ class TestWhatThePlanAskedForIsAskedOnce:
         assert "(signal: plan-check-unresolved)" in caplog.text
 
     def test_a_repair_that_breaks_the_test_leaves_the_test_that_passed(self):
-        broken = [self._FULL.replace("Should", name) for name in ("Shuold", "Shoudl")]
+        broken = [self._FULL.replace(end, "") for end in ("    Hunter2 placed", "    ${m}    Hunter2 placed")]
         out, repair = self._gate(self._NO_CHECK, broken, [self._PASS, self._FAIL, self._FAIL])
         assert (out["dryrun_status"], out["code"], repair.call_count) == ("passed", self._NO_CHECK, 2)
         assert "dryrun_errors" not in out and "message" not in out

@@ -103,6 +103,25 @@ def test_a_name_that_may_have_a_value_stays(code):
     _same_as_without_a_plan(code, _PLAN)
 
 
+def _two_tests(first, second, rows=_ROWS):
+    return _suite(*first, rows=rows, extra="\nSecond\n    New Page    https://x.test\n" + "".join(f"    {line}\n" for line in (*second, "Close Browser")))
+
+
+def test_only_the_test_that_does_not_set_the_name_gets_the_plans_text():
+    sets = ("${pw}=    Get Text    id=hint", "Fill Text    id=password    ${pw}")
+    reads = ("Fill Text    id=password    $pw",)
+    for code in (_two_tests(sets, reads), _two_tests(reads, sets)):
+        out = _chain(code)
+        assert out.count("    Fill Text    id=password    ${pw}\n") == 1
+        assert out.count("    Fill Text    id=password    secret_sauce\n") == 1
+
+
+def test_a_row_sets_the_name_for_every_test():
+    reads = ("Fill Text    id=password    ${pw}",)
+    _same_as_without_a_plan(_two_tests(reads, reads, rows="${pw}    alice\n"), _PLAN)
+    assert _chain(_two_tests(reads, reads)).count("    Fill Text    id=password    secret_sauce\n") == 2
+
+
 def test_a_stored_secret_is_still_typed_as_the_secret():
     out = _chain(_suite("Fill Secret    id=password    $pw"), (_step("{{SHOP_PW}}"),), (("id=password", "SHOP_PW"),))
     assert "    Fill Secret    id=password    %NLRF_SECRET_SHOP_PW\n" in out

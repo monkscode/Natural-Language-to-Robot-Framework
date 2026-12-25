@@ -477,14 +477,174 @@ _BUY, _BOX, _MENU = _step("Click", locator="id=buy"), _step("Check Checkbox", lo
     ([_BUY], [], ["Click    ${b}"], True),                                      # the step that was left out
     ([_BUY], ["Click    ${b}", "Click    ${b}"], ["Log    a"], True),           # twice before the repair too
     ([_MENU, _step("Click", locator="id=menu >> text=Log out")], ["Click    id=menu"], ["Click    id=menu >> text=Log out"], True),
-    # the recipes for two drop-downs without a <select>: the plan knows neither the option's locator nor the key
-    ([_BUY], ["Click    id=a", "Click    text=Yes"], ["Click    id=b", "Click    text=Yes"], True),
+    # a drop-down without a <select> takes two lines: more of them only for a step that was left out
+    ([_BUY, _step("Select Options By", "text=Yes", "id=b")], ["Click    id=buy"], ["Click    id=b", "Click    text=Yes"], True),
+    ([_BUY], ["Click    id=a", "Click    text=Yes"], ["Click    id=b", "Click    text=Yes"], False),
     ([_BUY], ["Fill Text    id=a    X", "Keyboard Key    press    Enter"], ["Fill Text    id=b    X", "Keyboard Key    press    Enter"], True),
-    ([_step("Get Text", "Saved", "id=m")], ["${m}=    Get Text    id=m"], ["${m}=    Get Text    id=m"], True),  # a read does nothing
+    ([_step("Get Text", "Saved", "id=m")], ["${m}=    Get Text    id=m"], ["${n}=    Get Text    id=m"], True),  # a read does nothing
     ([_step("Hover", locator="id=m"), _step("Get Text", "Saved", "id=m")], ["Hover    id=m"], ["${m}=    Get Text    id=m"], True),
 ])
 def test_a_repair_takes_no_action_more_often_than_the_plan(plan, written, added, taken):
     check = ["${t}=    Get Text    id=t", "Should Contain    ${t}    Order placed"]
     before, after = (_file(*steps, variables="${b}    id=buy\n") for steps in (written, [*written, *added, *check]))
     assert only_adds(before, after, plan) is taken
-    assert only_adds(before, after) and only_adds(before, after, None)  # without a plan every added line is taken
+    assert only_adds(before, after) and only_adds(before, after, None)  # without a plan no action is one too many
+
+
+# --- what an added line may be: a repair of a passing test must not switch off, skip or repeat what stood there ----------
+
+_ACTIVE = ["${s}=    Get Text    id=state", "Should Contain    ${s}    Active", "Click    id=buy", "${m}=    Get Text    id=m"]
+_SAVED = "Should Contain    ${m}    Saved"
+_WANTS = [_step("Get Text", "Active", "id=state"), _BUY, _step("Get Text", "Saved", "id=m")]
+
+
+def _repaired(*lines, at=None, plan=_WANTS, before=_ACTIVE, **parts):
+    """Is `before` with `lines` put in at place `at` (at the end by default) taken?"""
+    at = len(before) if at is None else at
+    return only_adds(_file(*before), _file(*before[:at], *lines, *before[at:], **parts), plan)
+
+
+@pytest.mark.parametrize("lines", [
+    [_SAVED],
+    ["Get Text    id=m    *=    Saved", "Get Element Count    css=.row    ==    3", "Wait For Elements State    id=m    visible"],
+    ["${n}=    Evaluate    len($m)", "Should Be True    $n > 0", "Log    ${n}"],
+    ["@{rows}=    Get Elements    css=.row", "Length Should Be    ${rows}    3"],
+    ["Should Contain", "...    ${m}", "...    Saved"],
+    ["IF    'Saved' not in $m", "    Fail    not saved", "END"],
+    ["IF    $m == ''", "    Should Contain    ${s}    Active", "ELSE", "    Should Contain    ${m}    Saved", "END"],
+    ["[Documentation]    What it checks"],
+    # a check of every row needs its loop
+    ["@{rows}=    Get Elements    css=.row", "FOR    ${row}    IN    @{rows}", "    ${t}=    Get Text    ${row}",
+     "    IF    $t == ''", "        BREAK", "    END", "    Should Contain    ${t}    Saved", "END"],
+    ["FOR    ${row}    IN    a    b", "    Exit For Loop If    $row == ''", "    Log    ${row}", "END"],
+    [_SAVED, "Close Browser"],
+])
+def test_an_added_line_that_only_looks_is_taken(lines):
+    assert _repaired(*lines)
+
+
+@pytest.mark.parametrize("lines, at", [
+    # the old check still stands there, and never runs
+    (["Pass Execution    done"], 1),
+    (["Skip"], 1),
+    (["Run Keyword If    True    Pass Execution    done"], 1),
+    (["IF    True", "    Pass Execution    done", "END"], 1),
+    (["FOR    ${i}    IN    a", "    Pass Execution    done", "END"], 1),
+    (["BREAK"], 1),
+    (["[Tags]    robot:skip"], 0),
+    (["[Template]    Log"], 0),
+    (["*** Comments ***"], 1),
+    (["*** Keywords ***"], 1),
+    (["WHILE    True", "    Log    a", "END"], 1),
+    # it reads something else
+    (["${s}=    Set Variable    Active"], 1),
+    (["${S}=    Get Text    id=other"], 1),
+    (["FOR    ${s}    IN    Active", "    Log    ${s}", "END"], 1),
+    (["Append To List    ${s}    Active"], 1),
+    (["IF    True    ${s}=    Set Variable    Active"], 1),
+    (["VAR    ${s}    Active"], 1),
+    (["Go To    https://y.test"], 0),
+    (["Close Browser"], 1),
+    (["...    msg=no"], 2),  # it goes on the old check
+    # it runs what the plan has once
+    (["Run Keyword    Click    id=buy"], 4),
+    (["Run Keyword If    True    Click    id=buy"], 4),
+    (["IF    True    Click    id=buy"], 4),
+    (["Evaluate JavaScript    id=buy    (el) => el.click()"], 4),
+    (["FOR    ${i}    IN    a    b", "    Click    id=buy-${i}", "END"], 4),
+    # an action nobody planned
+    (["Click    text=Buy now"], 4),
+    (["Click    text=Cancel order"], 2),
+    (["Keyboard Key    press    Enter"], 4),
+    (["Go Back"], 4),
+    (["Fail    never"], 4),
+    (["Some Keyword    a"], 4),
+])
+def test_an_added_line_that_can_switch_off_what_stood_there_is_not(lines, at):
+    assert not _repaired(*lines, at=at)
+    assert not only_adds(_file(*_ACTIVE), _file(*_ACTIVE[:at], *lines, *_ACTIVE[at:], _SAVED), _WANTS)
+
+
+@pytest.mark.parametrize("opens, closes", [
+    (["IF    False"], ["END"]), (["IF    True", "    Log    a", "ELSE"], ["END"]), (["FOR    ${i}    IN    @{EMPTY}"], ["END"]),
+    (["WHILE    False"], ["END"]), (["TRY"], ["EXCEPT", "    Log    a", "END"]), (["GROUP    x"], ["END"]),
+])
+def test_an_old_line_in_a_new_block_is_refused_at_the_same_indent(opens, closes):
+    after = _file(_ACTIVE[0], *opens, _ACTIVE[1], *closes, *_ACTIVE[2:], _SAVED)
+    assert not only_adds(_file(*_ACTIVE), after, _WANTS)
+
+
+@pytest.mark.parametrize("old, added, taken", [
+    # an old block: a new one beside or in it, whichever END is the old one
+    (["IF    $m", "    Log    a", "END"], (3, ["IF    'Saved' not in $m", "    Fail    no", "END"]), True),
+    (["IF    $m", "    Log    a", "END"], (0, ["IF    'Saved' not in $m", "    Fail    no", "END"]), True),
+    (["IF    $m", "    Log    a", "END"], (2, ["    IF    'Saved' not in $m", "        Fail    no", "    END"]), True),
+    (["IF    $m", "    Log    a", "END"], (2, ["ELSE", "    Log    b"]), False),
+    (["IF    $m", "    Log    a", "END"], (1, ["    IF    False", "        Log    b", "    ELSE"]), False),
+    (["FOR    ${i}    IN    a    b", "    Should Contain    ${m}    ${i}", "END"], (1, ["    BREAK"]), False),
+    (["FOR    ${i}    IN    a    b", "    Should Contain    ${m}    ${i}", "END"], (1, ["    IF    True    CONTINUE"]), False),
+    (["FOR    ${i}    IN    a    b", "    Should Contain    ${m}    ${i}", "END"], (1, ["    ${i}=    Set Variable    a"]), False),
+    (["FOR    ${i}    IN    a    b", "    Should Contain    ${m}    ${i}", "END"], (2, ["    ${m}=    Set Variable    ab"]), False),
+    (["FOR    ${i}    IN    a    b", "    Should Contain    ${m}    ${i}", "END"], (2, ["    Should Not Be Empty    ${m}"]), True),
+    # a name of an old line keeps its value, also where an old line sets it again
+    (["Should Contain    ${m}    A", "${m}=    Get Text    id=c", "Should Contain    ${m}    C"], (1, ["${m}=    Get Text    id=b"]), False),
+    (["Should Contain    ${m}    A", "IF    $x", "    ${m}=    Get Text    id=c", "END", "Should Contain    ${m}    C"],
+     (1, ["${m}=    Get Text    id=b"]), False),
+    # an old `...` line keeps its own line above it
+    (["Should Contain    ${m}", "...    Saved"], (1, ["Log    a"]), False),
+])
+def test_a_line_added_near_a_block_or_a_name(old, added, taken):
+    at, lines = added
+    before = ["${m}=    Get Text    id=m", *old]
+    assert only_adds(_file(*before), _file(*before[:at + 1], *lines, *before[at + 1:])) is taken
+
+
+@pytest.mark.parametrize("old, new, taken", [
+    ("${url}    https://x.test\n", "${url}    https://x.test\n${want}    Saved\n", True),
+    ("${url}    https://x.test\n", "${url}    https://x.test\n@{want}    Saved    Sent\n", True),
+    ("${url}    https://x.test\n", "${URL}    https://y.test\n${url}    https://x.test\n", False),  # Robot keeps the first row
+    ("${url}    https://x.test\n", "${EMPTY}    Active\n${url}    https://x.test\n", False),
+    ("Library    Browser\n", "Library    Browser\nLibrary    String\n", True),
+    ("Library    Browser\n", "Library    Browser\nLibrary    Mine.py\n", False),
+    ("Library    Browser\n", "Library    Browser\nResource    a.resource\n", False),
+    ("Library    Browser\n", "Library    Browser\nTest Tags    robot:skip\n", False),
+    ("Library    Browser\n", "Library    Browser\nTest Setup    Skip\n", False),
+    ("Library    Browser\n", "Library    Browser\n...    timeout=1s\n", False),
+    ("Library    Browser\n", "Library    Browser\n*** Variables ***\n${a}    1\n*** Settings ***\n", True),
+    ("Library    Browser\n", "*** Variables ***\nLibrary    Browser\n", False),
+    ("*** Test Cases ***\nT\n", "*** Test Cases ***\nT\n    New Page    https://y.test\nT2\n", False),
+])
+def test_a_row_added_outside_the_test(old, new, taken):
+    before = _file(*_ACTIVE)
+    assert before.count(old) == 1
+    assert only_adds(before, before.replace(old, new) + f"    {_SAVED}\n", _WANTS) is taken
+
+
+def test_a_keyword_the_file_defines_itself_is_no_check():
+    own = "\n*** Keywords ***\nIt Should Be Saved\n    Pass Execution    done\n"
+    before = _file(*_ACTIVE, extra=own)
+    after = _file(_ACTIVE[0], "It Should Be Saved", *_ACTIVE[1:], extra=own)
+    assert not only_adds(before, after, _WANTS)
+    assert not only_adds(before, before + "    Log    a\n", _WANTS)  # a line in the file's own keyword
+    assert only_adds(before, _file(*_ACTIVE, _SAVED, extra=own), _WANTS)
+
+
+def test_a_script_is_taken_only_for_the_step_that_was_left_out():
+    script = "Evaluate JavaScript    id=zone    (el) => el.tomselect.setValue('1')"
+    plan = [*_WANTS, _step("Select Options By", "label=Red", "id=zone-ts", select_id="zone")]
+    assert _repaired(script, plan=plan)
+    assert not _repaired(script, plan=_WANTS)
+    assert not _repaired(script, plan=plan, before=[*_ACTIVE, "Select Options By    id=zone    label    Red"])
+
+
+def test_an_action_an_old_wrapper_runs_counts_as_taken():
+    before = [*_ACTIVE[:2], "Run Keyword And Ignore Error    Click    id=buy", _ACTIVE[3]]
+    assert not _repaired("Click    id=buy", before=before)
+    assert _repaired(_SAVED, before=before)
+
+
+def test_a_name_with_an_empty_row_gets_its_value():
+    rows = "${m}    ${EMPTY}\n${k}\n"
+    before = _file("Should Contain    ${m}${k}    Saved", variables=rows)
+    after = _file("${m}=    Get Text    id=m", "${k}=    Get Text    id=k", "Should Contain    ${m}${k}    Saved", variables=rows)
+    assert only_adds(before, after)

@@ -23,8 +23,10 @@ from collections import Counter
 from typing import NamedTuple
 
 from src.backend.core.pass_quality import (
+    _ASSIGN,
     _READERS,
     _REPOINTING_KEYWORDS,
+    _SHOULD,
     _VERIFY_Q,
     _cells,
     _is_assertion,
@@ -274,7 +276,7 @@ def _check_lines(statements: list[_Statement], plan_branches: bool) -> list[_Sta
         if not _runs_a_keyword(statement):
             return _is_assertion(statement) or statement.keyword == "get state"  # no such keyword: the dryrun says so
         return (plan_branches or (statement.body in failing and statement.keyword in ("if", "else if"))
-                or any(re.match(r"fail$|.*\bshould\b", _keyword_key(arg)) for arg in statement.args))
+                or any(re.match(r"(?:fail$)|(?:.*\bshould\b)", _keyword_key(arg)) for arg in statement.args))
     return [statement for statement in statements if is_check(statement)]
 
 
@@ -395,6 +397,94 @@ def summary(misses: list[PlanMiss]) -> str:
 
 _ANY_NAME_RE = re.compile(r"([$@&]\{[^{}]+\}|\$[A-Za-z_]\w*)")
 
+# What a repair may add to a test, beside every `Get ...`, `Should ...` and `Convert To ...`. An allowlist: any other keyword
+# may end the test, run another one or move the page, and what stood below it no longer checks what it did.
+_HARMLESS = frozenset({
+    "set variable", "set variable if", "evaluate", "create list", "create dictionary", "append to list", "catenate",
+    "format string", "replace string", "replace string using regexp", "remove string", "remove string using regexp",
+    "strip string", "split string", "split to lines", "fetch from left", "fetch from right", "wait for elements state",
+    "wait for condition", "wait for load state", "scroll to element", "log", "log to console", "sleep", "no operation",
+    "take screenshot", "[documentation]"})
+_LOOP_ENDS = ("break", "continue", "exit for loop", "exit for loop if", "continue for loop", "continue for loop if")
+
+
+class _Line(NamedTuple):
+    """One line of a test file with its `...` lines; `blocks`: where the blocks it stands in (or ends) begin."""
+
+    text: str
+    section: str  # "" for a line inside a test or keyword of any other section
+    call: _Statement
+    blocks: tuple[int, ...]
+    names: set[str]  # the names it reads or sets
+
+
+def _lines(code: str) -> list[_Line]:
+    rows: list[tuple[str, list[str]]] = []
+    for raw in code.splitlines():
+        cells = _cells(raw)
+        if cells and cells[0] == "..." and rows:
+            rows[-1][1].extend(cells[1:])
+        elif cells:
+            rows.append((raw[:len(raw) - len(raw.lstrip())], cells))
+    lines, section, blocks = [], "", ()
+    for at, (indent, cells) in enumerate(rows):
+        section = _squash(cells[0].strip("* ")) if cells[0].startswith("*") else section
+        first = next((n for n, cell in enumerate(cells) if not _ASSIGN.match(cell)), 0)
+        call = _Statement((), _keyword_key(cells[first]), tuple(cells[first + 1:]), 0, tuple(cells[:first]))
+        blocks = blocks if indent else ()
+        names = {_base_name(name) for cell in cells for name, _ in _reads(cell, True)}
+        lines.append(_Line(indent + "    ".join(cells), section, call, blocks, names))
+        if call.keyword in ("for", "while", "try", "group") or (call.keyword == "if" and len(call.args) == 1):
+            blocks = (*blocks, at)
+        elif call.keyword == "end":
+            blocks = blocks[:-1]
+    return lines
+
+
+def _acts(keyword: str) -> bool:
+    return keyword.startswith("keyboard ") or action_for_keyword(keyword) != "get_text"
+
+
+def _takes_an_action(call: _Statement) -> bool:
+    wrapped = call.args if call.keyword.startswith(("if", "run keyword", "wait until keyword")) else ()
+    return any(map(_acts, (call.keyword, *map(_keyword_key, wrapped))))
+
+
+def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset: set[str]) -> bool:
+    """True when no added line (its place is not in `old`) can switch off, skip, repeat or change what an old line does: an
+    allowlist. An IF or a FOR only as a whole new block; a name of an old line keeps its value; an action only for a step
+    that was left out, or while the test takes fewer actions than the plan; Close Browser only behind every old line."""
+    old_names = set().union(*(lines[at].names for at in old)) - unset
+    own_keywords = {_squash(line.text) for line in lines if line.section.startswith("keyword")}
+    lost = [step for step in dropped_steps(before, steps) if _kind(_step_keyword(step)) != "get_text"]
+    may_act = (not steps or bool(lost)
+               or sum(_takes_an_action(line.call) for line in lines) <= sum(_acts(_step_keyword(step)) for step in steps))
+
+    def may_be_added(at: int) -> bool:
+        text, section, call, blocks, _ = lines[at]
+        keyword = call.keyword
+        sets = {_base_name(name.lstrip("$@&{")) for name in (call.args[:1] if keyword == "append to list" else _targets(call))}
+        if not text[:1].isspace():
+            return text.startswith("***") and section in ("variables", "settings") or (
+                section == "variables" and bool(call.targets) and not sets & (old_names | _BUILT_IN_NAMES)) or (
+                section == "settings" and re.fullmatch(r"library {4}(string|collections|datetime)", text.lower()) is not None)
+        if section != "testcases" or sets & old_names or _squash(keyword) in own_keywords:
+            return False
+        inside = [lines[block].call.keyword for block in blocks if block not in old]
+        if keyword in ("else", "else if", "end"):
+            return blocks[-1:] != () and blocks[-1] not in old
+        if keyword in _LOOP_ENDS:
+            return "for" in inside
+        if keyword == "evaluate javascript":  # the prompt's way to pick or to type where no keyword can
+            return any(_holds(call, locator, {}) for step in lost for locator in (step["locator"], f"id={step.get('select_id')}"))
+        if _acts(keyword):
+            return may_act and "for" not in inside
+        return (keyword in _HARMLESS or keyword.startswith(("get ", "convert to ")) or _SHOULD.search(keyword) is not None
+                or keyword == "for" or (keyword == "if" and len(call.args) == 1 and not call.targets)
+                or (keyword == "fail" and bool(inside)) or (keyword == "close browser" and at > max(old)))
+
+    return all(set(line.blocks) <= old if at in old else may_be_added(at) for at, line in enumerate(lines))
+
 
 def _repeats_an_action(before: str, after: str, steps) -> bool:
     """True when `after` clicks, types into or selects an element of the plan more often than the plan does, and than
@@ -409,25 +499,27 @@ def _repeats_an_action(before: str, after: str, steps) -> bool:
 
     planned = Counter((kind, key(step["locator"])) for step in steps
                       if step.get("locator") and (kind := _kind(_step_keyword(step))) != "get_text")
-    had, has = acts(before), acts(after)
-    return any(has[act] > max(count, had[act]) for act, count in planned.items())
+    was, now = acts(before), acts(after)
+    return any(now[act] > max(was[act], times) for act, times in planned.items())
 
 
 def only_adds(before: str, after: str, steps=None) -> bool:
-    """True when every line of `before` stands in `after`, in the same order, and no action of the plan (`steps`) is
-    taken once more than the plan asks.
+    """True when every line of `before` stands in `after`, in the same order, every added line is a harmless one
+    (_only_harmless), and no action of the plan (`steps`) is taken once more than the plan asks.
 
     One thing may change: a name nothing sets, where it stands; the rest of its line may not. The spaces between cells,
-    comments and blank lines do not count. The indent does: a line put into an IF may never run.
+    comments and blank lines do not count. The indent does.
     """
-    def lines(code: str) -> list[str]:
-        return [raw[:len(raw) - len(raw.lstrip())] + "    ".join(cells) for raw in code.splitlines() if (cells := _cells(raw))]
-
+    steps = steps or ()
     unset = {_base_name(name.lstrip("$@&{")) for name in unset_names(before)}
-    left = iter(lines(after))
-    for line in lines(before):
+    lines, old = _lines(after), set()
+    unset_rows = {name for name, value in _parse(before)[0].items() if value in ("", "${EMPTY}")}
+    left = iter(enumerate(lines))
+    for line in _lines(before):
         form = "".join(".+" if at % 2 and _base_name(part.lstrip("$@&{")) in unset else re.escape(part)
-                       for at, part in enumerate(_ANY_NAME_RE.split(line)))
-        if not any(re.fullmatch(form, other) for other in left):
+                       for at, part in enumerate(_ANY_NAME_RE.split(line.text)))
+        place = next((at for at, other in left if other.section == line.section and re.fullmatch(form, other.text)), None)
+        if place is None:
             return False
-    return not _repeats_an_action(before, after, steps or ())
+        old.add(place)
+    return _only_harmless(lines, old, before, steps, unset | unset_rows) and not _repeats_an_action(before, after, steps)

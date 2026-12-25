@@ -245,6 +245,12 @@ _TWO_TEXT_KEYWORDS = frozenset({
 # Calls that are whole with one value: a `#…` cell after it is a comment. In every other call it stays a value, because
 # a lost one can make a check pass on a broken page (`Split String    ${x}    #order`).
 _ONE_VALUE_KEYWORDS = re.compile(r"set variable|evaluate|get length|convert to .+")
+# Keywords that run another one: the place of its name.
+_NAME_OF_THE_KEYWORD_RUN = {
+    "run keyword": 0, "run keyword and return status": 0, "run keyword and ignore error": 0, "run keyword and return": 0,
+    "run keyword and continue on failure": 0, "run keyword and warn on failure": 0, "run keyword and expect error": 1,
+    "run keyword if": 1, "run keyword unless": 1, "if": 1, "wait until keyword succeeds": 2,
+}
 # The Browser assertion operators that compare with a text.
 _ASSERTION_OPERATORS = frozenset({
     "==", "equal", "equals", "should be", "!=", "inequal", "should not be", "*=", "contains", "not contains",
@@ -1986,6 +1992,11 @@ def _is_number(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and type(node.value) in (int, float)
 
 
+def _is_beyond_a_float(node: ast.expr) -> bool:
+    """A number from 2**53 on: there `float` makes one number of two neighbours, and a wrong page would pass."""
+    return _is_number(node) and abs(ast.literal_eval(node)) >= 2 ** 53
+
+
 def _texts_as_numbers(expression: str, texts: set[str]) -> str:
     """`$count != 0` with the page text read as a number first: as a text, "0" is not 0, and no text is ever 6.
 
@@ -1993,7 +2004,8 @@ def _texts_as_numbers(expression: str, texts: set[str]) -> str:
     check on a wrong page. What is not one clear number stops with an error that names it, as in the prompt's number line.
     Comparisons joined by `and`, `or` and `not` are taken one by one. Left alone: one inside a call, a list or a pair
     (`$x < 9,999` is a pair, and always true once it stops failing), and an `==` in an `or`: on a text it is only false,
-    and an error would hide the other half (`$x == 0 or $x == ''`).
+    and an error would hide the other half (`$x == 0 or $x == ''`). So is a number too long for `float`: as a text the check
+    fails on every page. Only a check that the two differ is taken there too, since as a text it could never fail.
     shortcut: two read values (`$after < $before`) stay a comparison of texts, since names in alphabetical order are a
     right check; the writer's prompt tells it to convert both. Upgrade when a plan says which values are numbers.
     """
@@ -2015,6 +2027,10 @@ def _texts_as_numbers(expression: str, texts: set[str]) -> str:
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             parts.append((node.operand, either, True))
         elif isinstance(node, ast.Compare):
+            differ = ast.Eq if negated else ast.NotEq
+            if (any(map(_is_beyond_a_float, (node.left, *node.comparators)))
+                    and not all(isinstance(op, differ) for op in node.ops)):
+                continue
             for op, *sides in zip(node.ops, [node.left, *node.comparators], node.comparators):
                 if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.NotEq)) or (
                         isinstance(op, ast.Eq) and (negated or not either)):
@@ -3367,6 +3383,8 @@ def _count_checks(suite: _Suite, locator: str | None) -> list[tuple[_Step, set[i
         for step, known in zip(test.steps, _follow(test, suite.variables)):
             args = [value if value is not None else cell for value, cell in zip(known, step.args)]
             on_it = any(_mentions_variable(cell, name) for cell in step.args for name in counted)
+            if not on_it:
+                counted.difference_update(step.assigns)  # filled again with something else
             if step.keyword in _COUNTERS:
                 if not on_it and (not args or not locator or _change_wait_key(args[0]) != _change_wait_key(locator)):
                     continue
@@ -3756,7 +3774,7 @@ _TEXT_TYPING = {**_TEXT_FROM_SECRET, "fill text": "Fill Text", "type text": "Typ
 
 
 def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list[str]]) -> str:
-    """`Fill Secret    LOC    $name` with a `$name` / `${name}` nothing sets -> `Fill Text    LOC    <the plan's text>`.
+    """`Fill Secret    LOC    $name` with a `$name` / `${name}` its own test never sets -> `Fill Text    LOC    <the plan's text>`.
 
     Browser stops at such a line ("Direct assignment of values ... as 'secret' is not allowed"), and types a `$name` in a
     `Fill Text` as it stands; `robot --dryrun` sees neither. The same for `Type Secret` / `Type Text`.
@@ -3773,7 +3791,7 @@ def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list
     suite = _parse_suite(robot_code) if wanted else None
     if suite is None:
         return robot_code
-    found: list[tuple[_Step, str, str]] = []
+    found: list[tuple[_Test, _Step, str, str]] = []
     probe = list(suite.lines)
     for test in suite.tests:
         if _is_templated(test):
@@ -3784,15 +3802,17 @@ def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list
                 continue
             name = _SCALAR_CELL_RE.fullmatch(step.args[1]) or _EXPRESSION_VAR_RE.fullmatch(step.args[1])
             if name and _field_key(args[0]) in wanted:
-                found.append((step, name.group(1), wanted[_field_key(args[0])]))
+                found.append((test, step, name.group(1), wanted[_field_key(args[0])]))
                 # a bare `$name` is a variable here, not a text
                 probe[step.line_no] = _rebuild(step, _TEXT_TYPING[step.keyword], replace_second_arg=f"${{{name.group(1)}}}")
     def base(name: str) -> str:  # `user.name` and `user['pw']` are one variable
         return _canon_variable(re.split(r"[.\[]", name, maxsplit=1)[0])
 
     unset = {base(shown.strip("$@&{}")) for shown in unset_names("\n".join(probe))} if found else set()
+    # a name another test sets is no value here: only this test's own names count
     rewrites = {step.line_no: _rebuild(step, _TEXT_TYPING[step.keyword], replace_second_arg=cell)
-                for step, name, cell in found if base(name) in unset}
+                for test, step, name, cell in found
+                if base(name) in unset and base(name) not in {base(own) for other in test.steps for own in other.assigns}}
     return _apply_rewrites(
         robot_code, suite, rewrites, tuple(_TEXT_TYPING.values()), "Planned text", "typing line(s) of a name nothing sets",
         "Fill/Type Text with the plan's text (signal: planned-text)")
@@ -3841,6 +3861,21 @@ def _takes_text(keyword: str, i: int, before: str) -> bool:
         i > 0 and keyword.startswith("get ") and before in _ASSERTION_OPERATORS)
 
 
+def _can_be_a_value(keyword: str, cells: list[str], i: int) -> bool:
+    """Whether the `#…` cell `i` of a call (`cells`: its arguments) can be one of its values, not its comment. True for any
+    call but one that runs another keyword: there that keyword must be known to take a value at that place."""
+    for n in range(i - 1, -1, -1):
+        if cells[n] in ("ELSE", "ELSE IF"):
+            return _can_be_a_value("run keyword" if cells[n] == "ELSE" else "run keyword if", cells[n + 1:], i - n - 1)
+    ran = False
+    while (at := _NAME_OF_THE_KEYWORD_RUN.get(keyword)) is not None:
+        if i <= at:
+            return False
+        ran, keyword, cells, i = True, _canon_keyword(cells[at]), cells[at + 1:], i - at - 1
+    return (not ran or i in _LOCATOR_KEYWORDS.get(keyword, ()) or _takes_text(keyword, i, cells[i - 1])
+            or (i == 0 and _ONE_VALUE_KEYWORDS.fullmatch(keyword) is not None))
+
+
 def _variable_uses(robot_code: str) -> tuple[set[str], set[str]]:
     """The variables read where a known keyword takes a locator, and the ones read as a text or in an expression.
     Any other place (a Log, a message, an unknown keyword) says nothing."""
@@ -3878,7 +3913,8 @@ def normalize_robot_code(robot_code: str) -> str:
       - Locator args of known keywords (per _LOCATOR_KEYWORDS): `#foo` / `.foo` get `css=`
       - Values of variable declarations (`${X}    #foo`, `${x}=    Set Variable    #foo`): see _stored_value
       - `#foo` in another call with an assignment (`${x}=    <unknown-kw>    #foo`): `\\#foo`, unless a value that
-        does not start with `#` stands before it in a call of _ONE_VALUE_KEYWORDS (then it is a comment)
+        does not start with `#` stands before it in a call of _ONE_VALUE_KEYWORDS, or it stands behind a keyword that
+        another one runs and that takes no value there (_can_be_a_value): then it is a comment
       - `#foo` where a keyword cannot do without a text (the text of `Fill Text`, a `Should …` check's two
         texts, the text after a getter's assertion operator): `\\#foo`
 
@@ -3944,6 +3980,10 @@ def normalize_robot_code(robot_code: str) -> str:
             elif not line.lstrip().startswith(("@", "&")) and _ONE_VALUE_KEYWORDS.fullmatch(keyword):
                 values = values[:next((n for n in range(1, len(values)) if parts[values[n]].startswith("#")
                                        and not parts[values[n - 1]].startswith("#")), None)]
+            elif not (row or keyword.startswith("#") or keyword == "set variable"):  # a list takes every value of it
+                cells = [parts[i] for i in args]
+                end = next((n for n, cell in enumerate(cells) if cell.startswith("#") and not _can_be_a_value(keyword, cells, n)), None)
+                values = values[:end]
             stored = row or keyword == "set variable" or keyword.startswith("#")
             new = {i: _stored_value(parts[i], name, locators, texts) if stored
                    else f"\\{parts[i]}" if _HASH_VALUE_RE.match(parts[i]) else parts[i] for i in values}

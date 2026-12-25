@@ -3879,6 +3879,25 @@ class TestTheRequestsAddressIsOpened:
             assert self._opened(request_text, _step("New Page", value=wrong)) == (address, [address])
         assert caplog.text.count("(signal: plan-address)") == 1
 
+    SPOILT = "https://x.test/search?q=https://x.test/a"
+
+    @pytest.mark.parametrize("words", [
+        "Go to", "go  to\n", "Open", "Open the page", "Open the login page", "Open website", "Open the URL:", "Visit", "Navigate to",
+        "Browse to", "Launch", "Load", "Please access", "On", "At", "With the link", "URL:", "", "1. ", "First, open up", "Going to ("])
+    def test_words_that_open_the_address(self, words):
+        assert self._opened(f"{words} https://x.test/a and click Solutions", _step("Go To", value=self.SPOILT))[1] == ["https://x.test/a"]
+
+    @pytest.mark.parametrize("request_text, value", [
+        ("Search for https://x.test/a on x.test", SPOILT),
+        ("On x.test search for 'https://x.test/a' and click Solutions", SPOILT),
+        ("Type https://x.test/a in the search box and click Solutions", SPOILT),
+        ("Open x.test, enter the URL https://x.test/a and click Solutions", SPOILT),
+        ("Check that Solutions opens https://x.test/a", SPOILT),
+        ("Open x.test, click on https://x.test/a and click Solutions", SPOILT),
+    ])
+    def test_an_address_the_request_only_names_leaves_the_plan(self, request_text, value):
+        assert self._opened(request_text, _step("Go To", value=value))[1] == [value]
+
     def test_only_the_first_opening_step_changes_and_its_words_follow(self):
         plan = [_step("New Browser", value="chromium"),
                 _step("New Page", value="https://x.test/aStep, wait_until=load", step_description="Open https://x.test/aStep"),

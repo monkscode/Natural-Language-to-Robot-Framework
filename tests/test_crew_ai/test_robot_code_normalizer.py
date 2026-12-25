@@ -206,6 +206,23 @@ def test_normalize_robot_code(label, source, expected):
     ("    ${w}=    Set Variable If    $x    abc    #5678", "    ${w}=    Set Variable If    $x    abc    \\#5678"),
     ("    ${s}=    Wait Until Keyword Succeeds    3x    1s    Get Text    id=a    !=    #1234",
      "    ${s}=    Wait Until Keyword Succeeds    3x    1s    Get Text    id=a    !=    \\#1234"),
+    ("    ${s}=    Strip String    ${x}    both    #x", "    ${s}=    Strip String    ${x}    both    \\#x"),
+    ("    ${ok}=    Run Keyword And Return Status    Click    #go", "    ${ok}=    Run Keyword And Return Status    Click    \\#go"),
+    ("    ${ok}=    Run Keyword And Return Status    Run Keyword If    $x    Should Be Equal    ${x}    #1    #why",
+     "    ${ok}=    Run Keyword And Return Status    Run Keyword If    $x    Should Be Equal    ${x}    \\#1    #why"),
+    ("    @{tags}=    Set Variable    a    #b", "    @{tags}=    Set Variable    a    \\#b"),
+    ("    ${x}=    Run Keyword If    $y    Set Variable    #1    ELSE IF    $z    Set Variable    #2    ELSE    Set Variable    #3    #why",
+     "    ${x}=    Run Keyword If    $y    Set Variable    \\#1    ELSE IF    $z    Set Variable    \\#2    ELSE    Set Variable    \\#3    #why"),
+    ("    ${x}=    IF    $y    Set Variable    #1    ELSE    Set Variable    a    #why",
+     "    ${x}=    IF    $y    Set Variable    \\#1    ELSE    Set Variable    a    #why"),
+    # a keyword that another one runs and that takes no value there: Robot reads a comment
+    *((line, line) for line in (
+        "    ${ok}=    Run Keyword And Return Status    No Operation    #123",
+        "    ${ok}=    Run Keyword And Return Status    #123",
+        "    ${ok}=    Run Keyword And Return Status    Should Be True    ${x}    #why",
+        "    ${ok}=    Run Keyword And Return Status    Should Contain    ${x}    a    #why",
+        "    ${s}=    Wait Until Keyword Succeeds    3x    1s    Click    id=a    #again",
+        )),
     # a text the keyword cannot do without
     ("    Should Contain    ${x}    #1234", "    Should Contain    ${x}    \\#1234"),
     ("    Should Be Equal    #1234    ${x}", "    Should Be Equal    \\#1234    ${x}"),

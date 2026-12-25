@@ -144,6 +144,27 @@ class TestACutAnswerNeverShips:
         assert code == extract_and_normalize_robot_code(SimpleNamespace(pydantic=None, json_dict=None, raw=_CODE))
 
 
+    @pytest.mark.parametrize("line", [
+        '    Should Contain    ${x}    {"code":', '    Should Contain    ${x}    { "code" : 5', '    Log    a\n    ...    {"code":',
+        '    Should Contain    ${x}    answer {"code":    ignore_case=True', '    # the page shows {"code":', '\tLog\t{"code":',
+    ])
+    @pytest.mark.parametrize("fence", ["{}", "Here is the test:\n```robotframework\n{}\n```"])
+    def test_a_json_text_in_a_whole_robot_file_opens_no_answer(self, line, fence):
+        code = _CODE.replace("    Close Browser", line + "\n    Close Browser")
+        ok, fixed = assembly_output_guardrail(MagicMock(raw=fence.replace("{}", code)))
+        assert ok is True and json.loads(fixed)["code"].startswith(code)
+
+    @pytest.mark.parametrize("between", ["", "Corrected:\n", "Here it is:  ", "    "])
+    def test_a_json_answer_cut_after_a_robot_draft_is_asked_again(self, between):
+        ok, _ = assembly_output_guardrail(MagicMock(raw=_CODE + "\n\n" + between + _JSON[:_JSON.index("placed")]))
+        assert ok is False
+
+    def test_a_cut_answer_whose_test_holds_a_json_text_is_asked_again(self):
+        cut = '{"code": "' + _CODE.replace("Order placed", '{"code":')
+        ok, _ = assembly_output_guardrail(MagicMock(raw=cut))
+        assert ok is False
+
+
 class TestStepsKeyExtraction:
     """_extract_json_by_key with 'steps' is still used by crew.py's plan
     extraction fallback (_extract_plan_steps) — keep it covered."""

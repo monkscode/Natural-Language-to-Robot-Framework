@@ -531,6 +531,14 @@ _GOES_ELSEWHERE_RE = re.compile(
     r"\b(?:open|go|goto|navigate|visit|browse|head|proceed|switch|return|back|load|access|move|jump|launch|pages?|sections?|path"
     r"|route|url|address|screen|tab|site|website)\b|(?<![\w/])/\w", re.IGNORECASE)
 
+# The words right before an address that the request opens: "go to", "open the page", "using url", "on", "URL:", or none.
+_OPENS_RE = re.compile(
+    r"(?:(?:^(?:\W*\d+)?(?:\W*(?:url|link|address|(?:web ?)?(?:page|site))\b)?)"
+    r"|(?:\b(?:go(?:ing)? ?to|open|visit|(?:navigate|browse|head) to|browse|launch|load|access)(?: up)?(?: the| this)?"
+    r"(?: (?:\w+ )?(?:url|link|address|(?:web ?)?(?:page|site)))?)"
+    r"|(?:\b(?:using|with)(?: the)? (?:url|link|address))|(?:\b(?<!click )on)|(?:\bat))\W*$", re.IGNORECASE)
+
+
 def _address_key(url: str) -> str:
     """An address as two spellings of it compare equal: no scheme, no `www.`, no `/index.html`, no slash at the end."""
     parts = urlsplit(url if "://" in url else f"//{url}")
@@ -545,7 +553,8 @@ def _open_the_requests_address(dict_steps: list[dict[str, Any]], user_query: str
     A planner once wrote `https://demo.example/tableproxy?url=https://demo.example/table` for "Go to
     https://demo.example/table": the test then opens a page nobody asked for, and may even pass there. Spoilt: the
     request's address stands in it a second time, or with letters glued to its path. Every other address stays: another
-    page or another site may be meant, and the user's own address may be the wrong one.
+    page or another site may be meant, and the user's own address may be the wrong one. So does one that holds the request's
+    address a second time when the request does not say that it opens it: "Search for https://x.test/a on x.test" types it.
     shortcut: `/products` for a request that says `/product`, and `/login?next=<the address>` for one that names no
     page, are taken back too; upgrade on a real case.
     """
@@ -563,7 +572,9 @@ def _open_the_requests_address(dict_steps: list[dict[str, Any]], user_query: str
         again = urlsplit(f"//{plans[0]}").netloc == host and key in plans[0][len(host):]
     except ValueError:  # an address urlsplit cannot read
         return
-    if key in plans or not (glued or again) or _GOES_ELSEWHERE_RE.search(user_query.split(address, 1)[1]):
+    before, after = user_query.split(address, 1)
+    if (key in plans or not (glued or again) or _GOES_ELSEWHERE_RE.search(after)
+            or not (glued or _OPENS_RE.search(" ".join(before.split())))):
         return
     index, url = opening[0]
     step = dict_steps[index]
@@ -793,10 +804,17 @@ _COUNT_EXPRESSION_RE = re.compile(
     r"[${\s]*(?:len\()?[$@&{\s]*[A-Za-z_]\w*[}\s]*\)?[}\s]*==\s*([1-9]\d{0,5})[}\s]*")
 
 
-def _count_check(steps: list[dict[str, Any]], index: int) -> tuple[int, int] | None:
-    """(the last step that holds the number, the number) when step `index` counts elements and the plan checks `== N`: in
-    the count step itself, in the `Should Be True` right after it, or in both. None for any other step, and in a loop or
-    under a condition."""
+# A compared name that says a number of things: `$count`, `$book_count`, `len($books)`, `$total`, `$n`; not `$product_price`.
+# shortcut: `$error_count` right after a count of books passes for theirs; upgrade on a real case.
+_COUNT_NAME_RE = re.compile(r"len\(|(?<!dis)(?<!ac)count|total|\$\{?n(?:um\w*)?\b", re.IGNORECASE)
+
+
+def _count_check(steps: list[dict[str, Any]], index: int) -> tuple[int, int, bool] | None:
+    """(the last step that holds the number, the number, is it plain that the number is this count's) when step `index`
+    counts elements and the plan checks `== N`: in the count step itself, in the `Should Be True` right after it, or in
+    both. Not plain: the `Should Be True` compares a name that says no number of things
+    (_COUNT_NAME_RE). None for any other step, and in a loop
+    or under a condition."""
     def plain(step: dict[str, Any]) -> bool:
         return not (_loop_type(step) or step.get("condition_type") or step.get("condition_value"))
 
@@ -808,8 +826,8 @@ def _count_check(steps: list[dict[str, Any]], index: int) -> tuple[int, int] | N
         expression = str(check.get("condition_expression") or check.get("value") or "").strip()
         after = _COUNT_EXPRESSION_RE.fullmatch(expression)
         if after and (not own or own[1] == after[1]):
-            return index + 1, int(after[1])
-    return (index, int(own[1])) if own else None
+            return index + 1, int(after[1]), _COUNT_NAME_RE.search(expression) is not None
+    return (index, int(own[1]), True) if own else None
 
 
 def _until_words(steps: list[dict[str, Any]], index: int) -> str | None:
@@ -1185,21 +1203,27 @@ def _page_counts(
 
     `steps` are the merged ones, before the assembler reads them: the number changes in the count step and its check
     (value, condition, step_description), as a whole number. browser-service counted at the element's own turn in the
-    plan, so a second count of it is changed only when nothing was done and no page opened in between.
+    plan, so a later count of it is changed only when nothing was done, no page opened and nothing was waited for since.
     Each entry: `said` (the request's number), `shows` (the page's), `sure`, the element's `description` and `locator`.
     """
     expected = {element["id"]: element["expects_count"] for element in elements if "expects_count" in element}
     counts: dict[str, dict[str, Any]] = {}
-    first: dict[str, int] = {}
     keywords = [_normalize_keyword(step.get("keyword")) for step in steps]
+
+    def may_differ_since(first: int, index: int) -> bool:
+        return any(not _is_quiet(k) or k in _NAVIGATION_KEYWORDS or k == "sleep" or k.startswith("wait ")
+                   for k in keywords[first + 1:index])
+
+    first: dict[str, int] = {}
     for index, element_id in step_element_ids.items():
+        first.setdefault(element_id, index)
         check, entry = _count_check(steps, index), locator_mapping.get(element_id) or {}
         said, shows = expected.get(element_id), entry.get("page_count")
         if (not check or check[1] != said or not _entry_found(entry) or type(shows) is not int or shows < 1 or shows == said
-                or any(not _is_quiet(k) or k in _NAVIGATION_KEYWORDS for k in keywords[first.setdefault(element_id, index):index])):
+                or may_differ_since(first[element_id], index)):
             continue
         # one element is what a wrong pick looks like: never a proven number
-        sure = entry.get("page_count_sure") is True and shows > 1
+        sure = entry.get("page_count_sure") is True and shows > 1 and check[2]
         counts.setdefault(element_id, {
             "said": said, "shows": shows, "sure": sure, "locator": entry["best_locator"],
             "description": (steps[index].get("element_description") or "").strip()})

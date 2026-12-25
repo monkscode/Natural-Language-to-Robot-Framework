@@ -156,13 +156,23 @@ def _extract_json_by_key(raw: str, required_key: str, log_prefix: str) -> Option
 
 
 # An answer that opens as JSON (also in a ``` fence), or a {"code": anywhere in it; and the end of its last string.
-_JSON_OPEN_RE = re.compile(r'\A\s*(?:```\w*\s*)?\{|\{\s*"code"\s*:')
+_JSON_OPEN_RE = re.compile(r'(?:\A\s*(?:```\w*\s*)?\{)|(?:\{\s*"code"\s*:)')
 _JSON_CLOSE_RE = re.compile(r'(?<!\\)"\s*\}[ \t]*(?:```|\r?\n|\Z)')
+_ROBOT_HEADER_RE = re.compile(r'^\*\*\*\s*(?:Settings|Variables|Test Cases|Keywords|Tasks)\s*\*\*\*', re.IGNORECASE | re.MULTILINE)
+
+
+def _is_robot_text(raw: str, opened: re.Match[str]) -> bool:
+    """True for a {"code": inside a line of a Robot file (`Should Contain    ${text}    {"code":`, or a comment): under a
+    section header, behind another cell or a #, and with no test in it."""
+    line = raw[raw.rfind("\n", 0, opened.start()) + 1:opened.start()]
+    return (_ROBOT_HEADER_RE.search(raw, 0, opened.start()) is not None
+            and re.search(r'(?:\S(?: {2}|\t))|(?:^\s*#)', line) is not None
+            and re.match(r'\s*"(?:\s|\\n)*\*\*\*', raw[opened.end():]) is None)
 
 
 def _is_cut_json(raw: str) -> bool:
     """True when the answer opens a JSON object and never closes it: the model stopped in the middle of the test."""
-    opened = list(_JSON_OPEN_RE.finditer(raw))
+    opened = [match for match in _JSON_OPEN_RE.finditer(raw) if not _is_robot_text(raw, match)]
     return bool(opened) and not _JSON_CLOSE_RE.search(raw, opened[-1].end())
 
 
