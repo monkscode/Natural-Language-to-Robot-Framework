@@ -52,7 +52,7 @@ kickoffs). Depends on: tasks.py models, tools.browser_use_tool (lazily).
 import logging
 import ntpath
 import re
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 import structlog
 
@@ -624,10 +624,11 @@ _NO_TEXT_RE = re.compile(r"label|value|text|index|visible|hidden|[a-z]+(?:_[a-z\
 # it and the text ("shows the uploaded file name 'a.txt'"), and those right behind the text.
 _SHOWS = (r"(?:(?:show|display|say|read|contain|include|equal)s|is(?: equal to)?"
           r"|should (?:show|display|say|read|contain|include|equal|be))")
-_IS_SHOWN = r"is (?:(?:currently|indeed|successfully) )?(?:shown|displayed|visible|selected)"
+_IS_SHOWN = r"(?:(?:currently|indeed|successfully) )?(?:shown|displayed|visible|selected)"
 _BEFORE_TEXT = r"(?:(?:the|an?|text|message|heading|element|item|file|name|uploaded|newly|created|with|containing):? )*"
 _AFTER_TEXT = r"(?: \(?(?:heading|text|message)\)?)*"
 _QUOTE = "[\"'`“”‘’„«»]?"
+_AND = r"(?:,? (?:and|with|for)|,) "  # between two texts of one sentence; the longer choice first (atomic below)
 # In front of the verb any words may stand but these: they turn the sentence round, or make the verb no claim of its own.
 _TURNS = (r"not|no|never|none|nothing|neither|nor|without|cannot|\w+n['’]t|or|but|except|that|which|who|whose|what|where|when"
           r"|while|if|unless|until|before|after|once|then")
@@ -656,29 +657,57 @@ def _keys_of(value: Any) -> list[str]:
     return keys if all(keys) else []
 
 
-def _says_it_shows(said: str, text: str) -> bool:
+def _says_it_shows(said: str, text: str, beside: Collection[str] = ()) -> bool:
     """Does the whole sentence ask for a check, or wait until, something `shows <text>`, or `<text> is shown`?
 
     An allowlist: "is greater than 100", "is removed", "100 or more" and every wording nobody thought of are a no.
+    With `beside` the sentence may name these texts too: "shows <text> with the file name <another>".
     shortcut: English only, a plan in another language sends no text; upgrade when such plans come.
     """
-    named = rf"{_BEFORE_TEXT}{_QUOTE}{re.escape(text)}{_QUOTE}{_AFTER_TEXT}"
+    named, are = rf"{_BEFORE_TEXT}{_QUOTE}{re.escape(text)}{_QUOTE}{_AFTER_TEXT}", "is"
+    if beside:
+        texts = "|".join(map(re.escape, sorted(beside, key=len, reverse=True)))
+        other = rf"{_BEFORE_TEXT}{_QUOTE}(?:{texts}){_QUOTE}{_AFTER_TEXT}"
+        # atomic: a text such as "message" can be read in several ways, and their product hung the server
+        named, are = rf"(?:both )?(?>{other}{_AND})*{named}(?>{_AND}{other})*", "(?:is|are)"
     return re.fullmatch(
         rf"{_ANY_WORDS}(?:{_VERIFY_Q.pattern}|\buntil\b)(?: that| if| whether)?"
         rf"(?:{_ANY_WORDS}\b{_SHOWS}:? {named}(?: (?:in|on|inside) {_TO_THE_END})?"
-        rf"|(?:{_ANY_WORDS} with)? {named} {_IS_SHOWN}(?: (?:in|on|inside|as|by) {_TO_THE_END})?)[.!]?",
+        rf"|(?:{_ANY_WORDS} with)? {named} {are} {_IS_SHOWN}(?: (?:in|on|inside|as|by) {_TO_THE_END})?)[.!]?",
         " ".join(said.split()), re.IGNORECASE) is not None
 
 
-def _expected_text(step: dict[str, Any]) -> str | None:
-    """The text a Get Text step wants its element to show; None when it names none this code is sure of: a stored
-    secret or a variable, a state word, a check that depends on a condition, or a sentence that does not say it."""
+def _checked_text(step: dict[str, Any]) -> str | None:
+    """The plain text a Get Text step names; None for a stored secret or a variable, a state word, and a check that
+    depends on a condition."""
     value = " ".join(str(step.get("value") or "").split())
     if (_normalize_keyword(step.get("keyword")) != "get text" or not value or _VARIABLE_RE.search(value)
-            or _NO_TEXT_RE.fullmatch(value) or not _says_it_shows(str(step.get("step_description") or ""), value)
+            or _NO_TEXT_RE.fullmatch(value)
             or step.get("condition_type") or step.get("condition_value") or step.get("condition_expression")):
         return None
     return value
+
+
+def _expected_text(step: dict[str, Any], beside: Collection[str] = ()) -> str | None:
+    """The text a Get Text step wants its element to show; None when it names none this code is sure of (_checked_text),
+    or in a sentence that does not say it. `beside`: _texts_beside."""
+    text, said = _checked_text(step), str(step.get("step_description") or "")
+    return text if text and (_says_it_shows(said, text) or beside and _says_it_shows(said, text, beside)) else None
+
+
+def _texts_beside(steps: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """{description: the texts its checks name}, only where each of its Get Text steps says that a text is shown when a
+    sentence may name several, and two of these texts differ. Everywhere else a sentence is read alone: a later "no longer
+    shows A" would get the element of B, and could never fail. A step in a loop is no clear check either."""
+    checks: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for step in steps:
+        if _normalize_keyword(step.get("keyword")) == "get text":
+            text = "" if _loop_type(step) else _checked_text(step) or ""
+            checks.setdefault(_element_name(step), []).append((text, step))
+    beside = {name: {text for text, _ in same} - {""} for name, same in checks.items()}
+    shown = {name: {(text and _expected_text(step, beside[name]) or "").casefold() for text, step in same}
+             for name, same in checks.items()}
+    return {name: texts for name, texts in beside.items() if "" not in shown[name] and len(shown[name]) > 1}
 
 
 _COUNT_KEYWORDS = frozenset({"get element count", "get elements"})
@@ -866,6 +895,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     loop_sources = {str(s.get("loop_source") or "").strip() for s in dict_steps if _is_for_step(s)} - {""}
     groups = {_element_name(step) for step in dict_steps if _is_group(step, loop_sources)}
     hover_apart = _hovered_and_read(dict_steps)
+    beside = _texts_beside(dict_steps)
     checked: dict[str, dict[str, dict[str, Any]]] = {}  # description -> text a check expects -> its element
     strongest: dict[str, int] = {}  # description -> the action its element ends with, by precedence
     for step in dict_steps:
@@ -912,7 +942,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
         until = _until_words(dict_steps, index)
 
         same = f"hover over {description}" if action == "hover" and description in hover_apart else description
-        text = None if description in groups else _expected_text(step)
+        text = None if description in groups else _expected_text(step, beside.get(description, ()))
         texts = checked.setdefault(description, {})
         element = texts.get((text or "").casefold()) or by_description.get(same)
         if (text and texts and text.casefold() not in texts and not following.behind

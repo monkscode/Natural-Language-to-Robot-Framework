@@ -24,6 +24,7 @@ No LLM, no network — the tool is injected as a plain callable.
 """
 
 import logging
+import time
 from unittest.mock import Mock, patch
 
 import pytest
@@ -1443,6 +1444,121 @@ class TestTwoChecksOfOneDescription:
         mapping = {"elem_1": _entry("id=empty"), "elem_2": _entry("id=add"), "elem_3": _entry("id=cart", changed_by_action="elem_2")}
         assert ids == {1: "elem_1", 2: "elem_2", 3: "elem_3"}
         assert change_waits_from(plan, ids, mapping) == [{"read_locator": "id=cart", "action_locator": "id=add"}]
+
+
+class TestTwoTextsInOneSentence:
+    """A check whose sentence names the text of another check of the same element beside its own (NLRF 2.0, 1b)."""
+
+    BOTH = _verify("File Uploaded!", said="Verify the page shows File Uploaded! with the file name Apache-2.0")
+    NAME = _verify("Apache-2.0", said="Verify the result shows the file name Apache-2.0")
+    TWO = [(AREA, "get_text", "File Uploaded!"), (AREA, "get_text", "Apache-2.0")]
+
+    def test_each_check_gets_an_element_with_its_own_text(self):
+        elements, ids = build_elements([OPEN, CLICK, self.BOTH, self.NAME])
+        assert [e.get("shows") for e in elements] == [None, "File Uploaded!", "Apache-2.0"]
+        assert ids == {1: "elem_1", 2: "elem_2", 3: "elem_3"}
+
+    @pytest.mark.parametrize("said", [
+        "Verify the page shows 'File Uploaded!' and 'Apache-2.0'", "Verify the page shows both File Uploaded! and Apache-2.0.",
+        "Verify the page displays the message “File Uploaded!”, and the file name “Apache-2.0” in the result area",
+        "Check that the area contains the text FILE UPLOADED! for the file apache-2.0",
+        "Verify the message File Uploaded! with the file name Apache-2.0 is displayed", "Verify File Uploaded! and Apache-2.0 are shown",
+    ])
+    def test_one_sentence_for_both_checks(self, said):
+        both = [_verify("File Uploaded!", said=said), _verify("Apache-2.0", said=said)]
+        assert _shown(*both) == self.TWO and _shown(*both[::-1]) == self.TWO[::-1]
+        # beside a sentence that names only its own text, in both orders
+        assert _shown(both[0], self.NAME) == self.TWO and _shown(self.NAME, both[0]) == self.TWO[::-1]
+
+    def test_three_texts_and_the_same_text_again(self):
+        said = "Verify the page shows Saved 2, Saved and 16 MB"
+        steps = [_verify(text, said=said) for text in ("Saved", "Saved 2", "16 MB", "saved")]
+        elements, ids = build_elements([OPEN, *steps])
+        assert [e.get("shows") for e in elements] == ["Saved", "Saved 2", "16 MB"]
+        assert ids == {1: "elem_1", 2: "elem_2", 3: "elem_3", 4: "elem_1"}
+
+    @pytest.mark.parametrize("one, two", [
+        ('Say "Hi"', "Don't panic"), ("Total (net): $5.00 [a+b]*", r"C:\new|x"), ("Not found", "No items"), ("50", "5"),
+        ("注文が完了しました", "Prüfung bestanden – 100 %"),
+    ])
+    def test_signs_and_turning_words_in_the_texts_themselves(self, one, two):
+        said = f"Verify the page shows '{one}' and '{two}'"
+        assert [shows for *_, shows in _shown(_verify(one, said=said), _verify(two, said=said))] == [one, two]
+
+    @pytest.mark.parametrize("said", [
+        # the other text must not be there, or this one must not
+        "Verify the page no longer shows File Uploaded! with the file name Apache-2.0",
+        "Verify the page does not show File Uploaded! and Apache-2.0", "Verify File Uploaded! with Apache-2.0 is not shown",
+        "Verify File Uploaded! and Apache-2.0 are removed", "Verify the page shows File Uploaded! and Apache-2.0 is gone",
+        "Verify the page shows File Uploaded! but no Apache-2.0", "Verify the page shows File Uploaded! instead of Apache-2.0",
+        "Verify the page shows File Uploaded! and hides Apache-2.0", "Verify the page shows File Uploaded! without Apache-2.0",
+        # another comparison, or part of a longer text
+        "Verify the page shows more than File Uploaded! and Apache-2.0", "Verify the page starts with File Uploaded! and Apache-2.0",
+        "Verify the page matches File Uploaded! with Apache-2.0", "Verify the page shows File Uploaded! and Apache-2.0.1",
+        # a text no check of this element names, and a sentence that is no English or asks for no check
+        "Verify the page shows File Uploaded! with the file name MIT", "Get the File Uploaded! text with Apache-2.0",
+        "Prüfe, dass die Seite File Uploaded! und Apache-2.0 anzeigt",
+    ])
+    def test_any_other_sentence_stays_with_one_element(self, said):
+        loose = _verify("File Uploaded!", said=said)
+        assert _shown(loose, self.NAME) == [(AREA, "get_text", "Apache-2.0")]
+        assert _shown(self.NAME, loose) == [(AREA, "get_text", "Apache-2.0")]
+
+    def test_a_negative_check_after_it_changes_nothing(self):
+        gone = _verify("Apache-2.0", said="Verify the page no longer contains Apache-2.0")
+        assert _shown(self.BOTH, gone) == [(AREA, "get_text", None)]
+
+    @pytest.mark.parametrize("last", [
+        _verify("File Uploaded!", said="Verify the page no longer shows File Uploaded!"),
+        _verify("5", said="Verify the page shows at least 5"), _verify("", said="Get the result message"),
+    ])
+    def test_an_unclear_check_of_the_same_element_keeps_one(self, last):
+        """With two elements it would get the one of Apache-2.0, where "no longer shows File Uploaded!" is always true."""
+        said = "Verify the page shows File Uploaded! and Apache-2.0"
+        both = [_verify("File Uploaded!", said=said), _verify("Apache-2.0", said=said)]
+        assert len(_shown(*both)) == 2
+        elements, ids = build_elements([OPEN, *both, CLICK, last])
+        assert ids[1] == ids[2] == ids[4] != ids[3] and len(elements) == 2
+
+    @pytest.mark.parametrize("texts", [("message", "name"), ("message", "name", "file"), ("1", "1 and 1")])
+    def test_a_sentence_of_filler_words_takes_no_time(self, texts):
+        """20 repeats took 10 seconds, with the whole server waiting."""
+        for joined in (" with ", " and ", ", "):
+            said = "Verify the page shows " + joined.join([texts[0]] * 40) + " zzz"
+            start = time.perf_counter()
+            assert _shown(*(_verify(text, said=said) for text in texts))
+            assert time.perf_counter() - start < 2
+
+    def test_one_text_is_read_as_before(self):
+        """The sentence names a second text, but no other check asks for it here."""
+        assert _shown(self.BOTH) == _shown(self.BOTH, self.BOTH) == [(AREA, "get_text", None)]
+        assert _shown(self.BOTH, {**self.NAME, "element_description": "file name"}) == [
+            (AREA, "get_text", None), ("file name", "get_text", "Apache-2.0")]
+
+    @pytest.mark.parametrize("steps, count", [
+        ([{**BOTH, "element_description": "table rows"}, {**NAME, "element_description": "table rows"}], 1),  # a group
+        ([BOTH, NAME, _step("Get Element Count", description=AREA, value="2")], 1),  # counted: a group too
+        ([_step("Select Options By", description=AREA, value="Red"), BOTH, NAME], 1),  # a dropdown
+        ([_step("Reload"), BOTH, NAME], 1),  # a step nobody did
+        ([{**BOTH, "loop_type": "REPEAT"}, NAME], 1), ([{**BOTH, "condition_type": "IF"}, NAME], 1),
+        ([{**BOTH, "condition_expression": "$n > 1"}, NAME], 1),
+        ([{**BOTH, "value": "{{USER}}"}, NAME], 1), ([{**BOTH, "value": "${name}"}, NAME], 1),
+    ])
+    def test_where_one_element_serves_both_checks(self, steps, count):
+        assert len(build_elements([OPEN, *steps])[0]) == count
+
+    def test_a_click_or_a_page_between_them(self):
+        elements, _ = build_elements([OPEN, self.BOTH, CLICK, self.NAME])
+        assert [e.get("shows") for e in elements] == ["File Uploaded!", None, "Apache-2.0"]
+        elements, _ = build_elements([OPEN, self.BOTH, _step("Go To", value="https://example.com/b"), self.NAME])
+        assert [(e["shows"], e.get("navigate_before")) for e in elements] == [
+            ("File Uploaded!", None), ("Apache-2.0", "https://example.com/b")]
+
+    def test_a_count_of_another_element_keeps_its_number(self):
+        rows = _step("Get Element Count", description="table rows", value="3")
+        elements, _ = build_elements([OPEN, self.BOTH, rows, self.NAME])
+        assert [(e.get("shows"), e.get("expects_count")) for e in elements] == [
+            ("File Uploaded!", None), (None, 3), ("Apache-2.0", None)]
 
 
 # ─── merge: stapling the full contract (port checklist #8) ───────────────────
