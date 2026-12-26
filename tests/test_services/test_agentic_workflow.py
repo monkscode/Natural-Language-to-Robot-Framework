@@ -70,6 +70,7 @@ def _make_run_crew_result(
     json_dict_code=None,
     raw_code=None,
     not_found=(),
+    page_counts=(),
 ):
     """Build the RunCrewResult returned by run_crew() — the single-task
     ASSEMBLER crew (Task 16). Delivered code comes from tasks[-1] (the
@@ -115,7 +116,7 @@ def _make_run_crew_result(
 
     return RunCrewResult(MagicMock(), crew, None, {}, llm_monitor,
                          stage_metrics, shared_llm, {"assembly_output": 1},
-                         not_found=not_found)
+                         not_found=not_found, page_counts=page_counts)
 
 
 def _run_workflow(query="login to github.com", provider="gemini", model="gemini-2.5-flash",
@@ -525,6 +526,43 @@ class TestWorkflowCompletionPaths:
                    for e in events)
         assert not any("Success!" in e.get("message", "") for e in events)
 
+    COUNTED = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n"
+               "    Get Element Count    css=.book    ==    55\n    Close Browser\n")
+    PAGE_COUNT = {"said": 20, "shows": 55, "sure": True, "description": "book items", "locator": "css=.book"}
+
+    def test_the_pages_number_reaches_the_test_and_the_event(self):
+        events = _run_workflow(crew_result=_make_run_crew_result(raw_code=self.COUNTED, page_counts=(self.PAGE_COUNT,)))
+        complete = next(e for e in events if e.get("status") == "complete")
+        assert ("    # Your request says 20, the page showed 55\n    Get Element Count    .book    ==    55\n"
+                in complete["robot_code"].replace("css=", ""))
+        assert complete["not_found_lines"] == [
+            "Delivered — we counted another number of elements than your request says",
+            "Your request says 20, the page shows 55 (“book items”). The test checks 55: please check which one is right.",
+            "You can still edit the code or run the test."]
+        assert complete["not_found_notice"].startswith("We counted another number of elements than your request says")
+        assert not any("Success!" in e.get("message", "") for e in events)
+
+    def test_the_comment_is_written_after_the_gates_repair(self):
+        """The repair LLM never sees it, and a repair that put the old number back is told as it is."""
+        seen = []
+
+        def repairing(workflow_id, code, *a, **k):
+            seen.append(code)
+            return {"code": code.replace("55", "20"), "dryrun_status": "passed", "repair_usage": {}}
+        events = _run_workflow(gate=repairing, crew_result=_make_run_crew_result(
+            raw_code=self.COUNTED, page_counts=(self.PAGE_COUNT,)))
+        complete = next(e for e in events if e.get("status") == "complete")
+        assert "Your request says" not in seen[0] + complete["robot_code"]
+        assert complete["not_found_lines"][1].endswith("The test still checks 20.")
+
+    def test_a_key_in_the_description_is_redacted(self):
+        key = "AIza" + "B" * 35
+        count = {**self.PAGE_COUNT, "description": f"rows of key={key}"}
+        events = _run_workflow(crew_result=_make_run_crew_result(raw_code=self.COUNTED, page_counts=(count,)))
+        complete = next(e for e in events if e.get("status") == "complete")
+        assert key not in " ".join(complete["not_found_lines"])
+        assert "The test checks 55" in complete["not_found_lines"][1]
+
     def test_failed_gate_and_not_found_both_reach_the_event(self):
         entries = ({"cause": "not_checked", "description": "search box"},)
 
@@ -809,6 +847,17 @@ class TestWorkflowCompletionPaths:
 
         mock_run_crew.assert_not_called()
         assert any(e.get("status") == "error" for e in events)
+
+    def test_openrouter_missing_api_key_yields_early_error(self):
+        """A gemini key does not stand in for the OpenRouter one."""
+        with patch("src.backend.services.workflow_service.run_crew") as mock_run_crew, \
+             patch.dict(os.environ, {"GEMINI_API_KEY": "test"}, clear=True):
+            from src.backend.services.workflow_service import run_agentic_workflow
+            events = list(run_agentic_workflow("query", "openrouter", "qwen/qwen3.8-flash"))
+
+        mock_run_crew.assert_not_called()
+        error = next(e for e in events if e.get("status") == "error")
+        assert error["message"] == "OPENROUTER_API_KEY not found."
 
     def test_hint_metadata_stored_in_cache_during_generation(self):
         """When run_crew returns hint_metadata, it is placed in _hint_metadata_cache.
@@ -1135,6 +1184,37 @@ class TestChangeWaitsReachTheGate:
         assert seen["code"] == self._normalized(crew_result)
         assert self.BEFORE not in seen["code"]
         assert seen["kwargs"]["change_waits"] == ()
+
+
+class TestThePlanReachesTheGate:
+    """The plan check runs in the gate of a generation; an eight-member result has no plan to check."""
+
+    STEPS = ({"keyword": "Click", "step_description": "Buy", "locator": "id=buy", "found": True},)
+
+    def test_the_steps_go_to_the_gate(self):
+        seen = []
+
+        def gate(workflow_id, code, *a, **k):
+            seen.append(k["plan_steps"])
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+
+        result = _make_run_crew_result()
+        _run_workflow(crew_result=result._replace(plan_steps=self.STEPS), gate=gate)
+        events = _run_workflow(crew_result=tuple(result)[:8], gate=gate)
+        assert seen == [self.STEPS, ()]
+        assert "error" not in _event_statuses(events)
+
+    def test_the_steps_go_to_the_cleanup_of_the_first_test_too(self):
+        seen = []
+
+        def gate(workflow_id, code, *a, **k):
+            seen.append(code)
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+
+        code = TestSecretFieldsReachTheGate.CODE.replace("Fill Text", "Fill Secret").replace("${password}\n", "$pw\n")
+        plan = ({"keyword": "Fill Text", "step_description": "Type it", "value": "letmein", "locator": "id=password", "found": True},)
+        _run_workflow(crew_result=_make_run_crew_result(raw_code=code)._replace(plan_steps=plan), gate=gate)
+        assert "    Fill Text    id=password    letmein\n" in seen[0]
 
 
 class TestOptionCellsReachTheGateAndAreChecked:

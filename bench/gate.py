@@ -4,9 +4,9 @@ Usage (repo root; reads bench/baselines, bench/runs and logs/ — no database, n
 
     python -m bench.gate <candidate.csv> [--rerun <r1.csv> --rerun <r2.csv> ...]
 
-It compares the candidate with the ONE baseline, bench/gate_inputs.BASELINE_CSV
-(2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2). It is also the
-TIMING reference; timing is not gated here. It prints one line per gate —
+It compares the candidate with the ONE baseline of its model, picked by the
+online_model of the candidate's .meta.json (bench/gate_inputs.BASELINE_CSVS). It is
+also the TIMING reference; timing is not gated here. It prints one line per gate —
 PINS/INPUTS, PASS RATE (after provider-miss re-runs), LOCATOR, FLAKE, SALVAGE, the
 four TOKENS families, HOLLOW — then the reported lines (VERIFIED, FRAGILE, NOT
 CHECKED, COST, 429 WINDOW) and a VERDICT. Exit code: 0 every gate passes; 1 any
@@ -45,11 +45,11 @@ from bench.gate_checks import (
 )
 from bench.gate_hollow import hollow_lines
 from bench.gate_inputs import (
-    BASELINE_CSV,
+    BASELINE_CSVS,
     PROVIDER_MISS,
-    TIMING_REFERENCE_CSV,
     GateLine,
     GateRefused,
+    baseline_for,
     build_slots,
     check_captures,
     check_pins,
@@ -84,10 +84,10 @@ def run_gate(candidate_csv: Path, rerun_csvs: list[Path] | None = None, *,
     None means the host's zone, which is the zone run_bench.py wrote started_at in.
     """
     rerun_csvs = list(rerun_csvs or [])
-    baseline_csv = baseline_csv or REPO_ROOT / BASELINE_CSV
     runs_dir = runs_dir or REPO_ROOT / "bench" / "runs"
     logs_dir = logs_dir or REPO_ROOT / "logs"
     try:
+        baseline_csv = baseline_csv or REPO_ROOT / baseline_for(candidate_csv)
         base_runs = load_runs(baseline_csv, runs_dir)
         cand_runs = load_runs(candidate_csv, runs_dir)
         check_pins(baseline_csv, candidate_csv)
@@ -143,8 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     # (e.g. "日本語") would crash with exit 1, which reads as "a gate failed".
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="Gate one bench CSV against the baseline "
-                                                 f"({BASELINE_CSV}).")
+    known = "; ".join(f"{model}: {csv}" for model, csv in BASELINE_CSVS.items())
+    parser = argparse.ArgumentParser(description=f"Gate one bench CSV against its model's baseline ({known}).")
     parser.add_argument("candidate", type=Path, help="the bench CSV to gate")
     parser.add_argument("--rerun", type=Path, action="append", default=[],
                         help="a provider-miss re-run CSV (repeatable, in the order run)")
@@ -153,16 +153,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rerun-dir", type=Path, default=None,
                         help="default: bench/private/gate-reruns/<candidate stem>")
     args = parser.parse_args(argv)
-    title = (f"bench gate — candidate {args.candidate}\n"
-             f"baseline {BASELINE_CSV} (timing reference {TIMING_REFERENCE_CSV}; timing is not gated)")
+    baseline = "none"
     # A crash is never a gate verdict: exit 1 would read as "a gate failed", so it exits 2.
     try:
+        baseline = baseline_for(args.candidate)
         lines = run_gate(args.candidate, args.rerun, runs_dir=args.runs_dir,
                          logs_dir=args.logs_dir, rerun_dir=args.rerun_dir)
+    except GateRefused as exc:
+        lines = [GateLine("REFUSED", "REFUSED", str(exc))]
     except Exception as exc:   # argparse's SystemExit and KeyboardInterrupt are not Exception
         traceback.print_exc()
         lines = [GateLine("REFUSED", "REFUSED", f"the gate crashed: {type(exc).__name__}: {exc} "
                                                 f"(traceback on stderr) — not a gate verdict")]
+    title = (f"bench gate — candidate {args.candidate}\n"
+             f"baseline {baseline} (also the timing reference; timing is not gated)")
     print(format_report(title, lines))
     return exit_code(lines)
 

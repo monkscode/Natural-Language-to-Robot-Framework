@@ -7,12 +7,15 @@ first-run mistake — rendered ~15 lines of google.rpc.ErrorInfo in the UI with 
 mention of which setting was wrong or where to fix it.
 """
 import json
+from types import SimpleNamespace
 
 import litellm
 import pytest
+from crewai.utilities.agent_utils import is_context_length_exceeded
 
 from src.backend.core.provider_errors import friendly_setup_error, friendly_provider_error
-from src.backend.crew_ai.provider_retry import RetryReport, attach_report
+from src.backend.crew_ai.provider_retry import RetryReport, attach_report, cut_answer_error
+from src.backend.crew_ai.tasks import assembly_output_guardrail
 
 # --- verbatim captures -------------------------------------------------------
 
@@ -138,6 +141,26 @@ class TestPassthrough:
         assert "AIzaSy" not in msg
 
 
+class TestACutAnswer:
+    """The length limit (cut_answer_error) and a JSON that never closes (the assembler's guardrail) read the same."""
+
+    @pytest.mark.parametrize("exc", [
+        cut_answer_error("vertex_ai/gemini-3.8-flash"),
+        Exception("Task failed guardrail validation after 1 retries. Last error: "
+                  + assembly_output_guardrail(SimpleNamespace(raw='{"code": "*** Settings ***'))[1]),
+    ], ids=["the length limit", "a JSON that never closes"])
+    @pytest.mark.parametrize("provider", ["vertex", "gemini", "local", "openrouter", None])
+    def test_one_plain_sentence_with_something_to_do(self, exc, provider):
+        msg = friendly_setup_error(exc, provider)
+        assert msg.startswith("The AI model stopped in the middle of its answer")
+        assert "Try again" in msg and "another model in src/backend/.env" in msg
+        assert "no content" not in msg and "empty" not in msg and "litellm" not in msg
+
+    def test_crewai_does_not_take_it_for_a_full_context_window(self):
+        # agent_executor.py summarises the conversation and asks again when is_context_length_exceeded says so.
+        assert not is_context_length_exceeded(cut_answer_error("vertex_ai/gemini-3.8-flash"))
+
+
 class TestGoogleAiStudioDailyQuota:
     def _429(self, quota_id):
         """A Google AI Studio 429 as litellm 1.75.3 wraps it (body shape: inspect_ai#5526)."""
@@ -248,6 +271,90 @@ class TestProviderDidNotAnswer:
                               model="llama3", llm_provider="ollama_chat")
         msg = friendly_provider_error(exc)
         assert msg.startswith("Your local model did not answer.")
+
+
+OPENROUTER = {"llm_provider": "openrouter", "model": "meta/muse-ember-1.1"}
+
+
+def _openrouter_error(status, text="Provider returned error"):
+    """The class LiteLLM 1.105.3 gives an OpenRouter answer of this status (read 2026-12-25 from a local fake server)."""
+    message = "OpenrouterException - " + json.dumps({"error": {"message": text, "code": status}, "user_id": "user_2abcDEF"})
+    if status == 401:
+        return litellm.AuthenticationError(message=message, **OPENROUTER)
+    if status == 404:
+        return litellm.NotFoundError(message=message, **OPENROUTER)
+    if status == 503:
+        return litellm.ServiceUnavailableError(message=message, **OPENROUTER)
+    return litellm.APIError(status_code=status, message=message, **OPENROUTER)
+
+
+class TestOpenRouterRefuses:
+    @pytest.mark.parametrize("status, start, names", [
+        (401, "OpenRouter rejected the API key (HTTP 401).", ["OPENROUTER_API_KEY"]),
+        (402, "OpenRouter refused this request (HTTP 402):", ["OPENROUTER_API_KEY", "credit", "limit"]),
+        (403, "OpenRouter refused this request (HTTP 403):", ["OPENROUTER_API_KEY", "limit", "this model", "check of the content"]),
+        (404, "OpenRouter has no host that can serve this request (HTTP 404).",
+         ["ONLINE_MODEL and OPENROUTER_MODEL,", "OPENROUTER_MODEL_SETTINGS"]),
+    ])
+    @pytest.mark.parametrize("text", [
+        "Provider returned error",
+        # A Google host's own words inside OpenRouter's answer: the status decides, never the text.
+        "API key not valid API_KEY_INVALID", "PERMISSION_DENIED googleapis", "quota exceeded, RESOURCE_EXHAUSTED",
+    ])
+    def test_a_refusal_says_what_to_check(self, status, start, names, text):
+        msg = friendly_setup_error(_openrouter_error(status, text), "openrouter")
+        assert msg.startswith(start)
+        assert ("not a fault in your test description" in msg) == (status != 403)  # a 403 can be about the content
+        assert "hoever runs this Mark 1" in msg and "restart with: docker compose up -d" in msg
+        assert all(name in msg for name in [*names, "src/backend/.env"])
+        assert "user_2abc" not in msg and "litellm" not in msg and "[REDACTED]" not in msg
+
+    @pytest.mark.parametrize("status", [401, 402, 403])
+    def test_the_free_way_out_is_named_and_nobody_is_told_to_buy(self, status):
+        msg = friendly_setup_error(_openrouter_error(status), "openrouter")
+        assert "MODEL_PROVIDER=gemini" in msg and "free Google AI Studio key" in msg and "GEMINI_API_KEY" in msg
+        assert not any(word in msg.lower() for word in ("buy", "add credit", "purchase", "top up"))
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 520])
+    @pytest.mark.parametrize("text", ["Provider returned error", "RESOURCE_EXHAUSTED"])
+    def test_a_server_error_is_the_provider_did_not_answer_sentence(self, status, text):
+        exc = _openrouter_error(status, text)
+        attach_report(exc, RetryReport("openrouter/meta/muse-ember-1.1", 5, 0, 5, (), 16.2, type(exc).__name__))
+        assert friendly_setup_error(exc, "openrouter") is None
+        msg = friendly_provider_error(exc)
+        assert msg.startswith("The model provider did not answer. openrouter/meta/muse-ember-1.1 ")
+        assert f"(HTTP {status}) after 5 tries over 16 s." in msg
+
+    def test_the_runs_provider_is_enough(self):
+        exc = litellm.APIError(status_code=402, message="no", llm_provider="", model="m")
+        assert friendly_setup_error(exc, "openrouter").startswith("OpenRouter refused this request")
+
+    def test_a_429_reads_as_before(self):
+        exc = litellm.RateLimitError(message="OpenrouterException - Provider returned error", **OPENROUTER)
+        assert friendly_setup_error(exc, "openrouter") == NEUTRAL_RATE_LIMITED
+
+    @pytest.mark.parametrize("exc", [
+        litellm.APIConnectionError(message="unmapped", **OPENROUTER),  # its status_code says 500
+        litellm.BadRequestError(message="OpenrouterException - foo/bar is not a valid model ID", **OPENROUTER),
+        litellm.BadRequestError(message="OpenrouterException - API key not valid", **OPENROUTER),   # a Google host's words
+        litellm.BadRequestError(message="OpenrouterException - RESOURCE_EXHAUSTED", **OPENROUTER),
+        litellm.APIError(status_code="server_error", message="a word where OpenRouter's code should be", **OPENROUTER),
+        RuntimeError("HTTP 402 in some text"),
+    ], ids=["connection", "400", "400 quoting a key error", "400 quoting a quota", "a word as the code", "not litellm's"])
+    def test_everything_else_keeps_its_own_text(self, exc):
+        assert friendly_setup_error(exc, "openrouter") is None
+        assert friendly_provider_error(exc) is None
+
+    def test_a_cut_answer_keeps_its_sentence(self):
+        msg = friendly_setup_error(cut_answer_error("openrouter/meta/muse-ember-1.1"), "openrouter")
+        assert msg.startswith("The AI model stopped in the middle of its answer")
+
+    @pytest.mark.parametrize("provider", ["vertex", "gemini", "local", None])
+    @pytest.mark.parametrize("status", [401, 402, 403, 404, 500, 502, 520])
+    def test_other_providers_errors_get_no_openrouter_sentence(self, provider, status):
+        exc = litellm.APIError(status_code=status, message="VertexAIException - x", llm_provider="vertex_ai", model="m")
+        assert friendly_setup_error(exc, provider) is None
+        assert friendly_provider_error(exc) is None
 
 
 VERTEX_RATE_LIMITED = (

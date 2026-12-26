@@ -195,3 +195,16 @@ class TestAttribution:
         self._attribute(CLEAN, pre=pre)
         mock_fire.assert_called_once()
         assert mock_fire.call_args.kwargs["case_b"] is False
+
+
+class TestPageCountNote:
+    def test_a_pass_on_the_pages_number_is_stored_not_learned(self, caplog):
+        """Whether 55 or 20 is right is the user's to say: neither may reach a later request's hints."""
+        fl = _loop()
+        noted = CLEAN.replace("    ${t}=", "    # Your request says 20, the page showed 55\n    ${t}=")
+        with caplog.at_level(logging.INFO):
+            _run(fl, noted)
+        fl.execution_memory.store.assert_called_once()
+        for learner in _learners(fl):
+            learner.assert_not_called()
+        assert any("PAGE_COUNT_NOTE" in r.getMessage() for r in caplog.records)

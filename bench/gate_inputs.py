@@ -1,8 +1,10 @@
 """Bench gate, part 1: what is compared — inputs, refusals, provider misses, re-runs, pass rate.
 
-The gate compares ONE candidate bench CSV against ONE baseline (BASELINE_CSV; the
-owner's rule, 2026-09-25). Before any number is computed it refuses (GateRefused,
-exit 2) when the comparison would be meaningless:
+The gate compares ONE candidate bench CSV against the ONE baseline of its model
+(BASELINE_CSVS; the owner's rule of 2026-09-25, per model since 2026-12-25). Before any
+number is computed it refuses (GateRefused, exit 2) when the comparison would be
+meaningless:
+- the candidate's model has no baseline (baseline_for);
 - a pin differs from the baseline's `.meta.json` (a model or provider change
   means a new baseline is needed; an optimization/dryrun change means the run was
   not a bench run), or the candidate has no `.meta.json`;
@@ -24,7 +26,8 @@ sentences, each a temporary cause) or whose message STARTS with a LiteLLM class
 in TEMPORARY_LITELLM_ERRORS ("An error occurred: litellm.<Class>" or
 "litellm.<Class>"); a class named later in the text does not count.
 Anything else — a 400, any other status, a setup
-error — stays a real failure.
+error, OpenRouter refusing the key, the credit or the model (401 / 402 / 403 / 404) — stays
+a real failure.
 
 Re-runs. run_bench.py has no subset flag, so for every query with a pending miss
 the gate WRITES a one-query `--queries` file and prints the command. Re-run CSVs
@@ -43,7 +46,7 @@ could not reach the gate; PENDING while provider misses await a re-run; else
 PASS or FAIL.
 
 Referenced by: bench/gate.py, bench/gate_checks.py, bench/gate_hollow.py.
-Depends on: bench/bench_lib.py (compare_pins, load_meta), csv, json, re, pathlib.
+Depends on: bench/bench_lib.py (compare_pins, load_meta), src/backend/core/pass_quality.py (page_count_notes), csv, json, re, pathlib.
 (Its tests also import src/backend/core/provider_errors.py to build the real
 sentences; this module does not — it must not import litellm.)
 """
@@ -56,9 +59,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bench.bench_lib import compare_pins, load_meta
+from src.backend.core.pass_quality import page_count_notes
 
-BASELINE_CSV = "bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv"
-TIMING_REFERENCE_CSV = "bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv"
+# online_model (the candidate's .meta.json) -> its one baseline, which is also its timing reference
+BASELINE_CSVS = {
+    "gemini-3.8-flash": "bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv",
+}
 PASS_RATE_GATE = 96.7
 
 REQUIRED_COLUMNS = ("query_id", "query", "repeat", "workflow_id", "started_at",
@@ -71,7 +77,7 @@ CAPTURE_FILES = ("test_runs.json", "llm_traces.json", "workflow_metrics.json")
 # per-provider tail cannot break the match; tests/test_bench/test_gate_inputs.py
 # builds each one with provider_errors itself, so a rewording fails a test.
 PROVIDER_MISS_PREFIXES = (
-    "The model provider did not answer.",                 # W5: timeout, 503 or 500 (cloud)
+    "The model provider did not answer.",                 # W5: timeout, 503 or 500 (cloud), any OpenRouter 5xx
     "Your local model did not answer.",                   # W5: timeout, 503 or 500 (Ollama)
     "The model provider rate-limited this request",       # 429: gemini and any other provider
     "Vertex AI is out of capacity",                       # 429: vertex (W5.1 Task 2b, ba1242d)
@@ -82,7 +88,9 @@ PROVIDER_MISS_PREFIXES = (
 # text does not count: "litellm.ContextWindowExceededError: litellm.BadRequestError: ..."
 # is a 400. LiteLLM 1.105.3 maps a Vertex/Gemini 429 to RateLimitError, 503 to
 # ServiceUnavailableError, 500 to InternalServerError, 408 and 504 to Timeout, 502 to
-# APIConnectionError and any other 5xx (520, ...) to APIError. Not temporary: 400 and 403
+# APIConnectionError and any other 5xx (520, ...) to APIError. An OpenRouter 402 / 403 is an APIError too,
+# but provider_errors.py gives it a sentence, so only a capture older than 2026-12-25, or an
+# error inside a 200 whose code is a word, can hold it raw. Not temporary: 400 and 403
 # to BadRequestError (a 403 whose text lacks "403": PermissionDeniedError), 401
 # AuthenticationError, 404 NotFoundError.
 # An unnamed 4xx (409/422/499) and a non-JSON 200 also become BadRequestError(status): the
@@ -165,6 +173,21 @@ def read_csv(path: Path) -> list[dict]:
     if not rows:
         raise GateRefused(f"{path} has no data rows")
     return rows
+
+
+def baseline_for(candidate_csv: Path) -> str:
+    """The baseline of the candidate's model, repo-relative; refuses a model that has none."""
+    known = f"known: {', '.join(BASELINE_CSVS)}"
+    if not Path(candidate_csv).is_file():
+        raise GateRefused(f"cannot read {candidate_csv}: no such file")
+    meta = load_meta(candidate_csv)
+    if meta is None:
+        raise GateRefused(f"{candidate_csv} has no .meta.json, so its model and its baseline are not known ({known})")
+    model = (meta.get("nlrf_pins") or {}).get("online_model")
+    if model not in BASELINE_CSVS:
+        raise GateRefused(f"{candidate_csv}: no baseline for the model {model!r} ({known}) — "
+                          f"a new baseline is needed, never a comparison")
+    return BASELINE_CSVS[model]
 
 
 def check_pins(baseline_csv: Path, other_csv: Path) -> None:
@@ -272,9 +295,22 @@ def is_provider_message(message: str) -> bool:
     return raw is not None and raw.group(1) in TEMPORARY_LITELLM_ERRORS
 
 
+def captured_code(run: Run) -> str:
+    """The run's captured test ('' when there is none)."""
+    try:
+        return (run.capture / "artifacts" / "test.robot").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def classify(run: Run) -> tuple[str, str]:
-    """(PASSED | PROVIDER_MISS | FAILED, reason) for one run."""
+    """(PASSED | PROVIDER_MISS | FAILED, reason) for one run. A test that passed on a number of elements taken from the
+    page did not do what its query asks: no pass."""
     if run.row.get("test_status") == PASSED:
+        notes = page_count_notes(captured_code(run))
+        if notes:
+            return FAILED, "the test checks the page's number, not the request's: " + ", ".join(
+                f"{shows} instead of {said}" for said, shows in notes)
         return PASSED, ""
     message = error_message(run)
     head = " ".join(message.split())[:140]

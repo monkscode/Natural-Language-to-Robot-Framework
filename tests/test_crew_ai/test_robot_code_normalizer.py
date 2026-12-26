@@ -19,9 +19,9 @@ from src.backend.crew_ai.robot_code_normalizer import (
     [
         # --- False positives that the old global-rewrite version corrupted ---
         (
-            "Fill Text: #release is the typed text, not a locator",
+            "Fill Text: #release is the typed text, not a locator and not a comment (Robot would drop it)",
             "    Fill Text    ${message_locator}    #release",
-            "    Fill Text    ${message_locator}    #release",
+            "    Fill Text    ${message_locator}    \\#release",
         ),
         (
             "[Tags] takes literal tag values",
@@ -87,19 +87,19 @@ from src.backend.crew_ai.robot_code_normalizer import (
         ),
         # --- Variable declarations ---
         (
-            "*** Variables *** bare id value",
-            "${SEARCH}    #searchBox",
-            "${SEARCH}    css=#searchBox",
+            "*** Variables *** bare id value, used as a locator",
+            "${SEARCH}    #searchBox\n    Fill Text    ${search}    milk",
+            "${SEARCH}    css=#searchBox\n    Fill Text    ${search}    milk",
         ),
         (
-            "*** Variables *** bare class value",
-            "${BTN}    .btn-submit",
-            "${BTN}    css=.btn-submit",
+            "*** Variables *** bare class value, used as a locator",
+            "${BTN}    .btn-submit\n    Click    ${BTN}",
+            "${BTN}    css=.btn-submit\n    Click    ${BTN}",
         ),
         (
             "${x}= Set Variable stores a bare locator value",
-            "    ${x}=    Set Variable    #foo",
-            "    ${x}=    Set Variable    css=#foo",
+            "    ${x}=    Set Variable    #foo\n    Click    ${x} >> css=a",
+            "    ${x}=    Set Variable    css=#foo\n    Click    ${x} >> css=a",
         ),
         # --- Canonicalization ---
         (
@@ -158,6 +158,82 @@ from src.backend.crew_ai.robot_code_normalizer import (
 )
 def test_normalize_robot_code(label, source, expected):
     assert normalize_robot_code(source) == expected, label
+
+
+@pytest.mark.parametrize("source, expected", [
+    # the name says it is a locator
+    ("${order_locator}    #order", "${order_locator}    css=#order"),
+    ("${ROW SELECTOR}    .row    # the row", "${ROW SELECTOR}    css=.row    # the row"),
+    ("@{menu_locators}    #a    .b", "@{menu_locators}    css=#a    css=.b"),
+    # a text, or not clear: `\#` is right as a text and as a locator
+    ("${want}    #1234", "${want}    \\#1234"),
+    ("${want}    #urgent    # the tag", "${want}    \\#urgent    # the tag"),
+    ("${order_locator}    #1234", "${order_locator}    \\#1234"),  # no CSS id starts with a digit
+    ("${x}    #a\n    Click    ${x}\n    Should Contain    ${text}    ${x}",
+     "${x}    \\#a\n    Click    ${x}\n    Should Contain    ${text}    ${x}"),
+    # a Log or a wrapped call does not make a locator a text: the secret link below reads `css=#pw`
+    ("${pw}    #pw\n    Fill Text    ${pw}    a\n    Log    ${pw}\n    Run Keyword And Return Status    Click    ${pw}",
+     "${pw}    css=#pw\n    Fill Text    ${pw}    a\n    Log    ${pw}\n    Run Keyword And Return Status    Click    ${pw}"),
+    ("${x}    #a\n    Click    ${x}\n    Get Text    id=a    ==    ${x}",
+     "${x}    \\#a\n    Click    ${x}\n    Get Text    id=a    ==    ${x}"),
+    ("${x}    #a\n    Should Be True    $x in $text", "${x}    \\#a\n    Should Be True    $x in $text"),
+    ("    ${want}=    Set Variable    #1234", "    ${want}=    Set Variable    \\#1234"),
+    ("@{tags}    #a    #b", "@{tags}    \\#a    \\#b"),
+    ("    ${on}=    Get Checkbox State    #agree", "    ${on}=    Get Checkbox State    \\#agree"),
+    # a text that starts with a dot
+    ("${job}    .NET developer\n    Fill Text    ${field}    ${job}", "${job}    .NET developer\n    Fill Text    ${field}    ${job}"),
+    ("${BTN}    .btn-submit", "${BTN}    .btn-submit"),  # Browser reads a plain `.btn` as CSS too
+    ("    ${on}=    Get Checkbox State    .agree", "    ${on}=    Get Checkbox State    .agree"),
+    # comments stay comments
+    ("${count}    5    #items", "${count}    5    #items"),
+    ("${name}    # not set yet", "${name}    # not set yet"),
+    ("    Click    ${b}    #the button", "    Click    ${b}    #the button"),
+    ("    Fill Text    id=q    milk    #typed", "    Fill Text    id=q    milk    #typed"),
+    ("    Should Contain    ${x}    a    #why", "    Should Contain    ${x}    a    #why"),
+    ("    ${n}=    Set Variable    5    ## five", "    ${n}=    Set Variable    5    ## five"),
+    ("    ${n}=    Set Variable    5    #five", "    ${n}=    Set Variable    5    #five"),
+    ("    ${n}=    Evaluate    2+3    #-- the sum", "    ${n}=    Evaluate    2+3    #-- the sum"),
+    ("    ${low}=    Convert To Lower Case    ${x}    #lower", "    ${low}=    Convert To Lower Case    ${x}    #lower"),
+    # where any number of values may stand it can be one of them, and a lost one is a check that never runs
+    ("@{wanted}    Total    #1234", "@{wanted}    Total    \\#1234"),
+    ("@{menu_locators}    .a    #b", "@{menu_locators}    css=.a    css=#b"),
+    ("    ${wanted}=    Create List    Total    #1234", "    ${wanted}=    Create List    Total    \\#1234"),
+    ("    ${want}=    Catenate    Order    #1234", "    ${want}=    Catenate    Order    \\#1234"),
+    ("    ${ok}=    Run Keyword And Return Status    Should Contain    ${x}    #tag",
+     "    ${ok}=    Run Keyword And Return Status    Should Contain    ${x}    \\#tag"),
+    ("    ${p}=    Split String    ${x}    #order", "    ${p}=    Split String    ${x}    \\#order"),
+    ("    ${y}=    Remove String    ${x}    #beta", "    ${y}=    Remove String    ${x}    \\#beta"),
+    ("    ${w}=    Set Variable If    $x    abc    #5678", "    ${w}=    Set Variable If    $x    abc    \\#5678"),
+    ("    ${s}=    Wait Until Keyword Succeeds    3x    1s    Get Text    id=a    !=    #1234",
+     "    ${s}=    Wait Until Keyword Succeeds    3x    1s    Get Text    id=a    !=    \\#1234"),
+    ("    ${s}=    Strip String    ${x}    both    #x", "    ${s}=    Strip String    ${x}    both    \\#x"),
+    ("    ${ok}=    Run Keyword And Return Status    Click    #go", "    ${ok}=    Run Keyword And Return Status    Click    \\#go"),
+    ("    ${ok}=    Run Keyword And Return Status    Run Keyword If    $x    Should Be Equal    ${x}    #1    #why",
+     "    ${ok}=    Run Keyword And Return Status    Run Keyword If    $x    Should Be Equal    ${x}    \\#1    #why"),
+    ("    @{tags}=    Set Variable    a    #b", "    @{tags}=    Set Variable    a    \\#b"),
+    ("    ${x}=    Run Keyword If    $y    Set Variable    #1    ELSE IF    $z    Set Variable    #2    ELSE    Set Variable    #3    #why",
+     "    ${x}=    Run Keyword If    $y    Set Variable    \\#1    ELSE IF    $z    Set Variable    \\#2    ELSE    Set Variable    \\#3    #why"),
+    ("    ${x}=    IF    $y    Set Variable    #1    ELSE    Set Variable    a    #why",
+     "    ${x}=    IF    $y    Set Variable    \\#1    ELSE    Set Variable    a    #why"),
+    # a keyword that another one runs and that takes no value there: Robot reads a comment
+    *((line, line) for line in (
+        "    ${ok}=    Run Keyword And Return Status    No Operation    #123",
+        "    ${ok}=    Run Keyword And Return Status    #123",
+        "    ${ok}=    Run Keyword And Return Status    Should Be True    ${x}    #why",
+        "    ${ok}=    Run Keyword And Return Status    Should Contain    ${x}    a    #why",
+        "    ${s}=    Wait Until Keyword Succeeds    3x    1s    Click    id=a    #again",
+        )),
+    # a text the keyword cannot do without
+    ("    Should Contain    ${x}    #1234", "    Should Contain    ${x}    \\#1234"),
+    ("    Should Be Equal    #1234    ${x}", "    Should Be Equal    \\#1234    ${x}"),
+    ("    Input Text    #q    #1 best", "    Input Text    css=#q    \\#1 best"),
+    ("    Get Text    #a    ==    #1234    # why", "    Get Text    css=#a    ==    \\#1234    # why"),
+    ("    ${u}=    Get Url    *=    #results", "    ${u}=    Get Url    *=    \\#results"),
+    ("    Get Title    contains    #1    #why", "    Get Title    contains    \\#1    #why"),
+])
+def test_a_value_that_starts_with_a_hash_or_a_dot(source, expected):
+    assert normalize_robot_code(source) == expected
+    assert normalize_robot_code(expected) == expected
 
 
 def test_fast_path_returns_input_when_no_selector_chars():

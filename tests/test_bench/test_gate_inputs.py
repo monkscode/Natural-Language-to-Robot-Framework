@@ -4,15 +4,18 @@ import csv
 import json
 import shutil
 from pathlib import Path
+from unittest.mock import patch
 
 import litellm
 import pytest
 
 from bench.gate_inputs import (
+    BASELINE_CSVS,
     FAILED,
     PASSED,
     PROVIDER_MISS,
     GateRefused,
+    baseline_for,
     build_slots,
     check_captures,
     check_pins,
@@ -25,6 +28,7 @@ from bench.gate_inputs import (
     write_rerun_files,
 )
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
+from src.backend.crew_ai.provider_retry import cut_answer_error
 from tests.test_bench.gate_fixtures import (
     PINS,
     PROVIDER_503,
@@ -77,6 +81,11 @@ def _per_day_quota() -> Exception:
                                   llm_provider="gemini", model="gemini-3.5-flash")
 
 
+def _openrouter(status: int) -> Exception:
+    return litellm.APIError(status_code=status, message='OpenrouterException - {"error": {"message": "no"}}',
+                            llm_provider="openrouter", model="meta/muse-ember-1.1")
+
+
 # Every sentence src/backend/core/provider_errors.py writes today, built by that module itself, so
 # a rewording there fails here instead of silently turning provider misses into real failures
 # (the first draft of this plan carried a Vertex prefix that PR #118's final wording no longer matched).
@@ -89,6 +98,8 @@ TEMPORARY_SENTENCES = {
         message="timed out", model="gemini-3.5-flash", llm_provider="vertex_ai")),
     "local timeout": lambda: friendly_provider_error(litellm.Timeout(
         message="timed out", model="llama3", llm_provider="ollama")),
+    "OpenRouter 500": lambda: friendly_provider_error(_openrouter(500)),
+    "OpenRouter 502": lambda: friendly_provider_error(_openrouter(502)),
 }
 SETUP_SENTENCES = {
     "AI Studio key": lambda: friendly_setup_error(Exception("API key not valid. Please pass a valid API key.")),
@@ -97,6 +108,11 @@ SETUP_SENTENCES = {
     "billing": lambda: friendly_setup_error(Exception("This API method requires billing to be enabled.")),
     "API disabled": lambda: friendly_setup_error(Exception('{"details": [{"reason": "SERVICE_DISABLED"}]}')),
     "IAM permission": lambda: friendly_setup_error(Exception("Permission 'aiplatform.endpoints.predict' denied")),
+    "cut answer": lambda: friendly_setup_error(cut_answer_error("vertex_ai/gemini-3.8-flash")),
+    "OpenRouter 401": lambda: friendly_setup_error(_openrouter(401)),
+    "OpenRouter 402": lambda: friendly_setup_error(_openrouter(402)),
+    "OpenRouter 403": lambda: friendly_setup_error(_openrouter(403)),
+    "OpenRouter 404": lambda: friendly_setup_error(_openrouter(404)),
 }
 
 
@@ -113,6 +129,29 @@ def gen_error(tmp_path: Path, message: str | None, qid: str = "q03", rep: int = 
     capture = write_capture(tmp_path / "bench" / "runs", wf, code=None, error_message=message,
                             status="error", tokens={}, traces=[])
     return r, capture
+
+
+class TestBaselineFor:
+    def test_the_models_own_baseline(self, tmp_path):
+        cand, _ = write_bench(tmp_path, "cand", meta=meta_with(online_model="meta/muse-x"))
+        with patch.dict(BASELINE_CSVS, {"meta/muse-x": "bench/baselines/muse.csv"}):
+            assert baseline_for(cand) == "bench/baselines/muse.csv"
+
+    @pytest.mark.parametrize("model", ["gemini-4-flash", None])
+    def test_a_model_without_one_is_refused_by_name(self, tmp_path, model):
+        cand, _ = write_bench(tmp_path, "cand", meta=meta_with(online_model=model))
+        with pytest.raises(GateRefused, match=f"no baseline for the model {model!r} .known: gemini-3.8-flash.") as err:
+            baseline_for(cand)
+        assert "a new baseline is needed" in str(err.value)
+
+    def test_no_sidecar_is_refused(self, tmp_path):
+        cand, _ = write_bench(tmp_path, "cand", meta=None)
+        with pytest.raises(GateRefused, match="has no .meta.json.*known: gemini-3.8-flash"):
+            baseline_for(cand)
+
+    def test_a_mistyped_path_says_so(self, tmp_path):
+        with pytest.raises(GateRefused, match="cannot read .*typo.csv"):
+            baseline_for(tmp_path / "typo.csv")
 
 
 class TestPins:

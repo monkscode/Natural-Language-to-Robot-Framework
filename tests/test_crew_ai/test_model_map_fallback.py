@@ -24,6 +24,10 @@ KEYS = (
     "vertex_ai/gemini-3.5-flash", "gemini/gemini-3.5-flash", "gemini-3.5-flash",
     "vertex_ai/gemini-3.8-flash", "gemini/gemini-3.8-flash", "gemini-3.8-flash",
 )
+OPENROUTER_KEYS = tuple(f"openrouter/{model}" for model in (
+    "deepseek/deepseek-v4.1-flash-1214", "qwen/qwen3.8-flash", "qwen/qwen4-35b-a3b",
+    "google/gemini-3.5-flash-lite", "meta/muse-ember-1.1", "anthropic/claude-haiku-5.5",
+))  # plan v3's arms; their prices are asserted in test_openrouter_provider.py
 UNMAPPED = "vertex_ai/foo-bar"  # litellm 1.105.3 leaves a non-gemini name unmapped
 
 
@@ -232,10 +236,14 @@ def test_after_a_wholesale_swap_forgetting_the_checks_puts_the_pin_back(fresh_ch
 def test_the_pin_file_holds_both_models_entries():
     doc = json.loads(fallback.PINNED_FILE.read_text(encoding="utf-8"))
     assert doc["pinned_on"] == "2026-10-01"
-    assert sorted(doc["entries"]) == sorted(KEYS)
+    assert sorted(doc["entries"]) == sorted(KEYS + OPENROUTER_KEYS)
     for key, entry in doc["entries"].items():
         assert entry["supports_response_schema"] is True
-        if key.endswith("gemini-3.8-flash"):
+        if key.startswith("openrouter/"):
+            assert entry["litellm_provider"] == "openrouter"
+            assert "read 2026-12-22" in entry["source"]
+            assert entry["supports_vision"] is True
+        elif key.endswith("gemini-3.8-flash"):
             assert entry["input_cost_per_token"] == 7.5e-07
             assert entry["output_cost_per_token"] == 3.75e-06
         else:

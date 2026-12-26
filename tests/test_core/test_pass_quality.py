@@ -16,6 +16,8 @@ import pytest
 
 import src.backend.core.pass_quality as pass_quality
 from src.backend.core.pass_quality import (
+    PAGE_COUNT_NOTE,
+    page_count_notes,
     EMPTY_TEST,
     FRAGILE_NUMERIC_ID,
     READ_LOCATOR_IS_THE_ANSWER,
@@ -1522,3 +1524,40 @@ class TestAMessageIsNoEvidence:
     def test_a_counted_assertion_with_a_message_is_still_a_check(self):
         code = books(GET_LENGTH + "    Should Be True    ${elements_count} == 20    msg=count\n")
         assert shapes(code, Q10) == set()
+
+
+class TestPageCountNote:
+    """The framework's comment names the page's number: a count asserted against it checks the request's number too."""
+
+    NOTE = "    # Your request says 20, the page showed 55\n"
+    CHECK = "    Should Be True    ${count} == 55\n"
+
+    def _code(self, note, check=CHECK):
+        return robot("${books_locator}    css=h3 a\n", GET_COUNT + note + check)
+
+    def test_the_number_the_comment_names_is_the_requests(self):
+        assert shapes(self._code(""), Q10) == {READ_NOT_PERFORMED}  # as before the comment existed
+        assert shapes(self._code(self.NOTE), Q10) == set()
+        assert pass_suggestions(self._code(self.NOTE), Q10) == []
+
+    @pytest.mark.parametrize("note, check", [
+        (NOTE.replace("20", "30"), CHECK),                              # a number the request does not name
+        (NOTE, CHECK.replace("55", "54")),                              # the test checks a third number
+        (NOTE, "    Log    ${count} == 55\n"),                          # no check at all
+        (NOTE.replace("Your", "The"), CHECK),                           # any other wording is a plain comment
+        (NOTE.replace("\n", " books\n"), CHECK),
+        ("    Log    x" + NOTE, CHECK),                                  # behind a step
+    ])
+    def test_nothing_else_counts(self, note, check):
+        assert READ_NOT_PERFORMED in shapes(self._code(note, check), Q10)
+
+    def test_a_pasted_test_is_judged_as_without_the_comment(self):
+        assert check_pass_quality(self._code(self.NOTE), None) == check_pass_quality(self._code(""), None)
+
+    def test_the_comment_still_lets_the_requests_own_number_count(self):
+        assert shapes(self._code(self.NOTE, self.CHECK.replace("55", "20")), Q10) == set()
+
+    def test_the_comment_is_read_back_and_its_text_is_the_constant(self):
+        code = self._code("  " + PAGE_COUNT_NOTE.format(said=20, shows=55) + "\r\n")
+        assert page_count_notes(code) == [(20, 55)]
+        assert page_count_notes("") == page_count_notes(None) == page_count_notes(self._code("")) == []

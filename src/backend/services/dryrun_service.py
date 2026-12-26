@@ -47,15 +47,20 @@ from src.backend.auth.secrets import secret_names_in_code
 from src.backend.core.config import settings
 from src.backend.core.workflow_metrics import calculate_crewai_cost
 from src.backend.crew_ai.robot_code_normalizer import (
+    drop_empty_names,
     ensure_browser_timeout,
     insert_change_waits,
     link_secret_fields,
     normalize_robot_code,
+    read_box_states,
     remove_change_waits,
     remove_row_click_guard,
     restore_secret_placeholders,
     warn_missing_option_locators,
+    rewrite_check_expressions,
     rewrite_empty_loop_checks,
+    rewrite_keyword_names,
+    rewrite_opening,
     rewrite_row_click_loops,
     rewrite_secret_fills,
     rewrite_select_text_reads,
@@ -64,7 +69,10 @@ from src.backend.crew_ai.robot_code_normalizer import (
     rewrite_typed_value_reads,
     rewrite_visibility_checks_to_wait,
     strip_redundant_css_prefix,
+    type_planned_texts,
 )
+from src.backend.crew_ai.element_identification import box_locators, typed_texts
+from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
 from src.backend.services.docker_service import (
@@ -94,24 +102,8 @@ _DRYRUN_SECRET_PLACEHOLDER = "nlrf-dryrun-placeholder"
 # Shared code extraction + normalization (main path AND repair path)
 # ---------------------------------------------------------------------------
 
-def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
-    """Extract robot code from a CrewAI task output and apply the full
-    normalization pipeline.
-
-    Refactored verbatim from the inline block that used to live in
-    workflow_service.run_agentic_workflow so both the main generation path and the
-    dryrun repair path normalize identically:
-      Strategy 1 — output.pydantic.code (AssemblyOutput)
-      Strategy 2 — output.json_dict['code']
-      Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
-      a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
-            Settings-block trim → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → link_secret_fields → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_secret_fills → ensure_browser_timeout.
-
-    `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
-    nothing, so the code comes out exactly as before.
-    """
+def _written_code(task_output) -> str:
+    """The code the model wrote: the first half of `extract_and_normalize_robot_code`, up to its first rewrite."""
     # Strategy 1: Pydantic output (output_pydantic=AssemblyOutput)
     if hasattr(task_output, 'pydantic') and task_output.pydantic:
         robot_code = task_output.pydantic.code
@@ -190,6 +182,14 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
         else:
             logger.error("❌ No Robot Framework sections found in output!")
 
+    # A Markdown fence that closes the file: Robot reads it, and any words after it, as more tests. Only when nothing
+    # after it can be test code (a cell separator, an indented or piped line, a section, a second block): cutting that
+    # would drop a check, and the test would pass.
+    if robot_code.startswith('***'):
+        code, *after = re.split(r'^[ \t]*```', robot_code, maxsplit=1, flags=re.MULTILINE)
+        if not (after and re.search(r'(?: {2}|\t)\S|\n(?: \S|\||\*\*\*|```)', after[0])):
+            robot_code = code
+
     # Step 2: Final cleanup - drop trailing empty lines
     lines = robot_code.split('\n')
     while lines and not lines[-1].strip():
@@ -198,12 +198,38 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
 
     # Step 3: Strip trailing JSON artifacts that may leak from LLM output
     json_trailing_patterns = [
+        '"""}',  # the code was written as a Python triple-quoted string
+        '"\n}',
         '"}',  # JSON closing brace with quote
     ]
     for pattern in json_trailing_patterns:
         if robot_code.endswith(pattern):
             robot_code = robot_code[:-len(pattern)].strip()
             logger.info(f"✅ Stripped trailing JSON artifact: {pattern}")
+
+    return robot_code
+
+
+def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=()) -> str:
+    """Extract robot code from a CrewAI task output and apply the full
+    normalization pipeline.
+
+    Refactored verbatim from the inline block that used to live in
+    workflow_service.run_agentic_workflow so both the main generation path and the
+    dryrun repair path normalize identically:
+      Strategy 1 — output.pydantic.code (AssemblyOutput)
+      Strategy 2 — output.json_dict['code']
+      Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
+      a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
+            Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → read_box_states → rewrite_select_text_reads →
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_secret_fills → ensure_browser_timeout.
+
+    `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
+    nothing, so the code comes out exactly as before.
+    `plan_steps` (`RunCrewResult.plan_steps`): the plan with its locators, for the rewrites that need it; () skips them.
+    """
+    robot_code = _written_code(task_output)
 
     # Rewrite `Get Element States … contains visible` to Wait For Elements State:
     # Get Element States waits only 250ms + a 1s assertion retry, the Browser
@@ -219,6 +245,9 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # Then a text check on a Get Text read becomes a whole-word, any-letter-case
     # Should Match Regexp — after the select rewrite, which must see the
     # select's Should Contain first.
+    # Then a check's expression or pattern that Robot hands Python as something else is repaired (before the
+    # rules below, which read expressions).
+    # Then a declared name without a value that a check reads loses its row, so the check fails instead of passing on nothing.
     # Then the empty-loop guard: a positive check inside a FOR over a Get Elements
     # list gets one Should Not Be Empty line. It runs after those so that, on generation,
     # the rewrites above see the code exactly as they did before it existed.
@@ -227,20 +256,30 @@ def extract_and_normalize_robot_code(task_output, secret_fields=()) -> str:
     # `$name` gets a `msg=` cell that shows the value it checked (Robot shows none for `$name`).
     # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
+    # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
     # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
     # (#131) and every other `{{NAME}}` becomes `%{NLRF_SECRET_NAME}`, after every rewrite
     # above has seen the placeholder form it reads.
-    # The very first: the field the plan typed a secret into is typed as that secret,
+    # The very first: SeleniumLibrary names become Browser's, so `Input Password` is a typing step for the next rule.
+    # Then the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
-    for name, rewrite in (("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
+    # Then a field typed from a name nothing sets gets the plan's own text, and a box the plan names is read as it stands now.
+    for name, rewrite in (("rewrite_keyword_names", rewrite_keyword_names),
+                          ("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
+                          ("type_planned_texts",
+                           lambda code: type_planned_texts(code, typed_texts(plan_steps), unset_names)),
+                          ("read_box_states", lambda code: read_box_states(code, box_locators(plan_steps))),
                           ("rewrite_select_text_reads", rewrite_select_text_reads),
                           ("rewrite_typed_value_reads", rewrite_typed_value_reads),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
+                          ("rewrite_check_expressions", rewrite_check_expressions),
+                          ("drop_empty_names", drop_empty_names),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
                           ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
+                          ("rewrite_opening", rewrite_opening),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:
             robot_code = rewrite(robot_code)
@@ -505,8 +544,10 @@ def _repair_usage_dict(repair_crew, model_name: str) -> dict:
 
 
 def repair_robot_code(run_id, robot_code, dryrun_errors, model_provider,
-                      model_name) -> tuple:
+                      model_name, missing=()) -> tuple:
     """Top-level Assembler repair mini-crew. Returns (task_output, usage_dict).
+
+    `missing`: what the plan asked for and the test lacks, in words for the model (`plan_check.PlanMiss.text`).
 
     Builds FRESH RobotAgents + RobotTasks (never reuses the main-crew instances —
     §2.4). The single assembler agent has allow_delegation=False; the crew has NO
@@ -542,7 +583,7 @@ def repair_robot_code(run_id, robot_code, dryrun_errors, model_provider,
     # Bound the repair agent's internal iterations. Also keeps MAX_AGENT_ITERATIONS
     # a live consumer now that the validator agent (its previous consumer) is gone.
     assembler.max_iter = settings.MAX_AGENT_ITERATIONS
-    fix_task = tasks.repair_code_task(assembler, robot_code, dryrun_errors)
+    fix_task = tasks.repair_code_task(assembler, robot_code, dryrun_errors, missing)
 
     repair_crew = Crew(
         agents=[assembler],
@@ -603,8 +644,15 @@ def _push_progress(progress_queue, message: str, progress: int | None = None) ->
 
 
 def validate_and_repair(run_id, robot_code, model_provider, model_name, progress_queue,
-                        change_waits=None, secret_fields=(), option_cells=()) -> dict:
+                        change_waits=None, secret_fields=(), option_cells=(), plan_steps=()) -> dict:
     """Soft dryrun gate + bounded Assembler repair loop (generation path only).
+
+    `plan_steps` (`RunCrewResult.plan_steps`): the steps the test was written from. What they ask for and the test
+    lacks (`plan_check.plan_misses`) goes to ONE repair, together with the dryrun's errors if there are any, and inside
+    the same MAX_DRYRUN_FIXES budget: the most model calls a generation can cost stay what they were. A test that passed
+    the dryrun is only replaced by one that passes too, lacks less, still holds its every line and takes no action of the
+    plan once more than the plan does (`plan_check.only_adds`).
+    What is still missing at the end is delivered, with one WARNING.
 
     `option_cells` (`RunCrewResult.option_cells`, Task 6): every repaired test is checked for them
     right after `insert_change_waits`; a lost one logs a WARNING and the code is never changed.
@@ -641,7 +689,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
       2. Ensure the test-runner image via the runner-exec hop. Any failure →
          unverified, code unchanged (learn-6 graceful degrade).
       3. Up to MAX_DRYRUN_FIXES+1 dryruns with a repair between each:
-           - pass → passed.
+           - pass → passed, unless the plan check still has its one repair to ask for.
            - fail with attempts left → conservative repair (fault-isolated; §8.3),
              stop early if repair errors / empties / makes no change (§8.6).
            - any dryrun infra failure → unverified (graceful degrade).
@@ -658,9 +706,22 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     guardrail_attempts: dict = {}
     repair_duration_s = 0.0
 
+    def _misses_of(text) -> list:
+        """What the plan asked for and `text` lacks, read without the framework's own change-wait lines."""
+        return plan_misses(remove_change_waits(text) if change_waits else text, plan_steps)
+
+    def _handed(text) -> str:
+        """`text` as the repair LLM gets it: WITHOUT the two change-wait lines (it would edit, copy or "fix" them; only
+        when marks exist: no marks, no pair of ours) and the three row-click guard lines (#222). Typed secrets are
+        `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere (check lines, Variables rows, locators) it sees as is.
+        Only names, never values (#131). `insert_change_waits` and the chain put all of it back on the repaired test."""
+        return restore_secret_placeholders(remove_row_click_guard(remove_change_waits(text) if change_waits else text))
+
     def _result(**fields) -> dict:
         """Every exit carries the counters — the four outcomes are equally
         interesting and a missing key would read as zero downstream."""
+        if misses := _misses_of(fields["code"]):
+            logger.warning("🔬 Plan check: run_id=%s delivered with %s (signal: plan-check-unresolved)", run_id, summary(misses))
         return {"repair_usage": repair_usage,
                 "guardrail_attempts": guardrail_attempts,
                 "repair_duration_s": round(repair_duration_s, 3),
@@ -695,6 +756,8 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     code = robot_code
     last_result = None
     provider_hint = None
+    good = None    # (code, number of plan misses) of a test that passed the dryrun but lacks something the plan asked for
+    asked = False  # the plan's misses go to one repair only
     try:
         for attempt in range(settings.MAX_DRYRUN_FIXES + 1):
             # Advance the bar to 88 on the first verify only; re-verifies after a
@@ -703,36 +766,37 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                            88 if attempt == 0 else None)
             counters["dryrun_attempts"] += 1
             last_result = runner_exec_client.dryrun(run_id, code)
+            misses = _misses_of(code)
 
             if last_result["passed"]:
                 logger.info("🔬 DRYRUN: passed for run_id=%s (attempt %d)", run_id, attempt)
-                return _result(code=code, dryrun_status="passed")
+                if good is not None and len(misses) >= good[1]:
+                    break  # the repair added nothing: the test that passed before it is delivered
+                if not misses or asked or attempt == settings.MAX_DRYRUN_FIXES:
+                    return _result(code=code, dryrun_status="passed")
+                good = (code, len(misses))
 
-            # Failed — repair only if attempts remain.
+            # Failed, or something is missing — repair only if attempts remain.
             if attempt < settings.MAX_DRYRUN_FIXES:
+                missing = {} if asked or not misses else {"missing": [miss.text for miss in misses]}
+                if missing:
+                    asked = True
+                    logger.info("🔬 Plan check: run_id=%s lacks %s — one repair is asked for it (signal: plan-check-repair)",
+                                run_id, summary(misses))
                 _push_progress(progress_queue, "🔧 Fixing test code...", 92)
                 counters["dryrun_repairs"] += 1
                 _repair_t0 = time.monotonic()
                 try:
-                    # The repair LLM is handed the test WITHOUT the two change-wait
-                    # lines (it would edit, copy or "fix" them); the pair goes back
-                    # below. Only when marks exist: no marks, no pair of ours. The three row-click guard
-                    # lines go always; the chain in extract_and_normalize_robot_code puts them back (#222).
-                    # Typed secrets reach it as `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere
-                    # (check lines, Variables rows, locators) it sees as is. Only names, never values (#131);
-                    # the rewrite in extract_and_normalize_robot_code puts the typing form back.
                     task_output, attempt_usage, attempt_guardrails = repair_robot_code(
-                        run_id,
-                        restore_secret_placeholders(
-                            remove_row_click_guard(remove_change_waits(code) if change_waits else code)),
-                        last_result["errors"], model_provider, model_name,
+                        run_id, _handed(code),
+                        "" if last_result["passed"] else last_result["errors"], model_provider, model_name, **missing,
                     )
                     # Count the repair cost as soon as it is known, before
                     # extraction, so it is not lost if extraction later fails.
                     _accumulate_usage(repair_usage, attempt_usage)
                     for _name, _count in (attempt_guardrails or {}).items():
                         guardrail_attempts[_name] = guardrail_attempts.get(_name, 0) + _count
-                    new_code = extract_and_normalize_robot_code(task_output, secret_fields)
+                    new_code = extract_and_normalize_robot_code(task_output, secret_fields, plan_steps)
                     new_code = insert_change_waits(new_code, change_waits)
                     warn_missing_option_locators(new_code, option_cells)
                 except Exception as e:
@@ -758,15 +822,26 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     # cannot help; save a container spawn + an LLM call.
                     logger.info("🔬 DRYRUN: repair made no change — stopping early (§8.6)")
                     break
+                # The finished test is asked first (there the chain has mended what the model copied wrongly), then the
+                # model's own answer: a check it adds can make the chain change a line above (a select's `Get Text`).
+                if good is not None and not (only_adds(_handed(good[0]), _handed(new_code), plan_steps)
+                                             or only_adds(_handed(good[0]), _written_code(task_output), plan_steps)):
+                    logger.info("🔬 Plan check: run_id=%s the repair changed more than what was missing — the test that passed "
+                                "before it is delivered (signal: plan-check-repair-refused)", run_id)
+                    break
                 code = new_code
     except Exception as e:
         # dryrun hop failure mid-loop (executor unreachable, no output.xml,
         # timeout, unreadable XML) → graceful degrade.
         logger.warning(
-            "🔬 DRYRUN: dryrun execution error — delivering unverified (non-blocking): %s",
-            e, exc_info=True,
+            "🔬 DRYRUN: dryrun execution error — delivering %s (non-blocking): %s",
+            "unverified" if good is None else "the test that passed before the plan repair", e, exc_info=True,
         )
-        return _result(code=code, dryrun_status="unverified", message=str(e))
+        if good is None:
+            return _result(code=code, dryrun_status="unverified", message=str(e))
+
+    if good is not None:
+        return _result(code=good[0], dryrun_status="passed")
 
     # Loop exhausted (or broke early) without a pass → failed, but STILL delivered.
     return _result(code=code, dryrun_status="failed",

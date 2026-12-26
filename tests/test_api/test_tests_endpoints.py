@@ -1496,6 +1496,20 @@ def test_versions_refuse_a_secret_when_the_key_is_unset(client):
     assert calls == []
 
 
+def test_versions_refuse_openrouter_without_its_key(client):
+    """The same key check POST /generate-test makes (plan s1221-1)."""
+    from unittest.mock import patch
+    from src.backend.api import tests_endpoints as te
+    tok, _claims, test_id = _seeded_test_for(client)
+    with _generation_captured() as calls, \
+         patch.object(te.settings, "MODEL_PROVIDER", "openrouter"), \
+         patch.object(te.settings, "OPENROUTER_API_KEY", None):
+        r = _regenerate(client, tok, test_id, "search boots")
+    assert r.status_code == 500, r.text
+    assert r.json()["detail"] == "OPENROUTER_API_KEY environment variable is not set."
+    assert calls == []
+
+
 def test_new_test_mode_refuses_a_secret_without_a_signed_in_user(client):
     _tok, _claims, test_id = _seeded_test_for(client)
     with _generation_captured() as calls:

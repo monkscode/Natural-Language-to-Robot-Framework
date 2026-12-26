@@ -7,11 +7,18 @@ Replaces the element-identifier LLM agent. The pipeline is now:
 
 Every job the old agent did is a mechanical rule, ported here as code:
   - which steps need locators: keyword whitelist (step_needs_locator)
-  - the target URL: the Open Browser / New Page step's value (extract_plan_url)
+  - the target URL: the Open Browser / New Page step's value (extract_plan_url); one that is
+    the request's own address spoilt is put right (_open_the_requests_address)
   - element descriptions: element_description VERBATIM, with the single
     FORM_ELEMENT_HANDLING exception (rewrite_form_description)
   - keyword→action mapping (action_for_keyword)
-  - dedup by identical element_description (build_elements)
+  - a key press that names no element goes to the field the step before it typed into (_name_the_pressed_element)
+  - dedup by identical element_description (build_elements); two checks of one description with different texts stay apart
+  - `then`: the steps right after an element that browser-service does not perform, in words (_Following)
+  - `shows`: the text a check expects its element to show (_expected_text)
+  - `expects_count`: how many elements a check expects (_count_check); when browser-service proved that the page holds
+    another number, that one goes into the merged steps (_page_counts), never into the elements sent
+  - the `group` mark: may an element's locator match several elements (_is_group)
   - user_query: the user's original query, verbatim (identify_elements)
   - merge: staple the FULL locator_mapping contract onto each step
     (merge_locators) — locator, element_type, dropdown/datepicker framework,
@@ -44,11 +51,14 @@ kickoffs). Depends on: tasks.py models, tools.browser_use_tool (lazily).
 """
 
 import logging
+import ntpath
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Collection, Sequence
+from urllib.parse import urlsplit
 
 import structlog
 
+from src.backend.core.pass_quality import _VERIFY_Q
 from src.backend.core.secret_scrub import mask_values
 
 from .tasks import IdentifiedElement, PlannedStep
@@ -82,8 +92,10 @@ _ACTION_EXACT: dict[str, str] = {
     "fill secret": "input", "input password": "input",
     # clicking
     "click": "click", "click element": "click", "click button": "click",
-    "click link": "click", "check checkbox": "click", "uncheck checkbox": "click",
-    "select checkbox": "click", "unselect checkbox": "click",
+    "click link": "click",
+    # a box: browser-service reads its state and clicks only when it differs (a click would untick a ticked box)
+    "check checkbox": "check", "uncheck checkbox": "uncheck",
+    "select checkbox": "check", "unselect checkbox": "uncheck",
     # keyboard on an element — reuses the sibling element when one exists
     # (dedup); standalone it only needs the element focused, so click.
     "press keys": "click", "press key": "click",
@@ -98,9 +110,11 @@ _ACTION_EXACT: dict[str, str] = {
     "select options by value": "select", "select options by label": "select",
     "select from list": "select", "select from list by label": "select",
     "select from list by value": "select", "select from list by index": "select",
-    # locate-only: never click/type a file input in the exploration session
-    # (a click opens the browser's NATIVE dialog and hangs).
-    "upload file by selector": "get_text",
+    # a file: browser-service puts a placeholder with the file's name into the field; never click/type a file
+    # input in the exploration session (a click opens the browser's NATIVE dialog and hangs).
+    "upload file by selector": "upload", "choose file": "upload", "set input files": "upload",
+    # the mouse is moved there, so what it opens (a submenu, a tooltip) can be found
+    "hover": "hover",
 }
 
 # Family fallbacks for planner phrasing drift ("Wait Until Element Is
@@ -109,17 +123,19 @@ _ACTION_EXACT: dict[str, str] = {
 # members exist (Get Length, Get Time).
 _ACTION_PREFIXES: tuple[tuple[str, str], ...] = (
     ("input", "input"), ("fill", "input"), ("type", "input"),
+    # "Check Element ... visible" may name anything: only the exact names above demand a box
     ("click", "click"), ("check ", "click"), ("uncheck", "click"),
     ("press", "click"),
     ("select", "select"),
     ("get ", "get_text"), ("wait ", "get_text"),
-    ("hover", "get_text"), ("upload", "get_text"),
+    ("hover", "get_text"), ("upload file", "upload"), ("upload", "get_text"),
 )
 
-# get_text keywords that find an element without reading a value from it
-# (#162). Their element is flagged `locate_only`, so browser-service's "a read
-# locator must not hold the value" rule may keep a locator that names the
-# step's text when it lands on the element the agent pointed at. An exact
+# Keywords that find an element without reading a value from it (#162). Their
+# element is flagged `locate_only`, so browser-service's "a read locator must
+# not hold the value" rule may keep a locator that names the step's text when
+# it lands on the element the agent pointed at. A hover and an upload keep the
+# flag beside their own action: they still read nothing. An exact
 # allowlist, no prefixes: everything else mapped to get_text — Get Attribute,
 # Get Classes, a wait that checks text (Wait Until Element Contains, Wait For
 # Condition), "Hover And Get Text", unknown keywords — stays a read, the
@@ -127,20 +143,36 @@ _ACTION_PREFIXES: tuple[tuple[str, str], ...] = (
 _LOCATE_ONLY_KEYWORDS = frozenset({
     "wait for elements state", "wait until element is visible",
     "wait until element is not visible", "wait until element is enabled",
-    "hover", "get element count", "upload file by selector", "upload file",
+    "hover", "get element count",
+    "upload file by selector", "upload file", "choose file", "set input files",
     # A state check returns only state flags (visible, enabled, checked), never
     # text; the visibility rewrite usually makes it a wait in the final test.
     "get element states",
 })
 
+# The `group` mark: may this element's locator match several elements? browser-service ships several matches only for
+# a group; without the mark (or the browser AI's own is_collection=true) its search goes on. It only ALLOWS many.
+_GROUP_KEYWORDS = frozenset({"get elements", "get element count", "get texts"})
+# The head words of a description end at the first of these: "book titles in the grid" -> "book titles". No "and": it
+# stands inside names ("Terms and Conditions heading").
+_HEAD_END_RE = re.compile(
+    r"(?<![\w-])(?:in|of|on|containing|with|for|from|inside|within|under|at|by|that|which|after|below|above|next|near|to"
+    r"|showing|displayed|where|matching)(?![\w-])|[(,:;'\"]", re.IGNORECASE)
+# One of many ("last row", "2nd items"), or a text that starts with a number ("3 items").
+_ONE_OF_MANY_RE = re.compile(
+    r"(?:the )?(?:first|last|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|single|\d+(?:st|nd|rd|th)?)\b")
+# shortcut: English plurals only ("status", "address", "analysis" are none); elsewhere browser-service's reply
+# "it matches 5" asks the browser AI, upgrade when plans come in another language.
+_PLURAL_RE = re.compile(r".*[^\ssui]s")
+
 # Dedup precedence: when several steps share one element, the element's action
 # is the highest-precedence one and the value comes from that winning step
 # (e.g. Input Text + Press Keys on the search box → action=input, value from
 # the Input Text step).
-_ACTION_PRECEDENCE = {"input": 3, "select": 3, "click": 2, "get_text": 1}
+_ACTION_PRECEDENCE = {"input": 3, "select": 3, "upload": 3, "click": 2, "check": 2, "uncheck": 2, "hover": 1, "get_text": 0}
 
-# Actions the batch tool needs a value for (text to type / option to select).
-_VALUE_ACTIONS = frozenset({"input", "select"})
+# Actions the batch tool needs a value for (text to type / option to select / name of the file).
+_VALUE_ACTIONS = frozenset({"input", "select", "upload"})
 
 # Steps whose value is the page URL (port checklist #2).
 _NAVIGATION_KEYWORDS = frozenset({"open browser", "new page", "go to"})
@@ -272,10 +304,10 @@ def _prefix_action(keyword: str) -> str | None:
 def step_needs_locator(step: dict[str, Any]) -> bool:
     """Whitelist decision: does this plan step target a page element?"""
     keyword = _normalize_keyword(step.get("keyword"))
+    if keyword in _ACTION_EXACT:  # before the prefixes: "Set Input Files" is no "Set ..." of a variable
+        return True
     if keyword in _NO_LOCATOR_EXACT or keyword.startswith(_NO_LOCATOR_PREFIXES):
         return False
-    if keyword in _ACTION_EXACT:
-        return True
     # Prefix families and unknown keywords share the same rule: the step
     # targets an element iff the planner named one.
     return bool((step.get("element_description") or "").strip())
@@ -494,6 +526,64 @@ def adopt_recovered_url(steps: list[dict[str, Any]], url: str) -> bool:
     return False
 
 
+# The request goes on to a page of the site by itself.
+_GOES_ELSEWHERE_RE = re.compile(
+    r"\b(?:open|go|goto|navigate|visit|browse|head|proceed|switch|return|back|load|access|move|jump|launch|pages?|sections?|path"
+    r"|route|url|address|screen|tab|site|website)\b|(?<![\w/])/\w", re.IGNORECASE)
+
+# The words right before an address that the request opens: "go to", "open the page", "using url", "on", "URL:", or none.
+_OPENS_RE = re.compile(
+    r"(?:(?:^(?:\W*\d+)?(?:\W*(?:url|link|address|(?:web ?)?(?:page|site))\b)?)"
+    r"|(?:\b(?:go(?:ing)? ?to|open|visit|(?:navigate|browse|head) to|browse|launch|load|access)(?: up)?(?: the| this)?"
+    r"(?: (?:\w+ )?(?:url|link|address|(?:web ?)?(?:page|site)))?)"
+    r"|(?:\b(?:using|with)(?: the)? (?:url|link|address))|(?:\b(?<!click )on)|(?:\bat))\W*$", re.IGNORECASE)
+
+
+def _address_key(url: str) -> str:
+    """An address as two spellings of it compare equal: no scheme, no `www.`, no `/index.html`, no slash at the end."""
+    parts = urlsplit(url if "://" in url else f"//{url}")
+    path = re.sub(r"/(?:index\.html?)?$", "", parts.path)
+    return (parts.netloc.lower().removeprefix("www.") + path + (parts.query and f"?{parts.query}")
+            + (parts.fragment and f"#{parts.fragment}"))
+
+
+def _open_the_requests_address(dict_steps: list[dict[str, Any]], user_query: str) -> None:
+    """Give the plan's first opening step the request's one address back when the plan spoilt it, in place.
+
+    A planner once wrote `https://demo.example/tableproxy?url=https://demo.example/table` for "Go to
+    https://demo.example/table": the test then opens a page nobody asked for, and may even pass there. Spoilt: the
+    request's address stands in it a second time, or with letters glued to its path. Every other address stays: another
+    page or another site may be meant, and the user's own address may be the wrong one. So does one that holds the request's
+    address a second time when the request does not say that it opens it: "Search for https://x.test/a on x.test" types it.
+    shortcut: `/products` for a request that says `/product`, and `/login?next=<the address>` for one that names no
+    page, are taken back too; upgrade on a real case.
+    """
+    found = {match.group().rstrip(_VALUE_SEPARATORS + ":!?") for match in _EMBEDDED_URL_RE.finditer(user_query)}
+    found = {url if "(" in url else url.rstrip(")" + _VALUE_SEPARATORS) for url in found}
+    opening = [(index, url) for index, step in enumerate(dict_steps)
+               if _normalize_keyword(step.get("keyword")) in _NAVIGATION_KEYWORDS and (url := _url_candidate(step.get("value")))]
+    if len(found) != 1 or "{{" in user_query or not opening:
+        return
+    address = found.pop()
+    try:
+        key, plans = _address_key(address), [_address_key(url) for _, url in opening]
+        host = urlsplit(f"//{key}").netloc
+        glued = "/" in key and plans[0].startswith(key) and re.match(r"\w", plans[0][len(key):])
+        again = urlsplit(f"//{plans[0]}").netloc == host and key in plans[0][len(host):]
+    except ValueError:  # an address urlsplit cannot read
+        return
+    before, after = user_query.split(address, 1)
+    if (key in plans or not (glued or again) or _GOES_ELSEWHERE_RE.search(after)
+            or not (glued or _OPENS_RE.search(" ".join(before.split())))):
+        return
+    index, url = opening[0]
+    step = dict_steps[index]
+    step["value"] = address
+    if step.get("step_description"):
+        step["step_description"] = str(step["step_description"]).replace(url, address)
+    logger.info("Plan step %d opened a spoilt address of the request: the request's own is opened (signal: plan-address)", index)
+
+
 def rewrite_form_description(description: str) -> str:
     """Port of FORM_ELEMENT_HANDLING — the ONE description transformation.
 
@@ -521,27 +611,355 @@ def rewrite_form_description(description: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _apply_action_value(element: dict[str, Any], action: str, value: Any) -> None:
-    """Attach the step value only for actions that consume one (fill/select)."""
+    """Attach the step value only for actions that consume one (fill/select/upload)."""
     if action in _VALUE_ACTIONS and value not in (None, ""):
         element["value"] = value
+
+
+def _file_name(path: Any) -> str | None:
+    """The name of the plan's file without its folder, in either slash direction. None when the plan does not tell it:
+    no path, a path that ends in a folder, a name that is a variable or a stored secret."""
+    name = ntpath.basename(str(path or "").strip().strip("\"'").replace("${/}", "/"))
+    return name if name.strip(". ") and not _VARIABLE_RE.search(name) else None
 
 
 def _mark_locate_only(element: dict[str, Any] | None, keyword: Any, created: bool = False) -> None:
     """#162: flag an element a locate-only step creates; any step that reads or acts drops the flag for good."""
     if element is None:
         return
-    locate_only = (
-        action_for_keyword(keyword) == "get_text"
-        and _normalize_keyword(keyword) in _LOCATE_ONLY_KEYWORDS
-    )
+    locate_only = _normalize_keyword(keyword) in _LOCATE_ONLY_KEYWORDS
     if created and locate_only:
         element["locate_only"] = True
     elif not locate_only:
         element.pop("locate_only", None)
 
 
+def _loop_type(step: dict[str, Any]) -> str:
+    return str(step.get("loop_type") or "").strip().lower()
+
+
+def _is_for_step(step: dict[str, Any]) -> bool:
+    return _loop_type(step) == "for"
+
+
+def _is_group(step: dict[str, Any], loop_sources: set[str]) -> bool:
+    """Does this step mean several elements: a list or count keyword, what a FOR runs over, or plural head words?"""
+    description = (step.get("element_description") or "").strip()
+    if (_normalize_keyword(step.get("keyword")) in _GROUP_KEYWORDS or _is_for_step(step)
+            or description in loop_sources):
+        return True
+    end = _HEAD_END_RE.search(description)
+    head = (description[:end.start()] if end and end.start() else description).strip().lower()
+    return not _ONE_OF_MANY_RE.match(head) and _PLURAL_RE.fullmatch(head) is not None
+
+
+def _element_name(step: dict[str, Any]) -> str:
+    """The description a step's element is known by; "" for a step that needs none or names none."""
+    return rewrite_form_description((step.get("element_description") or "").strip()) if step_needs_locator(step) else ""
+
+
+# ---------------------------------------------------------------------------
+# The steps after an element, named to the browser AI (`then`), and the text a check expects (`shows`)
+# ---------------------------------------------------------------------------
+
+_KEY_STEPS = frozenset({"press keys", "press key", "keyboard key"})
+# Playwright's key names, found by their letters alone ("PAGE_DOWN" and "Page Down" are PageDown).
+_KEY_NAMES = {name.lower(): name for name in (
+    "Enter", "Tab", "Escape", "Space", "Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", *(f"F{number}" for number in range(1, 13)),
+)} | {"return": "Enter", "esc": "Escape"}
+_HELD_KEYS = {name.lower(): name for name in ("Control", "Alt", "Shift", "Meta", "ControlOrMeta")} | {"ctrl": "Control"}
+# Steps that change nothing on the page, so the next step still follows the same element.
+_QUIET_EXACT = _NO_LOCATOR_EXACT - {"go back", "keyboard key"}
+_QUIET_PREFIXES = ("get ", "wait ", "should ", "set ", "log ", "maximize ")
+# A plan value that is no plain text: a stored secret (`{{NAME}}`) or a variable.
+_VARIABLE_RE = re.compile(r"\{\{|[$@&%]\{")
+# The typing keywords that replace what the field holds, as the browser AI's own typing tool does (browser-use 0.13.7,
+# `input`, clear=True). An exact list: "Fill ..." and "Type ..." of any other name may append.
+_REPLACING_TEXT = frozenset({"fill text", "type text", "input text", "fill secret", "input password"})
+_MAX_WORDS_TEXT = 300  # the longest text browser-service lets through (_RETURN_STEP_RE there)
+# Values that say what to read or where to keep it, not what it must show.
+_NO_TEXT_RE = re.compile(r"label|value|text|index|visible|hidden|[a-z]+(?:_[a-z\d]+)+")
+# The parts of a sentence that says an element shows a text (_says_it_shows): the verb, the words that may stand between
+# it and the text ("shows the uploaded file name 'a.txt'"), and those right behind the text.
+_SHOWS = (r"(?:(?:show|display|say|read|contain|include|equal)s|is(?: equal to)?"
+          r"|should (?:show|display|say|read|contain|include|equal|be))")
+_IS_SHOWN = r"(?:(?:currently|indeed|successfully) )?(?:shown|displayed|visible|selected)"
+_BEFORE_TEXT = r"(?:(?:the|an?|text|message|heading|element|item|file|name|uploaded|newly|created|with|containing):? )*"
+_AFTER_TEXT = r"(?: \(?(?:heading|text|message)\)?)*"
+_QUOTE = "[\"'`“”‘’„«»]?"
+_AND = r"(?:,? (?:and|with|for)|,) "  # between two texts of one sentence; the longer choice first (atomic below)
+# In front of the verb any words may stand but these: they turn the sentence round, or make the verb no claim of its own.
+_TURNS = (r"not|no|never|none|nothing|neither|nor|without|cannot|\w+n['’]t|or|but|except|that|which|who|whose|what|where|when"
+          r"|while|if|unless|until|before|after|once|then")
+_ANY_WORDS = rf"(?:(?!\b(?:{_TURNS})\b).)*"
+# Behind the text only a place ("in the header area") may stand, or how it is shown ("as the selected option").
+_TO_THE_END = rf"(?:(?!\b(?:{_TURNS}|and)\b)[^.,;:!?])*"
+
+
+def _is_quiet(keyword: str) -> bool:
+    return action_for_keyword(keyword) == "get_text" and (keyword in _QUIET_EXACT or keyword.startswith(_QUIET_PREFIXES))
+
+
+def _key_name(text: str) -> str | None:
+    """`Enter` for Enter / ENTER / RETURN, `Control+a` for CTRL+a, one character as it is; None for any other text."""
+    *held, key = text.split("+") if len(text) > 1 else [text]
+    key = key if len(key) == 1 else _KEY_NAMES.get(re.sub(r"[\s_-]", "", key).lower())
+    held = [_HELD_KEYS.get(name.lower()) for name in held]
+    return "+".join([*held, key]) if key and all(held) else None
+
+
+def _keys_of(value: Any) -> list[str]:
+    """The keys a key step presses, in order; [] when its value is no key: a text to type, a secret, a key held down."""
+    words = [word for word in str(value or "").replace(",", " ").split() if word.lower() not in ("press", "key")]
+    whole = _key_name(" ".join(words))
+    keys = [whole] if whole else [_key_name(word) for word in words]
+    return keys if all(keys) else []
+
+
+def _says_it_shows(said: str, text: str, beside: Collection[str] = ()) -> bool:
+    """Does the whole sentence ask for a check, or wait until, something `shows <text>`, or `<text> is shown`?
+
+    An allowlist: "is greater than 100", "is removed", "100 or more" and every wording nobody thought of are a no.
+    With `beside` the sentence may name these texts too: "shows <text> with the file name <another>".
+    shortcut: English only, a plan in another language sends no text; upgrade when such plans come.
+    """
+    named, are = rf"{_BEFORE_TEXT}{_QUOTE}{re.escape(text)}{_QUOTE}{_AFTER_TEXT}", "is"
+    if beside:
+        texts = "|".join(map(re.escape, sorted(beside, key=len, reverse=True)))
+        other = rf"{_BEFORE_TEXT}{_QUOTE}(?:{texts}){_QUOTE}{_AFTER_TEXT}"
+        # atomic: a text such as "message" can be read in several ways, and their product hung the server
+        named, are = rf"(?:both )?(?>{other}{_AND})*{named}(?>{_AND}{other})*", "(?:is|are)"
+    return re.fullmatch(
+        rf"{_ANY_WORDS}(?:{_VERIFY_Q.pattern}|\buntil\b)(?: that| if| whether)?"
+        rf"(?:{_ANY_WORDS}\b{_SHOWS}:? {named}(?: (?:in|on|inside) {_TO_THE_END})?"
+        rf"|(?:{_ANY_WORDS} with)? {named} {are} {_IS_SHOWN}(?: (?:in|on|inside|as|by) {_TO_THE_END})?)[.!]?",
+        " ".join(said.split()), re.IGNORECASE) is not None
+
+
+def _checked_text(step: dict[str, Any]) -> str | None:
+    """The plain text a Get Text step names; None for a stored secret or a variable, a state word, and a check that
+    depends on a condition."""
+    value = " ".join(str(step.get("value") or "").split())
+    if (_normalize_keyword(step.get("keyword")) != "get text" or not value or _VARIABLE_RE.search(value)
+            or _NO_TEXT_RE.fullmatch(value)
+            or step.get("condition_type") or step.get("condition_value") or step.get("condition_expression")):
+        return None
+    return value
+
+
+def _expected_text(step: dict[str, Any], beside: Collection[str] = ()) -> str | None:
+    """The text a Get Text step wants its element to show; None when it names none this code is sure of (_checked_text),
+    or in a sentence that does not say it. `beside`: _texts_beside."""
+    text, said = _checked_text(step), str(step.get("step_description") or "")
+    return text if text and (_says_it_shows(said, text) or beside and _says_it_shows(said, text, beside)) else None
+
+
+def _texts_beside(steps: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """{description: the texts its checks name}, only where each of its Get Text steps says that a text is shown when a
+    sentence may name several, and two of these texts differ. Everywhere else a sentence is read alone: a later "no longer
+    shows A" would get the element of B, and could never fail. A step in a loop is no clear check either."""
+    checks: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for step in steps:
+        if _normalize_keyword(step.get("keyword")) == "get text":
+            text = "" if _loop_type(step) else _checked_text(step) or ""
+            checks.setdefault(_element_name(step), []).append((text, step))
+    beside = {name: {text for text, _ in same} - {""} for name, same in checks.items()}
+    shown = {name: {(text and _expected_text(step, beside[name]) or "").casefold() for text, step in same}
+             for name, same in checks.items()}
+    return {name: texts for name, texts in beside.items() if "" not in shown[name] and len(shown[name]) > 1}
+
+
+def _checked_as_one(steps: list[dict[str, Any]], beside: dict[str, set[str]]) -> set[str]:
+    """The descriptions whose checks name two texts or more, while one Get Text step says none that is shown ("no longer
+    shows A", "does not show Error", "get the text"). Nobody can tell which of two elements that step means, and on the
+    wrong one a check that a text is NOT there can never fail. They keep one element, found by its description alone."""
+    told: dict[str, set[str]] = {}
+    unsure = set()
+    for step in steps:
+        if _normalize_keyword(step.get("keyword")) == "get text":
+            name = _element_name(step)
+            if text := _expected_text(step, beside.get(name, ())):
+                told.setdefault(name, set()).add(text.casefold())
+            else:
+                unsure.add(name)
+    return {name for name in unsure if len(told.get(name, ())) > 1}
+
+
+def _text_gone(step: dict[str, Any], texts: Collection[str]) -> str:
+    """The one of `texts` a wait until an element is gone names in its sentence; "" for none, for several, for any other step."""
+    if (_normalize_keyword(step.get("keyword")) != "wait until element is not visible"
+            and str(step.get("value") or "").strip().lower() not in ("hidden", "detached")):
+        return ""
+    said = " ".join(str(step.get("step_description") or "").split()).casefold()
+    named = [text for text in texts if re.search(rf"(?<![\w.]){re.escape(text)}(?!\.?\w)", said)]
+    return named[0] if len(named) == 1 else ""
+
+
+_COUNT_KEYWORDS = frozenset({"get element count", "get elements"})
+# A plain number as the whole of a value, and one variable compared with it as the whole of an expression.
+# "1,234", a decimal, 0 and every comparison but `==` are none.
+_COUNT_VALUE_RE = re.compile(r"(?:==\s*)?([1-9]\d{0,5})")
+_COUNT_EXPRESSION_RE = re.compile(
+    r"[${\s]*(?:len\()?[$@&{\s]*[A-Za-z_]\w*[}\s]*\)?[}\s]*==\s*([1-9]\d{0,5})[}\s]*")
+
+
+# A compared name that says a number of things: `$count`, `$book_count`, `len($books)`, `$total`, `$n`; not `$product_price`.
+# shortcut: `$error_count` or `$cart_total` right after a count of books passes for theirs; upgrade on a real case.
+_COUNT_NAME_RE = re.compile(r"len\(|(?<!dis)(?<!ac)count|total|\$\{?n(?:um\w*)?\b", re.IGNORECASE)
+
+
+def _count_check(steps: list[dict[str, Any]], index: int) -> tuple[int, int, bool] | None:
+    """(the last step that holds the number, the number, is it plain that the number is this count's) when step `index`
+    counts elements and the plan checks `== N`: in the count step itself, in the `Should Be True` right after it, or in
+    both. Not plain: the `Should Be True` compares a name that says no number of things
+    (_COUNT_NAME_RE). None for any other step, and in a loop
+    or under a condition."""
+    def plain(step: dict[str, Any]) -> bool:
+        return not (_loop_type(step) or step.get("condition_type") or step.get("condition_value"))
+
+    step, check = steps[index], steps[index + 1] if index + 1 < len(steps) else {}
+    if _normalize_keyword(step.get("keyword")) not in _COUNT_KEYWORDS or not plain(step):
+        return None
+    own = _COUNT_VALUE_RE.fullmatch(str(step.get("value") or "").strip())
+    if _normalize_keyword(check.get("keyword")) == "should be true" and plain(check):
+        expression = str(check.get("condition_expression") or check.get("value") or "").strip()
+        after = _COUNT_EXPRESSION_RE.fullmatch(expression)
+        if after and (not own or own[1] == after[1]):
+            return index + 1, int(after[1]), _COUNT_NAME_RE.search(expression) is not None
+    return (index, int(own[1]), True) if own else None
+
+
+def _until_words(steps: list[dict[str, Any]], index: int) -> str | None:
+    """`click it again until <element> shows "<text>"` for step `index`: the ONE click a loop repeats, with the UNTIL
+    step right after it. None for every other step: a loop of several steps (a calculator) has no such sentence."""
+    around = [_loop_type(steps[at]) if 0 <= at < len(steps) else "" for at in (index - 1, index, index + 1)]
+    if around[0] == "repeat" or around[1:] != ["repeat", "until"]:
+        return None
+    text, name = _expected_text(steps[index + 1]), " ".join((steps[index + 1].get("element_description") or "").split())
+    if not text or not name or _normalize_keyword(steps[index].get("keyword")) not in _PLAIN_CLICKS:
+        return None
+    return f'click it again until {name} shows "{text}"'
+
+
+def _then_words(step: dict[str, Any]) -> list[str]:
+    """What the browser AI is told for a step right after its element: the whole allowlist of the wire, except the end of
+    a loop (_until_words) and a step back to an element (_again_words). [] = the step is not sent; one under a condition
+    may not run at all."""
+    keyword = _normalize_keyword(step.get("keyword"))
+    if step.get("condition_type") or step.get("condition_value"):
+        return []
+    if keyword in _KEY_STEPS:
+        return [f"press {key}" for key in _keys_of(step.get("value"))]
+    if keyword == "go back":
+        return ["go back"]
+    return ["click it again"] if keyword in _PLAIN_CLICKS and step.get("element_description") else []
+
+
+def _again_words(step: dict[str, Any], element: dict[str, Any], it: bool) -> list[str]:
+    """What the browser AI is told for a click or a typing step on an element that has its action already: `type "x" into
+    it`, or `click elem_1 again` / `type "x" into elem_1 again` when `it` would be another element. [] = not sent: a step
+    in a loop or under a condition, an element that is no plain button or field, a text the words cannot carry as it is
+    (a stored secret's name, a variable, a quote, a line break, spaces that Robot reads as the next argument), and any
+    text over a secret: the browser AI's typing tool logs what a field still holds when it cannot empty it.
+    A typing keyword takes exactly one field, so only a click on a group is refused."""
+    keyword, text = _normalize_keyword(step.get("keyword")), str(step.get("value") or "")
+    if (_loop_type(step) or step.get("condition_type") or step.get("condition_value") or step.get("condition_expression")
+            or (element["group"] and keyword in _PLAIN_CLICKS) or element["action"] not in ("click", "input")):
+        return []
+    if keyword in _PLAIN_CLICKS:
+        return [f"click {element['id']} again"]
+    if (keyword not in _REPLACING_TEXT or not text or text != " ".join(text.split()) or '"' in text
+            or len(text) > _MAX_WORDS_TEXT or _VARIABLE_RE.search(f"{element.get('value')} {text}")):
+        return []
+    return [f'type "{text}" into ' + ("it" if it else f"{element['id']} again")]
+
+
+def _name_the_pressed_element(dict_steps: list[dict[str, Any]]) -> None:
+    """Give each Press Keys / Press Key step that names no element the field the step directly before it typed into, in place.
+
+    The planner's own example writes "Press Keys → Enter" after the typing step. Without an element the step would get the
+    found:false placeholder, and the test would fail at a key the browser AI did press. A second key goes to the same field.
+    Every other step stays as it is: after a click (it may have opened a dialog), a read, a navigation or a Tab nobody knows
+    from the plan what holds the focus, and `Press Keys` would take it away from there.
+    """
+    for index, (before, step) in enumerate(zip(dict_steps, dict_steps[1:]), start=1):
+        if (_normalize_keyword(step.get("keyword")) not in ("press keys", "press key")
+                or (step.get("element_description") or "").strip() or not _element_name(before)):
+            continue
+        if _normalize_keyword(before.get("keyword")) in _KEY_STEPS:
+            if any(key.endswith("Tab") for key in _keys_of(before.get("value"))):
+                continue
+        elif action_for_keyword(before.get("keyword")) != "input":
+            continue
+        step["element_description"] = before["element_description"]
+        # never the step's value: it may be a password
+        logger.info("Plan step %d (%s) names no element: the key goes to the element of the step before it "
+                    "(signal: plan-key-element)", index, step["keyword"])
+
+
+def _hovered_and_read(steps: list[dict[str, Any]]) -> set[str]:
+    """The descriptions a plan hovers over and reads a value from, and does nothing more to. The hover gets an element of
+    its own there: browser-service guards only a READ against a locator that holds the value it reads. A click or a fill
+    moves the mouse there itself."""
+    hovered, read, acted = set(), set(), set()
+    for step in steps:
+        keyword = _normalize_keyword(step.get("keyword"))
+        action = action_for_keyword(keyword)
+        if action == "hover":
+            hovered.add(_element_name(step))
+        elif action != "get_text":
+            acted.add(_element_name(step))
+        elif keyword not in _LOCATE_ONLY_KEYWORDS:
+            read.add(_element_name(step))
+    return hovered & read - acted - {""}
+
+
+class _Following:
+    """The steps after an element that browser-service does not perform: it names them to the browser AI (`then`).
+
+    `last` is the element they follow: it carries the words. `on` is the element the step before acted on: `last` itself, or
+    an earlier one the words went back to. Reading any other element ends the chain, and so does a step that is not sent:
+    what comes after it would act on a page the plan does not mean. From such a step on `behind` is True: the page may not
+    show yet what the plan checks later, so no text is promised (`shows`).
+    """
+
+    def __init__(self) -> None:
+        self.last: dict[str, Any] | None = None
+        self.on: dict[str, Any] | None = None
+        self.behind = False
+
+    def tell(self, index: int, step: dict[str, Any], words: list[str], on: dict[str, Any] | None = None) -> None:
+        if self.last is None or not words:
+            self.lose(index, step.get("keyword"))
+        else:
+            self.last.setdefault("then", []).extend(words)
+            self.on = on or self.on
+
+    def lose(self, index: int, what: Any) -> None:
+        # never the step's value: it may be a password
+        logger.info("Plan step %d (%s) is neither performed by browser-service nor told to it "
+                    "(signal: plan-step-not-sent)", index, what)
+        self.last = None
+        self.behind = True
+
+
 def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Build the batch-tool element specs from the plan.
+
+    Every element carries `group` (True | False, see _is_group; True when any step sharing it means several),
+    so browser-service can tell a plan without groups from an older NLRF that sends no mark.
+
+    browser-service performs each element ONCE, in order. The steps that directly follow it (a key, a second click,
+    going back, a click or a text on an earlier element) are sent as words in `then`, for the browser AI to do; any
+    other is only logged (_Following).
+
+    `shows` is the text a check expects its element to show, for finding it. Two checks of one description with different
+    texts are two elements: a click between them may have changed the page, and one area often holds both texts apart.
+    One element serves both, as before, where a second one would be looked for in vain or badly: a group (both checks mean
+    every item), a dropdown (_choice_roles pairs its read with the pick), after a step nobody did (_Following.behind), and
+    where a third check could mean either (_checked_as_one). A wait until a text is gone watches the element of that text.
+    `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`.
 
     Returns (elements, step_element_ids) where step_element_ids maps a step's
     index in `steps` to the element id it resolved to. Locator-needing steps
@@ -567,11 +985,30 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     by_description: dict[str, dict[str, Any]] = {}
     step_element_ids: dict[int, str] = {}
     pending_navigation: str | None = None
+    dict_steps = [_as_dict(step) for step in steps]
+    loop_sources = {str(s.get("loop_source") or "").strip() for s in dict_steps if _is_for_step(s)} - {""}
+    groups = {_element_name(step) for step in dict_steps if _is_group(step, loop_sources)}
+    hover_apart = _hovered_and_read(dict_steps)
+    beside = _texts_beside(dict_steps)
+    as_one = _checked_as_one(dict_steps, beside)
+    checked: dict[str, dict[str, dict[str, Any]]] = {}  # description -> text a check expects -> its element
+    strongest: dict[str, int] = {}  # description -> the action its element ends with, by precedence
+    for step in dict_steps:
+        name, rank = _element_name(step), _ACTION_PRECEDENCE[action_for_keyword(step.get("keyword"))]
+        strongest[name] = max(rank, strongest.get(name, 0))
+    following = _Following()
+    told_loop_end = -1
 
-    for index, raw_step in enumerate(steps):
-        step = _as_dict(raw_step)
+    def is_final(element: dict[str, Any]) -> bool:
+        """False when a later step gives the element another action: browser-service performs that one at its first turn."""
+        return _ACTION_PRECEDENCE[element["action"]] == strongest[element["description"]]
 
-        if _normalize_keyword(step.get("keyword")) in _NAVIGATION_KEYWORDS:
+    for index, step in enumerate(dict_steps):
+        keyword = _normalize_keyword(step.get("keyword"))
+        if _loop_type(step) == "until" and index != told_loop_end:
+            following.lose(index, "the loop it ends")
+
+        if keyword in _NAVIGATION_KEYWORDS:
             # No elements yet ⇒ nothing has been located ⇒ this is the
             # pre-element navigation extract_plan_url already returns.
             # Consecutive navigations: the LAST is where the agent ends up, so
@@ -584,32 +1021,49 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 candidate = _url_candidate(step.get("value"))
                 if candidate:
                     pending_navigation = candidate
+            following.last = None
             continue
 
-        if not step_needs_locator(step):
-            continue
-        description = (step.get("element_description") or "").strip()
+        description = _element_name(step)
         if not description:
+            if not _is_quiet(keyword):
+                following.tell(index, step, _then_words(step))
             continue
-        description = rewrite_form_description(description)
         action = action_for_keyword(step.get("keyword"))
         value = step.get("value")
+        if action == "upload":
+            value = _file_name(value)
+            action = "upload" if value else "get_text"  # no name to give: the field is only located
+        until = _until_words(dict_steps, index)
 
-        element = by_description.get(description)
+        same = f"hover over {description}" if action == "hover" and description in hover_apart else description
+        text = None if description in groups else _expected_text(step, beside.get(description, ()))
+        texts = checked.setdefault(description, {})
+        said = (text or "").casefold() or _text_gone(step, texts)
+        element = texts.get(said) or by_description.get(same)
+        if (text and texts and text.casefold() not in texts and not following.behind and description not in as_one
+                and element["action"] != "select"):
+            element = None  # a second check, of another text
         _mark_locate_only(element, step.get("keyword"))
+        performed = element is None
         if element is None:
             element = {
                 "id": f"elem_{len(elements) + 1}",
                 "description": description,
                 "action": action,
+                "group": description in groups,
             }
             _mark_locate_only(element, step.get("keyword"), created=True)
             if pending_navigation:
                 element["navigate_before"] = pending_navigation
             _apply_action_value(element, action, value)
             elements.append(element)
-            by_description[description] = element
+            by_description[same] = element
+            following.last = following.on = element
         else:
+            stronger = _ACTION_PRECEDENCE[action] > _ACTION_PRECEDENCE[element["action"]]
+            if element is not following.last and element is not following.on and (stronger or _is_quiet(keyword)):
+                following.last = None
             if pending_navigation:
                 # The duplicate resolves to an element that already rendered
                 # EARLIER in the list, so the navigation cannot be placed at
@@ -623,10 +1077,43 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                     "occurrence and dropping the navigation",
                     index, pending_navigation, description,
                 )
-            if _ACTION_PRECEDENCE[action] > _ACTION_PRECEDENCE[element["action"]]:
+            if stronger:
                 element["action"] = action
                 element.pop("value", None)
+                element.pop("shows", None)
+                element.pop("expects_count", None)
                 _apply_action_value(element, action, value)
+                performed = True
+                if element.pop("then", None):
+                    # browser-service performs this step at the element's first turn: before them now
+                    following.lose(index, "the steps told before it")
+
+        # The element is found on the page of its own turn: nothing may have happened between that and this check.
+        at_its_turn = (element["action"] == "get_text" and not following.behind
+                       and (performed or (following.last is element and "then" not in element)))
+        if text:
+            texts.setdefault(text.casefold(), element)
+            if at_its_turn and description not in as_one:
+                element.setdefault("shows", text)
+        if at_its_turn and (count := _count_check(dict_steps, index)):
+            element.setdefault("expects_count", count[1])
+
+        if performed and not until:
+            # A key gets only the click that focuses its element (Enter as well would press a button twice), and a
+            # keyword this module does not know is only located.
+            if keyword in _KEY_STEPS or (action == "get_text" and not _is_quiet(keyword)):
+                following.lose(index, step.get("keyword"))
+        elif not _is_quiet(keyword):
+            it = element is following.on is following.last
+            words = []
+            if it or (element is following.on and keyword in _KEY_STEPS):  # the key goes where the focus is
+                words = [until] if until else _then_words(step)
+            if not words and following.last is not None and is_final(element) and is_final(following.last):
+                words = _again_words(step, element, it)
+            # a click or a key on a file field opens the browser's NATIVE dialog
+            following.tell(index, step, [] if element["action"] == "upload" else words, on=element)
+            if until and following.last is not None:
+                told_loop_end = index + 1
 
         # Consumed or deliberately dropped — either way it belonged to this
         # element and must not leak onto the next one.
@@ -706,11 +1193,55 @@ def merge_locators(
     return merged
 
 
+def _page_counts(
+    steps: list[dict[str, Any]],
+    step_element_ids: dict[int, str],
+    elements: list[dict[str, Any]],
+    locator_mapping: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The checks whose number of elements the page does not hold; a proven page number is written into `steps`, in place.
+
+    `steps` are the merged ones, before the assembler reads them: the number changes in the count step and its check
+    (value, condition, step_description), as a whole number. browser-service counted at the element's own turn in the
+    plan, so a later count of it is changed only when nothing was done, no page opened and nothing was waited for since.
+    Each entry: `said` (the request's number), `shows` (the page's), `sure`, the element's `description` and `locator`.
+    """
+    expected = {element["id"]: element["expects_count"] for element in elements if "expects_count" in element}
+    counts: dict[str, dict[str, Any]] = {}
+    keywords = [_normalize_keyword(step.get("keyword")) for step in steps]
+
+    def may_differ_since(first: int, index: int) -> bool:
+        return any(not _is_quiet(k) or k in _NAVIGATION_KEYWORDS or k == "sleep" or k.startswith("wait ")
+                   for k in keywords[first + 1:index])
+
+    first: dict[str, int] = {}
+    for index, element_id in step_element_ids.items():
+        first.setdefault(element_id, index)
+        check, entry = _count_check(steps, index), locator_mapping.get(element_id) or {}
+        said, shows = expected.get(element_id), entry.get("page_count")
+        if (not check or check[1] != said or not _entry_found(entry) or type(shows) is not int or shows < 1 or shows == said
+                or may_differ_since(first[element_id], index)):
+            continue
+        # one element is what a wrong pick looks like: never a proven number
+        sure = entry.get("page_count_sure") is True and shows > 1 and check[2]
+        counts.setdefault(element_id, {
+            "said": said, "shows": shows, "sure": sure, "locator": entry["best_locator"],
+            "description": (steps[index].get("element_description") or "").strip()})
+        if sure:
+            # Not a part of a longer number, a price, a percentage, a date, a time, a range or an order number.
+            number = re.compile(rf"(?<![\w£$€₹¥#/:-])(?<![£$€₹¥#]\s)(?<!\d[.,]){said}(?![.,/:-]?\d)(?!\s?[%£$€₹¥])(?!\w)")
+            for at in {index, check[0]}:
+                for key in ("value", "condition_expression", "step_description"):
+                    if isinstance(steps[at].get(key), str):
+                        steps[at][key] = number.sub(str(shows), steps[at][key])
+    return list(counts.values())
+
+
 def _choice_roles(steps: list[Any], step_element_ids: dict[int, str]) -> dict[int, str]:
     """{step index: "choose" | "read"} for the steps the dropdown record tier touches.
 
     "choose" = the FIRST select-action step of an element (bs recorded that step's value);
-    "read" = a locate-only step of the same element AFTER it. Every other step keeps today's path.
+    "read" = a locate-only step of the same element AFTER it, a hover too. Every other step keeps today's path.
     """
     chosen: set[str] = set()
     roles: dict[int, str] = {}
@@ -722,7 +1253,7 @@ def _choice_roles(steps: list[Any], step_element_ids: dict[int, str]) -> dict[in
         if action == "select" and element_id not in chosen:
             chosen.add(element_id)
             roles[index] = "choose"
-        elif action == "get_text" and element_id in chosen:
+        elif action in ("get_text", "hover") and element_id in chosen:
             roles[index] = "read"
     return roles
 
@@ -992,6 +1523,29 @@ def secret_fields(merged: list[dict[str, Any]]) -> tuple[tuple[str, str | None],
     return tuple(fields) if any(name for _, name in fields) else ()
 
 
+def typed_texts(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, str | None], ...]:
+    """The plan's typing steps on fields browser-service found, as `(locator, the text as a Robot cell or None)` in plan
+    order: None for a stored secret, a variable, no text, and a text in quotes (are they typed too?). For
+    robot_code_normalizer.type_planned_texts, as secret_fields is for link_secret_fields."""
+    fields = []
+    for step in merged:
+        if step.get("found") and step.get("locator") and action_for_keyword(step.get("keyword") or "") == "input":
+            value = str(step.get("value") or "")
+            plain = value.strip() and not _VARIABLE_RE.search(value) and not re.fullmatch(r"\s*(['\"]).*\1\s*", value, re.DOTALL)
+            fields.append((step["locator"], robot_cell(value.strip(), typed=True) if plain else None))
+    return tuple(fields)
+
+
+_REAL_BOX_RE = re.compile(r"\b(?:checkbox|radio)(?: button)? input\b", re.IGNORECASE)
+
+
+def box_locators(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """The locators of the plan's steps that name a checkbox or radio INPUT, for robot_code_normalizer.read_box_states."""
+    return tuple(step["locator"] for step in merged if step.get("found") and step.get("locator")
+                 and _REAL_BOX_RE.search(step.get("element_description") or "")
+                 and str(step.get("element_type") or "input").lower() in ("checkbox", "radio", "input"))
+
+
 def _fetch_locator_mapping(
     elements: list[dict[str, Any]],
     url: str,
@@ -1034,7 +1588,7 @@ def _fetch_locator_mapping(
     return response.get("locator_mapping") or {}
 
 
-_ACTIONS_BS_PERFORMS = frozenset({"click", "input", "select"})
+_ACTIONS_BS_PERFORMS = _ACTION_PRECEDENCE.keys() - {"get_text"}
 
 
 def _came_back_element(step_element_ids: dict[int, str], locator_mapping: dict[str, dict[str, Any]]) -> str | None:
@@ -1158,7 +1712,7 @@ def not_found_entries(
 ) -> list[dict[str, Any]]:
     """The locator steps that end up without a working locator, and why, in plan order.
 
-    One entry per element (folded steps share one) and one per step that names no
+    One entry per description (folded steps share one) and one per step that names no
     element. The description is the planner's element_description as written (the
     first step's), never the form rewrite build_elements keys on. A step's value is never recorded: it may
     be a password.
@@ -1189,17 +1743,34 @@ def not_found_entries(
         else:
             continue
         listed.add(element_id)
-        entries.append({"cause": cause, "description": (step.get("element_description") or "").strip()})
+        entry = {"cause": cause, "description": (step.get("element_description") or "").strip()}
+        if entry not in entries:  # one description may have two elements: name it once
+            entries.append(entry)
     return entries
 
 
-def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
-    """The Generation Logs copy: title, one line per cause present, footer. [] for no entries."""
-    if not entries:
+def _page_count_line(count: dict[str, Any]) -> str:
+    """What the user reads about one number the page does not hold. `checks`: the number the finished test checks
+    there, None when no check of it was found (note_page_counts)."""
+    line = f"Your request says {count['said']}, " + (
+        f"the page shows {count['shows']} (“{count['description']}”). " if count["sure"] else
+        f"we counted {count['shows']} (“{count['description']}”) but are not sure these are the right elements. ")
+    if count["checks"] is None:
+        return line + "We could not find this check in the test: please read which number it expects."
+    if count["checks"] == count["said"]:
+        return line + f"The test still checks {count['said']}."
+    return line + f"The test checks {count['checks']}: please check which one is right."
+
+
+def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, Any]] = ()) -> list[str]:
+    """The Generation Logs copy: title, one line per cause present, one per number the page does not hold (`counts`,
+    see _page_count_line), footer. [] for none of both."""
+    if not entries and not counts:
         return []
     n = len(entries)
     lines = [
-        "Delivered — 1 element was not found while this test was generated" if n == 1
+        "Delivered — we counted another number of elements than your request says" if not entries
+        else "Delivered — 1 element was not found while this test was generated" if n == 1
         else f"Delivered — {n} elements were not found while this test was generated"
     ]
 
@@ -1274,14 +1845,18 @@ def not_found_lines(entries: list[dict[str, Any]]) -> list[str]:
             lines.append(
                 f"{len(group)} steps do not name an element ({keywords}). Describe each element in "
                 "your test description and generate again.")
+    lines += [_page_count_line(count) for count in counts]
     lines.append("You can still edit the code or run the test.")
     return lines
 
 
-def not_found_notice(count: int) -> str:
-    """The Generated Code card's subtitle."""
+def not_found_notice(count: int, other_number: bool = False) -> str:
+    """The Generated Code card's subtitle. `other_number`: the page holds another number of elements than the request."""
+    number = "we counted another number of elements than your request says"
     noun = "1 element was" if count == 1 else f"{count} elements were"
-    return f"{noun} not found while generating — details in Generation Logs below"
+    missing = f"{noun} not found while generating"
+    said = " and ".join([missing] * (count > 0) + [number] * other_number)
+    return f"{said[0].upper()}{said[1:]} — details in Generation Logs below"
 
 
 def identify_elements(
@@ -1315,6 +1890,8 @@ def identify_elements(
 
     dict_steps = [_as_dict(s) for s in steps]
     _type_plan_secrets_as_text(dict_steps)
+    _name_the_pressed_element(dict_steps)
+    _open_the_requests_address(dict_steps, user_query)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
     elements, step_element_ids = build_elements(dict_steps)
@@ -1366,6 +1943,13 @@ def identify_elements(
         logger.warning("change-wait marks skipped — test generated without them", exc_info=True)
         change_waits = []
 
+    # browser-service's numbers are external input too. Every step the assembler reads is merged by now.
+    try:
+        page_counts = _page_counts(merged, step_element_ids, elements, locator_mapping)
+    except Exception:
+        logger.warning("page counts skipped — the test keeps the request's numbers", exc_info=True)
+        page_counts = []
+
     # LAST: everything above pairs steps with plan indices. Task 6 checks `option_cells` in the code.
     secrets = secret_fields(merged)
     expanded, option_cells = expand_recorded_choices(merged)
@@ -1381,4 +1965,5 @@ def identify_elements(
         "change_waits": change_waits,
         "not_found": not_found,
         "secret_fields": secrets,
+        "page_counts": page_counts,
     }

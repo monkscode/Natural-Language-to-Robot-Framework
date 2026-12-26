@@ -58,46 +58,26 @@ class BrowserLibraryContext(LibraryContext):
         return """
 **BROWSER LIBRARY CORE RULES:**
 
-1. **CRITICAL SEQUENCE (MUST FOLLOW):**
-   New Browser → New Context viewport={'width': 1920, 'height': 1080} → New Page
-
-   Example:
+1. **OPENING:** always these three lines, in this order:
    ```robot
-   New Browser    chromium    headless=True
-   New Context    viewport={'width': 1920, 'height': 1080}    ← REQUIRED!
-   New Page    https://example.com
+   New Browser    ${browser}    headless=${headless}
+   New Context    viewport={'width': 1920, 'height': 1080}
+   New Page    ${url}
    ```
 
-2. **VIEWPORT REQUIREMENT:**
-   - ALWAYS include "New Context    viewport={'width': 1920, 'height': 1080}" after New Browser
-   - Headless Chromium's default window is 800x600 — "viewport=None" does NOT fix this,
-     it only disables Playwright's viewport emulation, not the underlying window size
-   - At 800x600 many real sites switch to a mobile layout, and text locators can
-     silently match the wrong (but visible) element instead of the collapsed nav
-   - This is the #1 cause of Browser Library test failures
+2. **VIEWPORT:** always give New Context that size ("viewport=None" does NOT do it). In a small
+   window many sites switch to a mobile layout, and a text locator can silently match the wrong element.
 
-3. **PARAMETER RULES:**
-   - Browser Library uses: browser=chromium, headless=True
-   - NOT SeleniumLibrary syntax (no 'options' parameter)
-   - Valid browsers: chromium, firefox, webkit
+3. **PARAMETERS:** Browser Library syntax, NOT SeleniumLibrary syntax (no 'options' parameter).
+   Valid browsers: chromium, firefox, webkit.
 
-4. **AUTO-WAITING:**
-   - Browser Library auto-waits for elements (built-in)
-   - Explicit waits rarely needed
-   - Elements must be visible, enabled, stable
+4. **AUTO-WAITING:** Browser Library auto-waits for elements; explicit waits are rarely needed.
 
 5. **LOCATORS:** use each step's locator exactly as given.
-   - css=<selector> → Prefix RAW CSS selectors with `css=` (e.g. `css=#searchBox`, `css=.btn`).
-     A bare `#` at the start of a variable value or argument is parsed as a Robot Framework
-     comment and the locator becomes empty at runtime.
+   - css=<selector> → Prefix RAW CSS selectors with `css=` (e.g. `css=#searchBox`, `css=.btn`):
+     a bare `#` at the start of a value or argument is a Robot Framework comment, and the locator is lost.
      NEVER add `css=` to a locator that already carries a strategy prefix
-     (`id=`, `xpath=`, `text=`, `role=`, `data-testid=`) — use it exactly as given.
-     `css=id=searchBox` is not valid CSS and fails at runtime.
-
-6. **COMMON PITFALLS:**
-   ❌ Missing viewport config → Elements not found
-   ❌ Using SeleniumLibrary syntax → Keyword errors
-   ❌ Wrong sequence → Browser not initialized
+     (`id=`, `xpath=`, `text=`, `role=`, `data-testid=`).
 """
 
     @property
@@ -109,9 +89,6 @@ class BrowserLibraryContext(LibraryContext):
         """
         return """
 - AUTO-WAITING: Browser Library waits for each element before acting on it; plan a wait step only when the user asks for one
-- Supports: navigation, input, clicking, text extraction, file uploads
-- Modern web features: Shadow DOM, SPAs, iframes all supported
-- Focus on high-level test steps - implementation details handled by Code Assembler
 """
 
     @property
@@ -137,8 +114,6 @@ class BrowserLibraryContext(LibraryContext):
             code_structure = """
 --- BROWSER LIBRARY CODE STRUCTURE ---
 
-**MANDATORY STRUCTURE:**
-
 ```robot
 *** Settings ***
 Library    Browser
@@ -146,11 +121,10 @@ Library    Browser
 *** Variables ***
 ${browser}    chromium
 ${headless}    True
-# Declare all locators and variables here
+# Locators and other variables no step sets
 
 *** Test Cases ***
 Generated Test
-    [Documentation]    Auto-generated test case
     New Browser    ${browser}    headless=${headless}
     New Context    viewport={'width': 1920, 'height': 1080}
     New Page    ${url}
@@ -158,67 +132,21 @@ Generated Test
     Close Browser
 ```
 
-**CRITICAL: VIEWPORT CONFIGURATION**
-Headless Chromium's default window is 800x600, which causes element detection failures —
-"viewport=None" does NOT fix this (it only disables Playwright's viewport emulation, not
-the underlying window size). You MUST include an explicit desktop-sized
-"New Context    viewport={'width': 1920, 'height': 1080}" after "New Browser" and before "New Page".
-
-**Correct Order:**
-1. New Browser    ${browser}    headless=${headless}
-2. New Context    viewport={'width': 1920, 'height': 1080}    ← REQUIRED
-3. New Page    ${url}
-
-**VARIABLE DECLARATION RULES:**
-1. ALL variables must be declared in *** Variables *** section
-2. Browser config: ${browser}, ${headless}
-3. Locators: ${element_name_locator}
-4. Retrieved values: ${variable_name}
-
-**KEYWORD SYNTAX:**
-
-New Browser (NO options parameter):
-    New Browser    chromium    headless=True
-    Note: Browser Library uses 'browser' and 'headless' parameters, NOT 'options'
-
-New Context (viewport configuration):
-    New Context    viewport={'width': 1920, 'height': 1080}
-
-New Page:
-    New Page    <url>
-
-Fill Text:
-    Fill Text    ${locator}    <text>
-
-Keyboard Key (for search):
-    Keyboard Key    press    Enter
-
-Click:
-    Click    ${locator}
-
-Get Text (store in variable):
-    ${result}=    Get Text    ${locator}
-    Log    Retrieved: ${result}
-
-Wait For Elements State:
-    Wait For Elements State    ${locator}    visible    timeout=10s
-
-Close Browser:
-    Close Browser
-
-**CRITICAL RULES:**
-1. Always use New Browser before New Context before New Page
-2. MUST include "New Context    viewport={'width': 1920, 'height': 1080}" for proper element detection
-3. Browser Library uses 'browser' and 'headless' parameters (NOT 'options')
-4. Browser Library auto-waits, so explicit waits are rarely needed
-5. Prefix RAW CSS selectors with `css=` (e.g. `css=#searchBox`, `css=.btn`) — a bare `#` at the
+**RULES:**
+1. Browser Library uses 'browser' and 'headless' parameters (NOT 'options')
+2. Browser Library auto-waits, so explicit waits are rarely needed
+3. Prefix RAW CSS selectors with `css=` (e.g. `css=#searchBox`, `css=.btn`) — a bare `#` at the
    start of a variable value is parsed as a Robot Framework comment and the locator becomes empty.
    NEVER add `css=` to a locator that already has a strategy prefix (`id=`, `xpath=`, `text=`,
    `role=`, `data-testid=`) — use it as-is; `css=id=searchBox` is not valid CSS and fails
 
 **KEYWORD REFERENCE:**
-Common keywords: New Browser, New Context, New Page, Fill Text, Click, Get Text,
-Keyboard Key, Wait For Elements State, Close Browser
+Common keywords:
+    Fill Text    ${locator}    <text>
+    Keyboard Key    press    Enter
+    Click    ${locator}
+    ${result}=    Get Text    ${locator}
+    Wait For Elements State    ${locator}    visible    timeout=10s
 """
             # NOTE: the Tom Select recipe lives in the DROPDOWN_HANDLING prompt
             # component (conditional assembly block) — not here (Task 24R F1/F2

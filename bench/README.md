@@ -143,8 +143,11 @@ mid-run, check `workflow_metrics` for strays from that time window.
 ## Gating a bench
 
 `bench/gate.py` gives one verdict for a bench CSV. It compares the CSV with the one
-baseline, `bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv`, and reads only
-`bench/baselines/`, `bench/runs/` and `logs/` — no database, no network.
+baseline of its model — `BASELINE_CSVS` in `bench/gate_inputs.py`, picked by the `online_model` in the CSV's
+`.meta.json`; for `gemini-3.8-flash` that is
+`bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv` — and reads only
+`bench/baselines/`, `bench/runs/` and `logs/` — no database, no network. A model without a baseline is
+`REFUSED`, and the line names the model and the known ones.
 The baseline CSV, its `.meta.json` and its run captures are local files: bench data is never committed
 (see `.gitignore`), so on a machine without them the gate cannot compare and exits 2 (`REFUSED`).
 
@@ -168,13 +171,13 @@ when it cannot compare:
 Reported, never gated: the verified pass rate (passes minus hollow passes), passes read by
 a numeric id, dollars, the browser-use cache share, the median paired token change, and the
 number of 429 / 503 log lines in the bench's window (it says whether timing can be trusted;
-timing is compared with `bench.report` against `2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv`).
+timing is compared with `bench.report` against the same baseline, the one the gate's second line names).
 
 **Provider misses.** A run whose generation ended on a temporary provider failure — a 429, a
 5xx, a timeout or a connection error (its `test_runs.error_message` is one of the provider
 sentences, or a raw `litellm.RateLimitError` / `ServiceUnavailableError` /
-`InternalServerError` / `Timeout` / `APIConnectionError`) — is not a framework failure; a 400
-or a setup error is. The gate writes a
+`InternalServerError` / `Timeout` / `APIConnectionError`) — is not a framework failure; a 400,
+a setup error or an OpenRouter refusal (401 / 402 / 403 / 404) is. The gate writes a
 one-query `--queries` file per missed query under `bench/private/gate-reruns/<csv stem>/`,
 prints the `run_bench.py` command for each, and exits 2 until they are re-run (1 if another
 gate already fails; a TOKENS fail waits as PENDING until then):

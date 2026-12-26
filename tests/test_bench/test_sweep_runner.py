@@ -167,6 +167,15 @@ class TestRunSweep:
         assert row["outcome"] == "handled"
         assert row["hollow"] == ["A_SHAPE", "B_SHAPE"]
 
+    @pytest.mark.parametrize("note, outcome", [
+        ("", "handled"), ("    # Your request says 20, the page showed 55\n", "page_number")])
+    def test_a_run_on_the_pages_number_is_never_handled(self, tmp_path, note, outcome):
+        for name, query, generated, judged in (("a", PASS_Q, _gen_events(), _judge_events()),
+                                               ("b", FAIL_Q, _gen_events("failed"), None)):
+            rig = _Rig(tmp_path / name, generated, judged, robot_code=ROBOT + note, error_message="BUG here")
+            (row,) = rig.run([query])
+            assert row["outcome"] == outcome
+
     def test_judge_refused_reason_is_recorded(self, tmp_path):
         rig = _Rig(tmp_path, _gen_events(), _judge_events(),
                    robot_code="*** Test Cases ***\nA\n    Log    x\nB\n    Log    y\n")
