@@ -1386,7 +1386,7 @@ export default function TestsPage() {
               isEmpty={tests.length === 0}
               firstRun={firstRun}
               message={noTestsMessage(debouncedSearch, groupFilter, tab)}
-              onGenerate={() => navigate('/generate')}
+              onGenerate={() => { void navigate('/generate') }}
             />
             {!error && tests.length > 0 && (
               <div className={`transition-opacity duration-200 ${loading ? 'pointer-events-none opacity-50' : 'opacity-100'}`}>

@@ -1210,6 +1210,14 @@ describe('HistoryPage — the run id line under the description (never truncated
     expect(screen.queryByTitle(`In group ${name}`)).toBeNull()
   })
 
+  it('lets a web address inside a description break, so it stays on the visible line', async () => {
+    const query = 'Open https://books.toscrape.com, note the titles of all the books'
+    setupList([{ ...RUN_A, user_query: query }])
+    renderPage()
+
+    expect(await screen.findByText(query)).toHaveClass('break-all')
+  })
+
   it('shows each row’s FULL id and copies the CLICKED row’s id, without opening its drawer', async () => {
     const writeText = stubClipboard()
     setupList([RUN_A, RUN_B])
