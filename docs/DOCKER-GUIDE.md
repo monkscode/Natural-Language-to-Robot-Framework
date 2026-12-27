@@ -169,6 +169,10 @@ See the [full configuration reference](#configuration-reference) at the bottom o
 
 ### Step 3 — Start the app
 
+> **Vertex AI?** With `MODEL_PROVIDER=vertex`, use `docker compose -f docker-compose.yml -f docker-compose.vertex.yml up -d`
+> here and everywhere below where this guide says `docker compose up -d`, also after an update. Without the second file the
+> containers start without your `credentials.json` and generation fails.
+
 ```bash
 docker compose up -d
 ```
@@ -213,13 +217,15 @@ docker compose up -d
 
 ### Update to a newer version
 
-1. Edit `.env` and change the four image tags to the new version.
+1. Edit `.env` and change the four image tags to the new version, all four to the same one: the services are built and tested together.
 2. Run:
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
+
+On Vertex AI, start with both files, as in Step 3.
 
 Your data is preserved. Only the container images are replaced.
 
