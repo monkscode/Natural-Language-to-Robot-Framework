@@ -263,7 +263,7 @@ no password is promoted without a prompt; that account signs in with Google. Ope
 **[http://localhost:3000](http://localhost:3000)** and sign in; you land on the **Tests**
 page. Open **Generate** in the sidebar. Every other signup sees "Your access is pending
 approval" until an admin approves it under **Access**. If somebody forgets their
-password, [set a new one on the host](docs/CONFIGURATION.md#admin_emails). Then:
+password, [set a new one on the host](docs/CONFIGURATION.md#a-forgotten-password). Then:
 
 1. Enter a description:
    ```text
