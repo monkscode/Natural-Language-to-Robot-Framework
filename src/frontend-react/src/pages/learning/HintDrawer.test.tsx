@@ -24,7 +24,7 @@
  * route, so no Router is involved.
  */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 
 vi.mock('@/auth/AuthContext', () => ({ useAuth: vi.fn() }))
 vi.mock('@/lib/useFetch', () => ({ useFetch: vi.fn() }))
@@ -358,7 +358,7 @@ describe('status badge covers every active/disabled combination', () => {
 })
 
 describe('the edit form (saveEdit)', () => {
-  function renderForEdit(hint: Record<string, unknown> = {}, opts: { reload?: ReturnType<typeof vi.fn>; onChanged?: ReturnType<typeof vi.fn>; id?: number } = {}) {
+  function renderForEdit(hint: Record<string, unknown> = {}, opts: { reload?: Mock; onChanged?: Mock; id?: number } = {}) {
     const reload = opts.reload ?? vi.fn()
     const onChanged = opts.onChanged ?? vi.fn()
     mockUseAuth.mockReturnValue({
@@ -422,7 +422,7 @@ describe('the edit form (saveEdit)', () => {
 })
 
 describe('lifecycle actions (unflag / retract / reactivate)', () => {
-  function renderLifecycle(hint: Record<string, unknown>, opts: { reload?: ReturnType<typeof vi.fn>; onChanged?: ReturnType<typeof vi.fn>; id?: number } = {}) {
+  function renderLifecycle(hint: Record<string, unknown>, opts: { reload?: Mock; onChanged?: Mock; id?: number } = {}) {
     const reload = opts.reload ?? vi.fn()
     const onChanged = opts.onChanged ?? vi.fn()
     mockUseAuth.mockReturnValue({

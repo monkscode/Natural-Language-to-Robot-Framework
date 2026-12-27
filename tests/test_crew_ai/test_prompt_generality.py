@@ -68,11 +68,62 @@ class TestSearchEnterRule:
         for brand in ("flipkart", "amazon", "google"):
             assert brand not in rules
 
-    def test_web_search_default_url_rule_stays(self):
-        """Unchanged neighbor: the no-URL web-search fallback (output rule 5)
-        is a different rule and stays."""
-        assert "https://www.google.com" in PromptComponents.PLANNING_OUTPUT_RULES
+    def test_no_site_rule_replaces_the_search_engine_fallback(self):
+        """#225: output rule 5 no longer sends a site-less search to a search
+        engine (headless Google answers with a CAPTCHA); it plans no page."""
+        rules = PromptComponents.PLANNING_OUTPUT_RULES
+        assert ("5.  If the query names no website (no URL and no site name), do not choose one: "
+                "plan no step that opens a page.") in rules
+        assert "google" not in rules.lower()
 
     def test_exception_reaches_composed_description(self):
         desc = _capture_plan_description()
         assert "explicitly asks to click" in desc
+
+
+class TestPlannerMissionStaysExplicitOnly:
+    """#223: the "junior test engineer" mission and the "log in" sentence
+    (add navigate / username / password / submit steps) told the planner to
+    add steps the user never asked for, against the explicit-only rules."""
+
+    def test_mission_asks_for_a_step_by_step_plan_only(self):
+        desc = _capture_plan_description()
+        assert "decompose it into a step-by-step test plan.\n" in desc
+        assert "junior test engineer" not in desc
+
+    def test_explicitness_principle_drops_the_log_in_expansion(self):
+        desc = _capture_plan_description()
+        assert ("1.  **Explicitness:** Your plan must be explicit. "
+                "Do not assume any prior context.\n") in desc
+        assert 'If a user says "log in"' not in desc
+
+
+class TestCheckRule:
+    """#223 row 2: output rule 3 sent every check to a Python `Should Be True`;
+    q06 wrote `'Cierra' in $table_rows` on a list of joined rows, always False.
+    Rule 3 now sends a text check to `Get Text` and keeps `Should Be True` for
+    numbers, counts, comparisons and must-not checks."""
+
+    NEW = ("3.  A check that text contains, only has or says the user's words is a `Get Text` step "
+           "on the element that shows the text (on many rows: the rows), with the words in 'value'. "
+           'Use "Should Be True" with a "condition_expression" key only for numbers, counts, '
+           "comparisons (more than, less than, equal to a value) and text that must NOT contain the words.")
+    OLD = '3.  For validation steps, use "Should Be True" keyword with a "condition_expression" key.'
+
+    def test_new_rule_3_is_a_whole_line(self):
+        assert self.NEW in PromptComponents.PLANNING_OUTPUT_RULES.splitlines()
+
+    def test_old_rule_3_is_gone(self):
+        assert self.OLD not in PromptComponents.PLANNING_OUTPUT_RULES
+
+    def test_rules_stay_numbered_1_to_6_in_order(self):
+        lines = PromptComponents.PLANNING_OUTPUT_RULES.splitlines()
+        positions = []
+        for n in range(1, 7):
+            hits = [i for i, line in enumerate(lines) if line.startswith(f"{n}.  ")]
+            assert len(hits) == 1, (n, hits)
+            positions.append(hits[0])
+        assert positions == sorted(positions)
+
+    def test_new_rule_reaches_composed_description_once(self):
+        assert _capture_plan_description().count(self.NEW) == 1

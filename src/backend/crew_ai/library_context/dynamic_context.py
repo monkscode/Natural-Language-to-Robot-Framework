@@ -247,17 +247,11 @@ class DynamicLibraryDocumentation:
             library_display = self.library_name
         
         # Generate minimal context with action categories only
-        context = f"--- {library_display.upper()} ACTION CATEGORIES ---\n\n"
-        context += "Available action types for test planning:\n\n"
-        context += "• Browser Management: Opening/closing browsers, navigation\n"
-        context += "• Element Interaction: Clicking, inputting text, selecting options\n"
-        context += "• Data Extraction: Getting text, attributes, URLs\n"
-        context += "• Keyboard Actions: Pressing keys, keyboard combinations\n"
-        context += "• Waiting: Waiting for elements, conditions\n"
-        context += "• Validation: Assertions and checks\n\n"
-        context += "Note: Focus on HIGH-LEVEL test steps. The Code Assembler will handle keyword details.\n"
-        
-        return context
+        return (
+            f"--- {library_display.upper()} ACTION CATEGORIES ---\n"
+            "Opening/closing browsers, navigation; clicking, inputting text, selecting options, uploading files; "
+            "getting text, attributes, URLs; pressing keys; waiting for elements, conditions; assertions and checks.\n"
+        )
     
     def _get_generic_locator_guide(self) -> str:
         """Fallback locator guide if extraction fails. Browser Library is the

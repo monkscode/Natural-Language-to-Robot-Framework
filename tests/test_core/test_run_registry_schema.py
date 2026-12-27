@@ -14,16 +14,6 @@ from src.backend.core.config import settings
 
 pytestmark = pytest.mark.integration
 
-_OLD_SHAPE = """
-    CREATE TABLE run_groups (
-        group_id   TEXT PRIMARY KEY,
-        name       TEXT NOT NULL,
-        user_id    TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-"""
-
 
 @pytest.fixture
 def scratch():
@@ -53,62 +43,6 @@ def _columns(admin, schema):
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema = %s AND table_name = 'run_groups'", (schema,)
     ).fetchall())
-
-
-def test_empty_pre_release_table_is_replaced(scratch):
-    """A database that ran PR #94's branch keeps the per-user table. CREATE
-    TABLE IF NOT EXISTS is a no-op there, so the name index fails with
-    UndefinedColumn and the whole registry becomes unconstructable."""
-    from src.backend.core.run_registry import RunRegistry
-    schema, dsn, admin = scratch
-    admin.execute(f"SET search_path TO {schema}")
-    admin.execute(_OLD_SHAPE)
-    assert "user_id" in _columns(admin, schema)
-
-    reg = RunRegistry(dsn=dsn)
-    try:
-        cols = _columns(admin, schema)
-        assert "org_id" in cols and "created_by" in cols
-        assert "user_id" not in cols
-        assert "visibility" not in cols, "folders no longer carry a visibility"
-    finally:
-        reg.close()
-
-
-def test_a_non_empty_pre_release_table_is_refused_not_dropped(scratch):
-    """The guard is 'old shape AND empty'. A row means someone's folders are
-    in there and a human has to decide — never a silent delete."""
-    from src.backend.core.run_registry import RunRegistry
-    schema, dsn, admin = scratch
-    admin.execute(f"SET search_path TO {schema}")
-    admin.execute(_OLD_SHAPE)
-    admin.execute(
-        "INSERT INTO run_groups (group_id, name, user_id) VALUES (%s, %s, %s)",
-        (str(uuid.uuid4()), "Precious", "u1"))
-
-    with pytest.raises(Exception) as exc:
-        RunRegistry(dsn=dsn).close()
-    assert "pre-release" in str(exc.value)
-    assert admin.execute("SELECT count(*) FROM run_groups").fetchone()[0] == 1
-
-
-def test_dropping_the_pre_release_table_logs_a_warning(scratch, caplog):
-    """The DROP is the guarded block's only branch that changes the
-    database. Without a registered notice handler, psycopg discards its
-    RAISE NOTICE and the drop leaves no trace anywhere."""
-    from src.backend.core.run_registry import RunRegistry
-    schema, dsn, admin = scratch
-    admin.execute(f"SET search_path TO {schema}")
-    admin.execute(_OLD_SHAPE)
-
-    with caplog.at_level("WARNING", logger="src.backend.core.run_registry"):
-        reg = RunRegistry(dsn=dsn)
-    try:
-        warnings = [r.getMessage() for r in caplog.records
-                    if r.levelname == "WARNING"]
-        assert any("run_groups" in m for m in warnings), warnings
-    finally:
-        reg.close()
 
 
 def test_current_shape_is_left_alone_and_construction_is_idempotent(scratch):
@@ -404,82 +338,6 @@ def test_folder_names_are_unique_per_org(scratch):
         (schema,)).fetchone()
     assert predicate is not None and predicate[0] is False, (
         "the name index must cover every folder, not a subset of them")
-
-
-def test_a_visibility_carrying_table_is_migrated_in_place(scratch):
-    """A database that ran the pre-2026-08-23 branch still has `visibility`,
-    and may hold a private "Checkout" beside an org "Checkout" — legal then,
-    a collision now. The migration renames the loser rather than deleting it,
-    and leaves the SHARED one holding the name the org already knows.
-    """
-    from src.backend.core.run_registry import RunRegistry
-    schema, dsn, admin = scratch
-    admin.execute(
-        f"CREATE TABLE {schema}.run_groups ("
-        " group_id TEXT PRIMARY KEY, org_id TEXT NOT NULL,"
-        " created_by TEXT NOT NULL, name TEXT NOT NULL,"
-        " visibility TEXT NOT NULL DEFAULT 'org',"
-        " created_at TIMESTAMPTZ NOT NULL DEFAULT now(),"
-        " updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
-    admin.execute(
-        f"INSERT INTO {schema}.run_groups (group_id, org_id, created_by, name, visibility)"
-        " VALUES ('g-shared', 'org-1', 'u-alice', 'Checkout', 'org'),"
-        "        ('g-secret', 'org-1', 'u-bob',   'checkout', 'private'),"
-        "        ('g-other',  'org-2', 'u-alice', 'Checkout', 'private')")
-
-    RunRegistry(dsn=dsn).close()
-
-    cols = {r[0] for r in admin.execute(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = %s AND table_name = 'run_groups'", (schema,)).fetchall()}
-    assert "visibility" not in cols, "the visibility column must be gone"
-
-    rows = dict(admin.execute(
-        f"SELECT group_id, name FROM {schema}.run_groups").fetchall())
-    assert len(rows) == 3, "no folder may be deleted by the migration"
-    assert rows["g-shared"] == "Checkout", "the shared folder keeps its name"
-    assert rows["g-secret"].startswith("checkout ("), rows["g-secret"]
-    assert rows["g-other"] == "Checkout", "a different org is a different name"
-
-    # Idempotent: a second construction is a no-op, not a second rename.
-    RunRegistry(dsn=dsn).close()
-    assert dict(admin.execute(
-        f"SELECT group_id, name FROM {schema}.run_groups").fetchall()) == rows
-
-
-def test_the_migration_cannot_reach_a_schema_behind_this_one(scratch):
-    """Its DROP INDEX statements are pinned to the schema that owns
-    run_groups, not resolved through search_path.
-
-    An unqualified DROP INDEX resolves like any other unqualified name, so on
-    a connection whose search_path is `<isolated>,public` it walks PAST the
-    isolated schema and drops public's index — measured 2026-08-22, and it is
-    how six of this suite's fixtures are configured. That would delete the
-    live index from under a running app on every suite run, which is the one
-    thing the fixtures exist to prevent.
-    """
-    from src.backend.core.run_registry import RunRegistry
-    schema, dsn, admin = scratch
-    behind = f"{schema}_behind"
-    admin.execute(f"CREATE SCHEMA {behind}")
-    try:
-        admin.execute(f"CREATE TABLE {behind}.run_groups (group_id TEXT PRIMARY KEY,"
-                      " org_id TEXT, created_by TEXT, name TEXT, visibility TEXT)")
-        admin.execute("CREATE UNIQUE INDEX idx_run_groups_private_org_name"
-                      f" ON {behind}.run_groups (org_id, created_by, lower(name))"
-                      " WHERE visibility = 'private'")
-
-        sep = "&" if "?" in settings.DATABASE_URL else "?"
-        layered = settings.DATABASE_URL + (
-            f"{sep}options=-c%20search_path%3D{schema},{behind}")
-        RunRegistry(dsn=layered).close()
-
-        assert "idx_run_groups_private_org_name" in _indexes(admin, behind), (
-            "the migration reached past its own schema and deleted the index "
-            "belonging to the schema behind it on the search path")
-        assert "idx_run_groups_org_name" in _indexes(admin, schema)
-    finally:
-        admin.execute(f"DROP SCHEMA IF EXISTS {behind} CASCADE")
 
 
 def test_a_folder_name_is_free_again_in_another_org(scratch):

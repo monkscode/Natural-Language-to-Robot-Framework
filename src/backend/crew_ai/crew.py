@@ -2,13 +2,14 @@ from crewai import Crew, Process
 from src.backend.crew_ai.agents import RobotAgents
 from pydantic import ValidationError
 from src.backend.crew_ai.tasks import RobotTasks, PlanOutput, _extract_json_by_key
-from src.backend.crew_ai.element_identification import identify_elements
+from src.backend.crew_ai.element_identification import identify_elements, extract_plan_url
 from src.backend.crew_ai.llm_output_cleaner import LLMOutputCleaner
 from src.backend.crew_ai.callbacks import get_crew_callbacks
 from src.backend.core.workflow_metrics import WorkflowMetrics, count_tokens
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from datetime import datetime
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 import json
 import os
 import re
@@ -25,7 +26,7 @@ class RunCrewResult(NamedTuple):
     A NamedTuple rather than a plain tuple so callers can read fields by name
     while every existing positional access keeps working. Members 0-4 are in
     their original order for exactly that reason; the additions are appended
-    rather than inserted (change_waits, not_found, secret_fields and option_cells are more appended members).
+    rather than inserted (change_waits, not_found, secret_fields, option_cells, plan_steps and page_counts are more appended members).
 
     shared_llm sits last despite being the more useful handle: llm_monitor is
     index 4 in released code and in test assertions, and reordering to put the
@@ -44,6 +45,8 @@ class RunCrewResult(NamedTuple):
     not_found: tuple = ()          # elements without a working locator, with the cause — kept beside the steps
     secret_fields: tuple = ()      # #166: ((locator, NAME or None), ...) per plan typing step — kept beside the steps
     option_cells: tuple = ()       # Task 6: recorded dropdown option locators (Robot-escaped) the assembled test must hold
+    plan_steps: tuple = ()         # the plan's steps with their locators, as the assembler got them — for the gate's plan check
+    page_counts: tuple = ()        # counts whose number the page does not show — kept beside the steps (_page_counts)
 
 # CrewAI log file path and rotation settings
 CREWAI_LOG_FILE = "logs/crewai.log.txt"  # CrewAI appends .txt to paths not ending in .json/.txt
@@ -143,6 +146,48 @@ def extract_url_from_query(query: str) -> str | None:
     return None
 
 
+NO_SITE_MESSAGE = (
+    'Your request names no website, so there is nowhere to search. Add the site to your request, '
+    'for example: "Open https://en.wikipedia.org and search for robot framework tutorials".'
+)
+
+# A search-engine home host; the captured group is the word a query uses to ask for that engine.
+_ENGINE_HOME_RE = re.compile(
+    r"(?:www\.)?(?:(google)\.[a-z]{2,3}(?:\.[a-z]{2})?|(bing|duckduckgo)\.com|(?:search\.)?(yahoo)\.com)")
+# Only an engine's front or results page counts; www.google.com/gmail/ or /maps is an app page, not a search page.
+_ENGINE_PAGE_PATHS = frozenset({"", "/search", "/html"})
+
+
+class NoSiteNamedError(Exception):
+    """The request names no website (#225); its message is NO_SITE_MESSAGE."""
+
+
+def names_no_site(plan_steps: list[dict], query: str) -> bool:
+    """True when neither the request nor the plan names a site to open (#225).
+
+    A site-less search sent to a search engine gets a CAPTCHA in a headless
+    browser, so the run would fail silently. A plan URL
+    still counts as "no site" when it is an engine front page or results page the user never named
+    ("Open Google and search ..." names one; mail.google.com is not a home).
+    """
+    if extract_url_from_query(query) is not None:
+        return False
+    plan_url = extract_plan_url(plan_steps)  # without the query: the plan alone
+    if plan_url is None:
+        return True
+    # The browser service completes a missing scheme, so "www.google.com" is a home too.
+    try:
+        parts = urlsplit(plan_url if "://" in plan_url else "//" + plan_url)
+        host = parts.hostname or ""
+    except ValueError:  # e.g. "http://[x": an unparsable URL is not an engine home
+        return False
+    match = _ENGINE_HOME_RE.fullmatch(host)
+    if match is None or parts.path.rstrip("/").lower() not in _ENGINE_PAGE_PATHS:
+        return False
+    engine_word = next(group for group in match.groups() if group)
+    return re.search(rf"\b{engine_word}\b", query, re.IGNORECASE) is None
+
+
 def _validated_plan_steps(raw_steps: list) -> list:
     """Re-validate fallback-path steps through PlanOutput.
 
@@ -207,7 +252,7 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
 
     Args:
         query: User's natural language test description
-        model_provider: "local", "gemini", or "vertex"
+        model_provider: "local", "gemini", "vertex" or "openrouter"
         model_name: Model identifier
         workflow_id: Unique workflow identifier for metrics tracking
 
@@ -538,6 +583,9 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
             except ValueError:
                 _raise_salvage_give_up(agents.planner_llm)
                 raise
+            if names_no_site(plan_step_dicts, query):
+                logger.info("🛑 Request names no website; stopping before element identification (#225)")
+                raise NoSiteNamedError(NO_SITE_MESSAGE)
 
             # ── Deterministic element stage (Task 16) ──
             # ONE batch tool call, full contract merged onto the steps; tool
@@ -615,8 +663,12 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
                 tuple(identification.get("not_found") or ()),
                 tuple(identification.get("secret_fields") or ()),
                 tuple(identification.get("option_cells") or ()),
+                tuple(identification.get("steps") or ()),
+                tuple(identification.get("page_counts") or ()),
             )
 
+        except NoSiteNamedError:  # a user-input stop, already logged at INFO: not a workflow failure
+            raise
         except Exception as e:
             error_msg = str(e)
 

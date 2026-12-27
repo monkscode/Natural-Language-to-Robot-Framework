@@ -143,8 +143,12 @@ mid-run, check `workflow_metrics` for strays from that time window.
 ## Gating a bench
 
 `bench/gate.py` gives one verdict for a bench CSV. It compares the CSV with the one
-baseline, `bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv`, and reads only
-`bench/baselines/`, `bench/runs/` and `logs/` — no database, no network.
+baseline of its model — `BASELINE_CSVS` in `bench/gate_inputs.py`, picked by the `online_model` in the CSV's
+`.meta.json`; for `gemini-3.8-flash` that is
+`bench/baselines/2026-12-27-release1-5725d0c-bs-9be5a4d-gemini-3.8-flash.csv`, for `meta/muse-ember-1.1`
+`bench/baselines/2026-12-27-release1-5725d0c-bs-9be5a4d-muse-ember-1.1.csv` — and reads only
+`bench/baselines/`, `bench/runs/` and `logs/` — no database, no network. A model without a baseline is
+`REFUSED`, and the line names the model and the known ones.
 The baseline CSV, its `.meta.json` and its run captures are local files: bench data is never committed
 (see `.gitignore`), so on a machine without them the gate cannot compare and exits 2 (`REFUSED`).
 
@@ -162,19 +166,19 @@ when it cannot compare:
 | LOCATOR | every generated run has `locator_success_rate` 1.0 |
 | FLAKE | `flake_retries - dryrun_repairs` is 0 on every generated run |
 | SALVAGE | no crewai Converter (salvage) call in any run's traces, and every generated run's planner answer is captured and parses (a generated run with no planner answer in its traces makes the line CANNOT) |
-| TOKENS (x4) | crewai prompt <= +10%, crewai completion <= +15%, browser-use prompt <= +5%, browser-use completion <= +15% (sum of per-query medians vs the baseline; a query whose own baseline runs spread more than 25%, or whose candidate median is 0, is listed, not summed; a family whose summed medians fall more than 25% below the baseline reads CANNOT — a lost measurement until shown otherwise) |
+| TOKENS (x4) | crewai prompt <= +10%, crewai completion <= +15%, browser-use prompt <= +5%, browser-use completion <= +15% (sum of per-query medians vs the baseline; a query whose own baseline runs spread more than 25%, or whose candidate median is 0, is listed, not summed; a family whose summed medians fall more than 25% below the baseline reads CANNOT — a lost measurement until shown otherwise; crewai completion is counted with each PLANNER answer's whitespace outside strings removed — billed tokens x one-line / actual characters, never for another call, and only when the run's trace rows add up to its billed total (else the billed value, and the runs that fell back are listed; a run whose trace rows carry no per-call counts keeps the billed value and is not listed) — because gemini-3.8-flash pretty-prints the same answer on unchanged code, and the billed figure is printed beside it, on its CANNOT line too) |
 | HOLLOW | no hollow pass outside the registry {(q05, READ_LOCATOR_IS_THE_ANSWER)} (`src/backend/core/pass_quality.py`) |
 
 Reported, never gated: the verified pass rate (passes minus hollow passes), passes read by
 a numeric id, dollars, the browser-use cache share, the median paired token change, and the
 number of 429 / 503 log lines in the bench's window (it says whether timing can be trusted;
-timing is compared with `bench.report` against `2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv`).
+timing is compared with `bench.report` against the same baseline, the one the gate's second line names).
 
 **Provider misses.** A run whose generation ended on a temporary provider failure — a 429, a
 5xx, a timeout or a connection error (its `test_runs.error_message` is one of the provider
 sentences, or a raw `litellm.RateLimitError` / `ServiceUnavailableError` /
-`InternalServerError` / `Timeout` / `APIConnectionError`) — is not a framework failure; a 400
-or a setup error is. The gate writes a
+`InternalServerError` / `Timeout` / `APIConnectionError`) — is not a framework failure; a 400,
+a setup error or an OpenRouter refusal (401 / 402 / 403 / 404) is. The gate writes a
 one-query `--queries` file per missed query under `bench/private/gate-reruns/<csv stem>/`,
 prints the `run_bench.py` command for each, and exits 2 until they are re-run (1 if another
 gate already fails; a TOKENS fail waits as PENDING until then):

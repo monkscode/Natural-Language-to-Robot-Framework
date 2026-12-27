@@ -236,13 +236,9 @@ More Docker-specific fixes: [Docker Guide → Troubleshooting](DOCKER-GUIDE.md#t
 - Model performance
 
 **Solutions:**
-1. Use faster models:
-   ```env
-   ONLINE_MODEL=gemini-2.5-flash
-   ```
-2. Simplify your query
-3. Check network connectivity
-4. Consider using local models (Ollama)
+1. Simplify your query
+2. Check network connectivity
+3. Consider using local models (Ollama)
 
 ### High memory usage
 

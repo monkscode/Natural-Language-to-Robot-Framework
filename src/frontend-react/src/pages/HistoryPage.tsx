@@ -197,6 +197,14 @@ function drawerCodeBody(detailError: string, d: RunDetail | null): ReactNode {
       </pre>
     )
   }
+  // Only a generation failure has a message and no code; a legacy no-code run predates the stored message.
+  if (d.error_message) {
+    return (
+      <p className="rounded-md border border-dashed px-3 py-6 text-center text-xs italic text-muted-foreground">
+        No code — this run stopped before a test was written.
+      </p>
+    )
+  }
   return (
     <p className="rounded-md border border-dashed px-3 py-6 text-center text-xs italic text-muted-foreground">
       No stored code — this run predates code persistence.
@@ -232,13 +240,13 @@ function ResultTestChip({ run }: Readonly<{ run: Run }>) {
   const version = versionLabel(run.test_version_n ?? null)
   const echoesTheRow = label === (run.user_query ?? '').trim()
   return (
-    <span className="shrink-0" title={`Test: ${label} — ${version.title}`}>
+    <span className="max-w-full shrink-0 xl:max-w-[40%]" title={`Test: ${label} — ${version.title}`}>
       {/* FlaskConical is the sidebar's own Tests icon, so the chip reads as
           "this belongs to a test" in the vocabulary the nav already taught. */}
-      <Badge variant="outline" className="gap-1 text-xs font-normal text-muted-foreground">
-        <FlaskConical className="h-3 w-3" />
+      <Badge variant="outline" className="max-w-full gap-1 overflow-hidden text-xs font-normal text-muted-foreground">
+        <FlaskConical className="h-3 w-3 shrink-0" />
         {!echoesTheRow && <span className="max-w-[10rem] truncate">{label}</span>}
-        <span>{version.text}</span>
+        <span className={echoesTheRow ? 'truncate' : 'shrink-0'}>{version.text}</span>
       </Badge>
     </span>
   )
@@ -776,7 +784,6 @@ function RunsTableHead({ selectMode, showAuthor, allVisibleSelected, someVisible
         {showAuthor && (
           <th className="w-44 py-2.5 px-4 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground hidden lg:table-cell">Ran by</th>
         )}
-        <th className="w-[320px] py-2.5 px-4 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground hidden md:table-cell">ID</th>
         <th className="w-24 py-2.5 px-4 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground hidden sm:table-cell">When</th>
         <th className="w-20 py-2.5 px-4"></th>
         <th className="w-9 py-2.5 pr-3"></th>
@@ -1270,7 +1277,8 @@ export default function HistoryPage() {
                       )}
                       <td className="py-3 px-4">{STATUS_BADGE[row.status] ?? row.status}</td>
                       <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
+                        {/* Below xl the cell is narrow: the chip may take a line of its own. */}
+                        <div className="flex flex-wrap items-center gap-x-2 xl:flex-nowrap">
                           {/* What the re-run pill used to be (spec 7.5).
                               Lineage between two RESULTS is gone as a
                               concept; lineage to the TEST replaces it. The
@@ -1295,13 +1303,26 @@ export default function HistoryPage() {
                               {row.user_query || <span className="text-muted-foreground italic">Pasted code run</span>}
                             </span>
                           </button>
+                        </div>
+                        <div className="mt-1 hidden flex-wrap items-center gap-x-2 gap-y-1 md:flex">
+                          {/* break-all: a narrow cell wraps the id, never cuts it. */}
+                          <button
+                            type="button"
+                            className="min-w-0 break-all text-left font-mono text-xs text-muted-foreground hover:text-foreground"
+                            title="Click to copy the run id"
+                            onClick={e => { e.stopPropagation(); void copyText(row.run_id, `id-${row.run_id}`) }}
+                          >
+                            {row.run_id}{copied === `id-${row.run_id}` ? ' ✓' : ''}
+                          </button>
                           {!groupFilter && row.group_name && (
-                            <span
-                              className="hidden shrink-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground lg:inline-flex"
-                              title={`In group ${row.group_name}`}
-                            >
-                              <Folder className="h-3 w-3" />
-                              {row.group_name}
+                            <span className="flex min-w-0 grow basis-24">
+                              <span
+                                className="inline-flex min-w-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                                title={`In group ${row.group_name}`}
+                              >
+                                <Folder className="h-3 w-3 shrink-0" />
+                                <span className="truncate">{row.group_name}</span>
+                              </span>
                             </span>
                           )}
                         </div>
@@ -1328,16 +1349,6 @@ export default function HistoryPage() {
                           ) : '—'}
                         </td>
                       )}
-                      <td className="py-3 px-4 hidden md:table-cell">
-                        <button
-                          type="button"
-                          className="whitespace-nowrap font-mono text-xs text-muted-foreground hover:text-foreground"
-                          title="Click to copy the run id"
-                          onClick={e => { e.stopPropagation(); void copyText(row.run_id, `id-${row.run_id}`) }}
-                        >
-                          {row.run_id}{copied === `id-${row.run_id}` ? ' ✓' : ''}
-                        </button>
-                      </td>
                       <td
                         className="py-3 px-4 text-xs text-muted-foreground hidden sm:table-cell whitespace-nowrap"
                         title={formatDate(row.created_at)}

@@ -8,8 +8,9 @@ it covers structlog-native calls AND stdlib records routed through
 ProcessorFormatter's foreign_pre_chain — one place, no call-site discipline needed.
 
 What it masks: Google API keys by shape; `key=` / `token=` / `password=` style
-assignments, JSON fields and Bearer tokens; private-key blocks; and, since #131, typed
-values (`fill("<value>")` calls and a password field's `value="<value>"`) cut per line.
+assignments, JSON fields and Bearer tokens; private-key blocks; since #131, typed
+values (`fill("<value>")` calls and a password field's `value="<value>"`) cut per line;
+and the account id OpenRouter puts in its error bodies.
 Each mask hides the secret and keeps the surrounding diagnostic text, because an error
 that redacts its own context is unusable.
 
@@ -20,7 +21,8 @@ covers those; it must be attached to the HANDLER, because logger-level filters d
 not run for records that propagate up from a child logger.
 
 Referenced by: config/logging_config.py, services/workflow_service.py,
-               crew_ai/optimization/failure_analyzer.py.
+               crew_ai/optimization/failure_analyzer.py, crew_ai/optimization/feedback_loop.py,
+               api/learning_endpoints.py.
 Depends on: logging, re, traceback (stdlib only — this must never fail to import).
 """
 import logging
@@ -54,6 +56,11 @@ _QUERY_SECRET = re.compile(
 )
 
 _BEARER = re.compile(r"(Bearer\s+)([A-Za-z0-9._\-]+)", re.IGNORECASE)
+
+# OpenRouter's error body names the account beside the error: "user_id":"user_2abc...". The closing quote is not
+# required (a log line cuts the text), the quotes may be escaped (a body quoted inside another string), and eight
+# characters are asked for, so that a page's own user_42 or user_name stays.
+_OPENROUTER_ACCOUNT = re.compile(r"""(["']user_id\\*["']\s*:\s*\\*["'])user_[0-9A-Za-z]{8,}""")
 
 # A service-account JSON blob reaching an error message would otherwise print the
 # whole private key.
@@ -127,6 +134,7 @@ def redact_secrets(value):
     out = _GOOGLE_API_KEY.sub(_PLACEHOLDER, out)
     out = _QUERY_SECRET.sub(lambda m: f"{m.group(1)}{_PLACEHOLDER}", out)
     out = _BEARER.sub(lambda m: f"{m.group(1)}{_PLACEHOLDER}", out)
+    out = _OPENROUTER_ACCOUNT.sub(lambda m: f"{m.group(1)}{_PLACEHOLDER}", out)
     return out
 
 

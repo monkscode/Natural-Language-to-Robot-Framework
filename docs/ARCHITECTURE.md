@@ -166,6 +166,7 @@ cloud "LLM Providers (via LiteLLM)" as llm {
   component "Vertex AI\n(default)" as vertex
   component "Google AI Studio\n(Gemini)" as gemini
   component "Ollama\n(Local Models)" as ollama
+  component "OpenRouter" as openrouter
 }
 
 ' ===== FLOW CONNECTIONS =====
@@ -230,6 +231,8 @@ code assembly). Everything that can be deterministic is deterministic:
 - Validation is `robot --dryrun` — a real Robot Framework parse, not an LLM
   opinion about validity. A Code Validator agent existed once and was removed:
   the dryrun gate is cheaper, deterministic, and actually catches errors.
+- A test is also compared with its plan (`plan_check.py`, plain Python). One that lacks a planned step or check gets
+  one repair; a passing test is never replaced by one that lacks as much or more.
 - The planner emits schema-enforced JSON (`response_format=PlanOutput`) where the
   provider supports it, eliminating output-format salvage on that stage.
 
@@ -456,6 +459,7 @@ Stage 1 — Step Planner (LLM agent, own single-task crew):
       {"keyword": "Fill Text", "element_description": "search box", "value": "shoes"},
       {"keyword": "Keyboard Key", "value": "Enter"}
     ]
+  Stops here with a plain message (NoSiteNamedError) when neither the request nor the plan names a website to open.
 
 Stage 2 — Element identification (deterministic Python, NOT an agent):
   element_identification.py: identify_elements()

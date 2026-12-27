@@ -92,6 +92,34 @@ class TestRedactSecrets:
         assert redact_secrets(1234) == 1234
 
 
+class TestOpenRouterAccountId:
+    """OpenRouter puts our account id beside every error it answers: {"error": {...}, "user_id": "user_..."}."""
+
+    @pytest.mark.parametrize("text", [
+        '{"error":{"message":"Insufficient credits","code":402},"user_id":"user_2abcDEF123"}',
+        '{"error": {"message": "Insufficient credits", "code": 402}, "user_id": "user_2abcDEF123"}',
+        "{'error': {'message': 'Insufficient credits'}, 'user_id': 'user_2abcDEF123'}",
+        '"{\\"error\\":\\"Insufficient credits\\",\\"user_id\\":\\"user_2abcDEF123\\"}"',
+        'Insufficient credits","code":402},"user_id":"user_2abcDEF1...',  # crew.py logs the first 200 characters
+    ], ids=["compact", "spaced", "a repr", "inside a string", "cut"])
+    def test_the_id_is_masked_and_the_reason_stays(self, text):
+        out = redact_secrets(text)
+        assert "user_2abc" not in out
+        assert "Insufficient credits" in out and "user_id" in out and "[REDACTED]" in out
+
+    @pytest.mark.parametrize("text", [
+        "user_id=user_42 opened the page",
+        '"user_id": "7f1c2f8e-0000-4000-8000-000000000000"',
+        '"user_id": 42',
+        '{"user_id": "user_42"} != {"user_id": "user_43"}',
+        '"user_id": "user_profile"',
+        'Fill Text    id=user_id    user_name',
+        '"last_user_id_seen": "user_profile"',
+    ])
+    def test_other_user_ids_are_left_alone(self, text):
+        assert redact_secrets(text) == text
+
+
 class TestRedactProcessor:
     def test_redacts_the_event_message(self):
         ev = redact_processor(None, "error", {"event": f"boom key={_FAKE_KEY}"})

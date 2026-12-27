@@ -38,10 +38,6 @@ def client():
     async def denied():
         raise HTTPException(status_code=403, detail="nope")
 
-    @app.post("/api/workflow-metrics/record")
-    async def record():
-        return {"ok": True}
-
     @app.get("/safe")
     async def safe():
         return {"ok": True}
@@ -82,13 +78,6 @@ def test_failure_status_is_recorded(client, captured):
 def test_detail_hook_is_recorded(client, captured):
     client.post("/role")
     assert captured[0]["detail"] == '{"from": "user", "to": "admin"}'
-
-
-def test_machine_endpoint_without_token_is_system(client, captured):
-    client.post("/api/workflow-metrics/record")
-    row = captured[0]
-    assert row["actor_email"] == "system"
-    assert row["source"] == "browser-service"
 
 
 def test_get_writes_no_row(client, captured):

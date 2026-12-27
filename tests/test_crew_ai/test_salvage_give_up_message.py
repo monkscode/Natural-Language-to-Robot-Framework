@@ -23,6 +23,7 @@ import os
 from unittest.mock import patch
 
 import litellm
+import pytest
 
 from src.backend.core.config import settings
 from src.backend.core.provider_errors import friendly_provider_error
@@ -44,7 +45,7 @@ def _ok(text):
     return {"mock_response": text}
 
 
-def _drive(answers, tmp_path):
+def _drive(answers, tmp_path, query="open example.com"):
     """Run one workflow. Returns (its last error/complete event, what run_crew raised or
     None, the run's RobotAgents, the requests sent)."""
     import src.backend.crew_ai.crew as crew_mod
@@ -83,7 +84,7 @@ def _drive(answers, tmp_path):
              "code": code, "dryrun_status": "passed", "repair_usage": {}}), \
          patch.object(ws, "get_temp_metrics_storage"), patch.object(ws, "get_workflow_metrics_collector"), \
          patch.object(ws, "get_run_registry"):
-        events = [e for e in ws.run_agentic_workflow("open example.com", "vertex", "gemini-3.8-flash")
+        events = [e for e in ws.run_agentic_workflow(query, "vertex", "gemini-3.8-flash")
                   if e.get("status") in ("error", "complete")]
     return events[-1], (raised[0] if raised else None), built[0], seen
 
@@ -152,15 +153,14 @@ class TestAssembler:
         assert agents.llm._salvage_give_up is None
         assert event["message"] == PARSE_ERROR + "Assembler output contained no code"
 
-    def test_a_give_up_cleared_by_a_later_agent_call_keeps_the_normal_path(self, tmp_path):
-        """Guardrail retry: the 2nd answer's export (crewai task.py:1602) gives up, the guardrail
-        still fails, and the 3rd agent call clears the memory before a clean export."""
+    def test_no_code_twice_ends_the_run_also_when_the_salvage_gave_up(self, tmp_path):
+        """Guardrail retry: the 2nd answer's export (crewai task.py:1602) gives up and the guardrail
+        still fails; its one retry is spent, so there is no 3rd agent call."""
         event, exc, agents, seen = _drive(
-            [_ok(PLAN), _ok(NO_CODE), _ok(NO_CODE)] + [_timeout] * 3 + [_ok(CODE)], tmp_path)
-        assert len(seen) == 7
-        assert exc is None
-        assert agents.llm._salvage_give_up is None
-        assert event["status"] == "complete"
+            [_ok(PLAN), _ok(NO_CODE), _ok(NO_CODE)] + [_timeout] * 3, tmp_path)
+        assert len(seen) == 6
+        assert event["status"] == "error"
+        assert "Output must contain Robot Framework code" in event["message"]
 
     def test_the_second_export_after_a_guardrail_retry_re_raises_without_a_request(self, tmp_path):
         """The 2nd answer's export (task.py:1602) gives up; the guardrail passes it, and the
@@ -170,3 +170,43 @@ class TestAssembler:
         assert len(seen) == 6
         assert exc is agents.llm._salvage_give_up[1]
         _assert_provider_sentence(event, exc)
+
+
+_CUT = {"mock_response": litellm.ModelResponse(
+    choices=[litellm.Choices(message=litellm.Message(role="assistant", content='{"steps": [{"step_des'), finish_reason="length")],
+    usage=litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2))}
+
+
+class TestACutAnswer:
+    """The model stopped at its length limit twice: 2 requests, and one plain sentence for the user."""
+
+    @pytest.mark.parametrize("answers, requests", [
+        ([_CUT, _CUT], 2),
+        ([_ok(NOT_JSON), _CUT, _CUT], 3),  # crewai's salvage of the plan: not sent a 2nd and 3rd time
+        ([_ok(PLAN), _CUT, _CUT], 3),
+        ([_ok(PLAN), _ok(NULL_CODE), _CUT, _CUT], 4),
+    ], ids=["the plan", "the plan's salvage", "the test", "the test's salvage"])
+    def test_the_user_reads_that_the_answer_was_cut(self, tmp_path, answers, requests):
+        event, exc, agents, seen = _drive(answers, tmp_path)
+        assert len(seen) == requests
+        assert isinstance(exc, litellm.APIResponseValidationError)
+        assert event["status"] == "error"
+        assert event["message"].startswith("The AI model stopped in the middle of its answer")
+        assert "litellm" not in event["message"]
+
+
+class TestNoSite:
+    def test_a_site_less_search_shows_only_the_no_site_sentence(self, tmp_path):
+        """#225: the planner's google.com fallback for a request naming no site stops the run
+        after the planner, and the user reads the sentence alone, with no generic prefix."""
+        from src.backend.crew_ai.crew import NO_SITE_MESSAGE, NoSiteNamedError
+
+        google_plan = json.dumps({"steps": [
+            {"step_description": "open google", "keyword": "New Page", "value": "https://www.google.com"}]})
+        event, exc, agents, seen = _drive(
+            [_ok(google_plan)], tmp_path,
+            query="Search for robot framework tutorials and get the title of the first result")
+        assert isinstance(exc, NoSiteNamedError)
+        assert event["status"] == "error"
+        assert event["message"] == NO_SITE_MESSAGE
+        assert len(seen) == 1  # the planner's request only: no assembler call

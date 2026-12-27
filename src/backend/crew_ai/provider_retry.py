@@ -26,7 +26,7 @@ rep 3 four ~598 s tries (2,388 s in all).
 Pure: no crewai import and no I/O. The clock and the jitter source are
 injectable for tests.
 
-Referenced by: crew_ai/cleaned_llm_wrapper.py (CleanedLLMWrapper.call, get_llm),
+Referenced by: crew_ai/cleaned_llm_wrapper.py (CleanedLLMWrapper.call, get_llm), crew_ai/tasks.py (CUT_ANSWER),
                core/provider_errors.py (friendly_provider_error reads the report).
 Depends on: litellm (exception classes only).
 """
@@ -69,6 +69,10 @@ _RETRY_DELAY = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"')
 # A per-minute quota window never needs more than a minute.
 RETRY_DELAY_CAP_S = 60.0
 
+# Every failure on a half-written answer names it with these words (cut_answer_error, the assembler's guardrail);
+# provider_errors.py gives them one sentence.
+CUT_ANSWER = "answer stopped before the end"
+
 # Statuses a BadRequestError keeps as fatal: the caller's own fault (bad input, key, permission, model).
 _FATAL_BAD_REQUEST_STATUSES = frozenset({400, 401, 403, 404})
 
@@ -81,6 +85,16 @@ _SYSTEM_RANDOM = random.SystemRandom()
 def names_per_day_quota(text: str) -> bool:
     """True when a provider error names a per-day quota (resets at midnight Pacific)."""
     return bool(_PER_DAY_QUOTA.search(text))
+
+
+def cut_answer_error(model: str) -> Exception:
+    """What a call ends with when its last answer was cut at the length limit.
+
+    A litellm class, because crewai re-raises those at once and asks 5 more times for an empty answer, each as long as
+    the model allows. Not one of the classes friendly_provider_error reads as "the provider did not answer".
+    """
+    return litellm.APIResponseValidationError(
+        message=f"the model's {CUT_ANSWER} (length limit reached)", llm_provider=model.split("/", 1)[0], model=model)
 
 
 def provider_retry_delay_s(exc: BaseException) -> float | None:
@@ -119,8 +133,10 @@ def classify_provider_error(exc: BaseException) -> FailureKind:
     if isinstance(exc, (litellm.RateLimitError, litellm.ServiceUnavailableError,
                         litellm.InternalServerError, litellm.APIConnectionError)):
         return "rejected"
-    if isinstance(exc, litellm.APIError) and (getattr(exc, "status_code", None) or 0) >= 500:
-        return "rejected"
+    if isinstance(exc, litellm.APIError):
+        status = getattr(exc, "status_code", None)  # a word when an error inside an HTTP 200 has one as its code
+        if isinstance(status, int) and status >= 500:
+            return "rejected"
     return "fatal"
 
 

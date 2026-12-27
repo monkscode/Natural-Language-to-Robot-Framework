@@ -244,3 +244,38 @@ class TestLearningGetsTheTestWithoutTheChangeWaits:
         assert seen["record"] == self.BARE
         assert seen["attribution"] == self.BARE
         assert seen["executed"] == self.BARE
+
+
+class TestLearningGetsTheTestWithoutTheRowClickGuard:
+    """#222: the three row-click guard lines are the framework's too. Learning must not score them (`Set Variable`
+    and `Should Be True` are required keywords of structural rules) nor show them back; the test that ran keeps them."""
+
+    BARE = (
+        "*** Settings ***\n"
+        "Library    Browser    timeout=30s\n"
+        "\n"
+        "*** Test Cases ***\n"
+        "Generated Test\n"
+        "    New Page    https://example.com/records\n"
+        "    @{rows}=    Get Elements    css=tbody tr\n"
+        "    FOR    ${row}    IN    @{rows}\n"
+        "        ${text}=    Get Text    ${row}\n"
+        '        IF    "1000000001" in $text\n'
+        "            Click    ${row} >> css=a.edit\n"
+        "            BREAK\n"
+        "        END\n"
+        "    END\n"
+        "    Close Browser\n"
+    )
+
+    def test_both_learning_halves_get_the_test_without_the_guard(self, tmp_path):
+        from src.backend.crew_ai.robot_code_normalizer import rewrite_row_click_loops
+
+        guarded = rewrite_row_click_loops(self.BARE)
+        assert guarded != self.BARE  # control: the guard is really in this test
+
+        seen = TestLearningGetsTheTestWithoutTheChangeWaits._drive(tmp_path, guarded)
+
+        assert seen["record"] == self.BARE
+        assert seen["attribution"] == self.BARE
+        assert seen["executed"] == guarded

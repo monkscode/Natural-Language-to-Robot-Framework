@@ -7,9 +7,9 @@ React + Vite + TypeScript + shadcn/ui conversion of the original HTML/JS/CSS fro
 | Layer | Choice |
 |---|---|
 | Framework | React 18 + TypeScript |
-| Build | Vite 5 |
+| Build | Vite 6 |
 | Styling | Tailwind CSS v3 + shadcn/ui |
-| Routing | React Router DOM v6 |
+| Routing | React Router DOM v7 |
 | Icons | Lucide React |
 | State | React hooks (no external state lib) |
 
@@ -18,7 +18,7 @@ React + Vite + TypeScript + shadcn/ui conversion of the original HTML/JS/CSS fro
 ## Quick start
 
 ```bash
-# 1. Install dependencies
+# 1. Install dependencies (Node 20 or newer; again after every update)
 cd src/frontend-react
 npm install
 
@@ -69,7 +69,7 @@ src/frontend-react/
 │       └── auth/
 │           ├── LoginPage.tsx      shadcn login-03 pattern
 │           ├── SignupPage.tsx     Registration with password strength
-│           └── ForgotPasswordPage.tsx  Email reset + check-email state
+│           └── ForgotPasswordPage.tsx  Sends the visitor to an administrator
 ```
 
 ---

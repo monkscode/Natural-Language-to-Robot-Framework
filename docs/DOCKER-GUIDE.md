@@ -169,6 +169,10 @@ See the [full configuration reference](#configuration-reference) at the bottom o
 
 ### Step 3 — Start the app
 
+> **Vertex AI?** With `MODEL_PROVIDER=vertex`, use `docker compose -f docker-compose.yml -f docker-compose.vertex.yml up -d`
+> here and everywhere below where this guide says `docker compose up -d`, also after an update. Without the second file the
+> containers start without your `credentials.json` and generation fails.
+
 ```bash
 docker compose up -d
 ```
@@ -213,13 +217,15 @@ docker compose up -d
 
 ### Update to a newer version
 
-1. Edit `.env` and change the four image tags to the new version.
+1. Edit `.env` and change the four image tags to the new version, all four to the same one: the services are built and tested together.
 2. Run:
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
+
+On Vertex AI, start with both files, as in Step 3.
 
 Your data is preserved. Only the container images are replaced.
 
@@ -342,11 +348,15 @@ All settings below go in `src/backend/.env`. Only `GEMINI_API_KEY` is required t
 
 | Variable | Default | Description |
 |---|---|---|
-| `MODEL_PROVIDER` | `gemini` | `gemini` (Google AI Studio), `vertex` (Vertex AI), or `local` (Ollama) |
+| `MODEL_PROVIDER` | `gemini` | `gemini` (Google AI Studio), `vertex` (Vertex AI), `openrouter` (OpenRouter), or `local` (Ollama) |
 | `ONLINE_MODEL` | `gemini-3.8-flash` | Bare model name — provider prefix added automatically |
 | `GEMINI_API_KEY` | — | **Required for `MODEL_PROVIDER=gemini`.** Your Google AI Studio key |
 | `LOCAL_MODEL` | `qwen2.5-coder:14b` | Which Ollama model to use (local mode only) |
 | `OLLAMA_API_BASE` | `http://localhost:11434` | URL of your Ollama server |
+| `OPENROUTER_API_KEY` | — | **Required for `MODEL_PROVIDER=openrouter`.** See [OpenRouter](CONFIGURATION.md#openrouter) |
+| `OPENROUTER_MODEL` | — | OpenRouter only: the model id for the browser service, equal to `ONLINE_MODEL`. See [OpenRouter](CONFIGURATION.md#openrouter) |
+| `OPENROUTER_MODEL_SETTINGS` | — | OpenRouter only: one JSON object, in single quotes. See [OpenRouter](CONFIGURATION.md#openrouter) |
+| `AGENT_VISION_MODE` | `auto` | `auto` or `on`: when the browser agent gets screenshots. See [OpenRouter](CONFIGURATION.md#openrouter) |
 
 ### Test Generation
 
@@ -360,7 +370,6 @@ All settings below go in `src/backend/.env`. Only `GEMINI_API_KEY` is required t
 | Variable | Default | Description |
 |---|---|---|
 | `BROWSER_HEADLESS` | `true` | `true` = no visible browser window (recommended in Docker) |
-| `ENABLE_CUSTOM_ACTIONS` | `true` | Use built-in locator strategies (recommended) |
 | `CUSTOM_ACTION_TIMEOUT` | `5` | Seconds before a locator action times out |
 | `MAX_LOCATOR_STRATEGIES` | `21` | Number of locator strategies tried per element |
 

@@ -32,7 +32,7 @@ class PasswordTooLong(Exception):
     """Raised when the password exceeds bcrypt's byte limit."""
 
 
-MAX_PASSWORD_BYTES = 72  # hard bcrypt limit — hashpw raises ValueError beyond it
+BCRYPT_MAX_BYTES = 72  # hard bcrypt limit — hashpw raises ValueError beyond it
 
 # Lazily-built hash used to equalize login timing for unknown emails (see
 # verify_credentials). Computed (not hardcoded) so secret scanners stay quiet;
@@ -51,8 +51,8 @@ def _timing_equalizer_hash() -> str:
 def hash_password(password: str) -> str:
     """bcrypt hash (work factor default 12). Returns a str for TEXT storage."""
     encoded = password.encode("utf-8")
-    if len(encoded) > MAX_PASSWORD_BYTES:
-        raise PasswordTooLong(f"password longer than {MAX_PASSWORD_BYTES} bytes")
+    if len(encoded) > BCRYPT_MAX_BYTES:
+        raise PasswordTooLong(f"password longer than {BCRYPT_MAX_BYTES} bytes")
     return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("utf-8")
 
 

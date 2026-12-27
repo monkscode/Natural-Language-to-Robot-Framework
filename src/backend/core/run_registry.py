@@ -101,77 +101,10 @@ _SCHEMA_DDL = (
     # here: this tuple runs on EVERY RunRegistry() construction (see
     # __init__), so one would delete every folder on each process start and
     # each test fixture, and would fail outright once the foreign key below
-    # references the table. Everything below that removes or rewrites an
-    # EXISTING run_groups object or row is one of FOUR things, each inside a
-    # one-shot block that returns early once its shape is gone, and none of
-    # which can lose a folder: the pre-release per-user TABLE (0 rows, never
-    # shipped) is dropped by the guarded block below, because CREATE TABLE IF
-    # NOT EXISTS would otherwise silently keep the old column set; the
-    # superseded visibility INDEXES are dropped by name inside the one-shot
-    # migration block and carry no rows at all; that same block then removes
-    # the `visibility` COLUMN itself; and it RENAMES the folders whose names
-    # collide once visibility is gone — the one statement here that rewrites
-    # a name a user typed, which is why it explains its tie-break at
-    # length. (Statements against OTHER tables are out of this rule's scope:
-    # the fk block below nulls dangling group_ids, and the collapse writes
-    # tests/test_versions/test_runs.)
-    #
-    # ...and this is the first of the four the comment above allows, because
-    # it cannot delete anything anyone made. A database that ran PR #94's
-    # pre-release branch still has the per-user run_groups
-    # (group_id, name, user_id). CREATE TABLE IF NOT EXISTS is a no-op there,
-    # so the partial indexes below fail with UndefinedColumn and
-    # RunRegistry.__init__ raises. WHERE that raise lands depends on the
-    # database, and both paths are real. On one whose data_migrations table
-    # has no data_org_id_backfill row — every fresh deploy, every fresh CI
-    # database — startup itself constructs the registry: main.py's
-    # run_migration_once calls backfill_data_org_ids, which calls
-    # get_run_registry() (core/org_backfill.py). The raise is caught by that
-    # function's own per-table except, logged as "[ORG_BACKFILL] test_runs
-    # backfill failed", and swallowed — so the migration is still marked
-    # done and the process boots on a WARNING. On a database whose marker is
-    # already set — which one carrying this pre-release table is, having
-    # booted this app before — nothing constructs the registry at startup
-    # and the raise surfaces in whichever request gets there first:
-    # /api/history, /api/groups or a report-authorization check. Either way
-    # nothing is cached on failure, so the next request retries construction
-    # and raises again too. The caller sees a bare 500; the traceback naming
-    # the cause reaches only the server log, never the response. The drop fires only
-    # when the table carries the old column set AND holds zero rows — the
-    # feature never shipped, so an old-shape table is always empty. A
-    # non-empty one raises instead, and a human decides. Keyed on the
-    # regclass, not on information_schema, so it can only ever see the
-    # table search_path actually resolves — with a multi-schema
-    # search_path, that can be a schema other than the first one listed.
-    # The foreign key below cannot block this DROP: it arrived in 011bae5,
-    # five commits after 1fc4d7d re-keyed the table to the org, so no
-    # database can hold the old column set and the FK at once.
-    """
-    DO $$
-    DECLARE
-      t regclass := to_regclass('run_groups');
-      n bigint;
-    BEGIN
-      IF t IS NULL THEN RETURN; END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_attribute
-                     WHERE attrelid = t AND attname = 'user_id'
-                       AND NOT attisdropped) THEN
-        RETURN;   -- already the org-keyed shape
-      END IF;
-      IF EXISTS (SELECT 1 FROM pg_attribute
-                 WHERE attrelid = t AND attname = 'org_id'
-                   AND NOT attisdropped) THEN
-        RETURN;   -- neither shape we know; leave it alone
-      END IF;
-      EXECUTE format('SELECT count(*) FROM %s', t) INTO n;
-      IF n <> 0 THEN
-        RAISE EXCEPTION
-          'run_groups has the pre-release per-user shape and % row(s); refusing to drop it automatically', n;
-      END IF;
-      EXECUTE format('DROP TABLE %s', t);
-      RAISE NOTICE 'run_groups: dropped the empty pre-release per-user table';
-    END $$;
-    """,
+    # references the table. The one-time upgrades of the pre-release per-user
+    # and per-folder-visibility layouts were removed (2026-12, cleanup audit
+    # #1): a per-user table now fails loudly at the org-name unique index, and
+    # a `visibility` column is no longer converted.
     """
     CREATE TABLE IF NOT EXISTS run_groups (
         group_id   TEXT PRIMARY KEY,
@@ -187,78 +120,6 @@ _SCHEMA_DDL = (
     # folder name. There is no per-folder visibility any more, so this is a
     # single full unique index rather than the pair of partial ones the
     # private/org model needed. Owner decision D1/D2, 2026-08-23.
-    #
-    # Created here for a fresh database and, identically, inside the
-    # migration block below for one that still carries `visibility` — so a
-    # migrating database is never left even momentarily without folder-name
-    # uniqueness. The IF NOT EXISTS then makes this statement a no-op there.
-    #
-    # --- migration off the private/org model -------------------------------
-    # Only reachable while a `visibility` column is still present, which is
-    # every database that ran this branch before 2026-08-23 and none that
-    # ever ran a release: the feature has not shipped. Guarded on the column,
-    # so it runs exactly ONCE per schema and then returns at the first IF.
-    # That is what lets it use plain DROP INDEX IF EXISTS: the "skipping"
-    # notice it can emit is a one-time event, not the every-process-start
-    # WARNING the pre-2026-08-23 code contorted itself to avoid.
-    #
-    # Names are resolved BEFORE the unique index is built, because a private
-    # "Login" and a shared "Login" could legitimately coexist under the old
-    # pair of partial indexes and would now collide. The SHARED one keeps the
-    # name — it is the one the org already knows — and any other row is
-    # renamed with its own group_id, which cannot collide because it is the
-    # primary key. Nothing is deleted and no folder loses its runs.
-    #
-    # Every object is schema-qualified through to_regclass: six registry
-    # fixtures run on a `<isolated>,public` search_path, where a bare DROP
-    # INDEX would walk past the isolated schema and delete public's index
-    # from under a live app.
-    """
-    DO $$
-    DECLARE
-      t  regclass := to_regclass('run_groups');
-      ns text;
-      r  record;
-      n  bigint := 0;
-    BEGIN
-      IF t IS NULL THEN RETURN; END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_attribute
-                     WHERE attrelid = t AND attname = 'visibility'
-                       AND NOT attisdropped) THEN
-        RETURN;   -- already the single-visibility shape
-      END IF;
-      SELECT n2.nspname INTO ns
-        FROM pg_class c JOIN pg_namespace n2 ON n2.oid = c.relnamespace
-       WHERE c.oid = t;
-
-      FOR r IN
-        SELECT group_id, name FROM (
-          SELECT group_id, name,
-                 row_number() OVER (PARTITION BY org_id, lower(name)
-                                    ORDER BY (visibility = 'org') DESC,
-                                             created_at, group_id) AS rn
-            FROM run_groups
-        ) ranked WHERE rn > 1
-      LOOP
-        UPDATE run_groups
-           SET name = left(r.name, 47) || ' (' || left(r.group_id, 8) || ')',
-               updated_at = now()
-         WHERE group_id = r.group_id;
-        n := n + 1;
-      END LOOP;
-      IF n > 0 THEN
-        RAISE NOTICE 'run_groups: renamed % folder(s) whose name collided once folder visibility was removed', n;
-      END IF;
-
-      EXECUTE format('DROP INDEX IF EXISTS %I.idx_run_groups_org_name', ns);
-      EXECUTE format('DROP INDEX IF EXISTS %I.idx_run_groups_private_org_name', ns);
-      EXECUTE format('DROP INDEX IF EXISTS %I.idx_run_groups_private_name', ns);
-      EXECUTE format('ALTER TABLE %s DROP COLUMN visibility', t);
-      EXECUTE format(
-        'CREATE UNIQUE INDEX idx_run_groups_org_name ON %s (org_id, lower(name))', t);
-      RAISE NOTICE 'run_groups: folders are now org-wide; per-folder visibility removed';
-    END $$;
-    """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_run_groups_org_name"
     " ON run_groups (org_id, lower(name))",
     "ALTER TABLE test_runs ADD COLUMN IF NOT EXISTS group_id TEXT",
@@ -770,7 +631,7 @@ class DuplicateGroupName(Exception):
 
 
 def _log_schema_notice(diag: psycopg.errors.Diagnostic) -> None:
-    """_SCHEMA_DDL's upgrade DO-blocks (e.g. the run_groups drop above) are
+    """_SCHEMA_DDL's upgrade DO-blocks (e.g. the foreign-key repair above) are
     the only place this schema mutates itself outside a migration, and a
     RAISE NOTICE is their only way to say so — psycopg discards notices with
     no handler registered. Never let logging break construction.

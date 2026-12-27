@@ -87,6 +87,28 @@ class TestBrowserInitInstructionsAreGone:
         assert ("DO NOT add popup dismissal"
                 in PromptComponents.PLANNING_OUTPUT_RULES)
 
-    def test_the_web_search_default_url_rule_survives_renumbering(self):
+    def test_the_no_site_rule_is_rule_5_and_names_no_search_engine(self):
         from src.backend.crew_ai.prompts.components import PromptComponents
-        assert "https://www.google.com" in PromptComponents.PLANNING_OUTPUT_RULES
+        rules = PromptComponents.PLANNING_OUTPUT_RULES
+        assert ("5.  If the query names no website (no URL and no site name), do not choose one: "
+                "plan no step that opens a page.") in rules
+        assert "google" not in rules.lower()
+
+
+class TestRepeatUntilLoopRule:
+    """Issue #193: "use the › arrow to go forward to September 2026" was planned
+    as one click. The planner now marks repeated steps REPEAT and the stop
+    check UNTIL; the for-each rule stays as it was."""
+
+    def test_the_rule_follows_the_for_each_rule_in_the_rendered_prompt(self):
+        description = _rendered_plan_description()
+        assert "*   `loop_type`: Should be \"FOR\"." in description
+        loops = description.index("--- HANDLING LOOPS ---")
+        repeat = description.index("--- REPEATING UNTIL THE PAGE SHOWS A TEXT ---")
+        assert loops < repeat
+
+    def test_the_schema_names_the_repeat_until_values(self):
+        step = PlanOutput.model_json_schema()["$defs"]["PlannedStep"]["properties"]
+        assert step["loop_type"]["description"] == (
+            "FOR (each item of a collection); REPEAT / UNTIL (repeat until the page shows a text)")
+        assert step["loop_source"]["description"] == "Element containing items to loop"

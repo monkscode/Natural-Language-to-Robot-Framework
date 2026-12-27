@@ -102,17 +102,14 @@ def test_ddl_is_idempotent_and_keeps_its_rows(scratch):
 def test_schema_ddl_never_drops_the_new_tables():
     """A DROP here would delete every customer test on each process start.
 
-    The tuple already carries exactly ONE DROP TABLE and it must stay: the
-    guarded pre-release run_groups drop, which fires only on an old-shape
-    table holding zero rows. It is written as format('DROP TABLE %s', t)
-    with t bound to to_regclass('run_groups'), so it can never name these
-    tables. Pinning the count is what makes a NEW one fail loudly here
-    instead of silently emptying the Tests page on the next process start.
+    The tuple carries no DROP TABLE at all (its one guarded run_groups drop
+    was removed in 2026-12). Pinning the count is what makes a NEW one fail
+    loudly here instead of silently emptying the Tests page on the next
+    process start.
     """
     from src.backend.core.run_registry import _SCHEMA_DDL
     joined = " ".join(_SCHEMA_DDL).lower()
-    assert joined.count("drop table") == 1
-    assert "drop table %s', t)" in joined
+    assert joined.count("drop table") == 0
     for table in ("tests", "test_versions"):
         assert f"drop table {table}" not in joined
         assert f"drop table if exists {table}" not in joined

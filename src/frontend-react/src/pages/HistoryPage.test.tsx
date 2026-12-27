@@ -31,7 +31,7 @@
  */
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 
 vi.mock('@/auth/AuthContext', () => ({ useAuth: vi.fn() }))
 vi.mock('@/components/history/RunGroupsContext', () => ({ useRunGroups: vi.fn() }))
@@ -755,7 +755,7 @@ function stubClipboard() {
 function stubDownload() {
   let parts: unknown[] | null = null
   let anchor: HTMLAnchorElement | null = null
-  vi.stubGlobal('Blob', vi.fn().mockImplementation((p: unknown[]) => { parts = p; return {} }))
+  vi.stubGlobal('Blob', vi.fn().mockImplementation(function (p: unknown[]) { parts = p; return {} }))
   URL.createObjectURL = vi.fn(() => 'blob:mock-url') as typeof URL.createObjectURL
   URL.revokeObjectURL = vi.fn()
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { anchor = this })
@@ -781,7 +781,7 @@ function setupList(runs: unknown[], opts: {
   // stops TypeScript checking every group fixture in this file.
   groups?: ReturnType<typeof useRunGroups>['groups']; ungroupedCount?: number
   groupFilter?: string | null; groupsError?: string; isAdmin?: boolean
-  assignRuns?: ReturnType<typeof vi.fn>
+  assignRuns?: Mock
 } = {}) {
   mockUseAuth.mockReturnValue({
     user: { id: 'u-me', email: 'me@x.com', display_name: 'Me', role: 'user', status: 'active' },
@@ -1171,7 +1171,45 @@ describe('HistoryPage — which test and version a result ran', () => {
   })
 })
 
-describe('HistoryPage — the table’s run id column (never truncated, click-to-copy)', () => {
+describe('HistoryPage — the run id line under the description (never truncated, click-to-copy)', () => {
+  it('has no ID column: the id sits in the description’s own cell', async () => {
+    setupList([RUN_A])
+    renderPage()
+    const description = await screen.findByText('search flipkart for shoes')
+
+    expect(screen.queryByRole('columnheader', { name: 'ID' })).toBeNull()
+    expect(screen.getByText('run-A').closest('td')).toBe(description.closest('td'))
+  })
+
+  it.each([
+    ['own runs', [RUN_A], false],
+    ['a team’s runs', [RUN_A, RUN_B], false],
+    ['own runs in select mode', [RUN_A], true],
+    ['a team’s runs in select mode', [RUN_A, RUN_B], true],
+  ])('gives every row as many cells as the header has: %s', async (_name, runs, select) => {
+    setupList(runs)
+    renderPage()
+    const row = (await screen.findByText('search flipkart for shoes')).closest('tr')!
+    if (select) fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+
+    expect(row.cells).toHaveLength(screen.getAllByRole('row')[0].children.length)
+  })
+
+  it('names the group beside the id, whole in its title, and only while no group is picked', async () => {
+    const name = 'Checkout and payment regression for the northern region'
+    setupList([{ ...RUN_A, group_id: 'g-1', group_name: name }])
+    const { unmount } = renderPage()
+
+    const chip = await screen.findByTitle(`In group ${name}`)
+    expect(chip.closest('td')).toBe(screen.getByText('run-A').closest('td'))
+    unmount()
+
+    setupList([{ ...RUN_A, group_id: 'g-1', group_name: name }], { groupFilter: 'g-1' })
+    renderPage()
+    await screen.findByText('run-A')
+    expect(screen.queryByTitle(`In group ${name}`)).toBeNull()
+  })
+
   it('shows each row’s FULL id and copies the CLICKED row’s id, without opening its drawer', async () => {
     const writeText = stubClipboard()
     setupList([RUN_A, RUN_B])
@@ -1518,6 +1556,22 @@ describe('HistoryPage — the drawer’s remaining actions', () => {
 
     expect(await screen.findByText(/No stored code — this run predates code persistence\./)).toBeInTheDocument()
     expect(screen.getByText(/Use Regenerate to produce it again\./)).toBeInTheDocument()
+  })
+
+  it('says the run stopped before a test was written when it has a failure message but no code', async () => {
+    setupList([RUN_A])
+    withDetail('run-A', {
+      robot_code: null,
+      status: 'error',
+      error_message: 'Your request names no website, so there is nowhere to search. Add the site to your request, for example: "Open https://en.wikipedia.org and search for robot framework tutorials".',
+    })
+    renderPage()
+
+    fireEvent.click(await screen.findByText('search flipkart for shoes'))
+
+    expect(await screen.findByText('No code — this run stopped before a test was written.')).toBeInTheDocument()
+    expect(screen.queryByText(/predates code persistence/)).toBeNull()
+    expect(screen.queryByText(/Use Regenerate/)).toBeNull()
   })
 
   it('shows a message above the table when the groups list fails to load', async () => {

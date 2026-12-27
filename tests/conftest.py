@@ -609,7 +609,6 @@ def mock_settings():
         "BROWSER_HEADLESS": "true",
         "ROBOT_LIBRARY": "browser",
         "MAX_AGENT_ITERATIONS": "3",
-        "ENABLE_CUSTOM_ACTIONS": "true",
         "OPTIMIZATION_ENABLED": "false",
     }, clear=False):
         from src.backend.core.config import Settings

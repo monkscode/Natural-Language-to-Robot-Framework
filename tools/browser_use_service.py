@@ -41,10 +41,11 @@ Usage:
     python tools/browser_use_service.py
 
 Environment Variables:
-    GEMINI_API_KEY: Google Gemini API key (required)
+    GEMINI_API_KEY: Google Gemini API key (required for MODEL_PROVIDER=gemini)
+    OPENROUTER_API_KEY, OPENROUTER_MODEL: required for MODEL_PROVIDER=openrouter
+    OPENROUTER_MODEL_SETTINGS: optional, for MODEL_PROVIDER=openrouter
     ROBOT_LIBRARY: Target library type ("browser" or "selenium", default: "browser")
     BROWSER_USE_SERVICE_URL: Service URL (default: http://localhost:4999)
-    ENABLE_CUSTOM_ACTIONS: Enable custom actions (default: true)
 
 Version: 4.0.0
 """
@@ -146,7 +147,11 @@ task_processor = TaskProcessor(executor)
 
 # Log configuration
 logger.info("🤖 LLM Configuration:")
-logger.info(f"   Model: {config.llm.google_model}")
+_model = config.llm.google_model
+if config.llm.model_provider == "openrouter":
+    # getattr: the published browser-service 1.0.79 has no openrouter_model field.
+    _model = getattr(config.llm, "openrouter_model", None)
+logger.info(f"   Model: {_model}")
 
 # Register API routes with Flask app
 register_routes(app, task_processor)

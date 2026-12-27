@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple, Any
 
 # Import reusable prompt components
 from .prompts import PromptComponents
+from .provider_retry import CUT_ANSWER
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,7 @@ class PlannedStep(BaseModel):
     # Optional fields for conditional logic and loops
     condition_type: Optional[str] = Field(default=None, description="IF for conditional steps")
     condition_value: Optional[str] = Field(default=None, description="Condition expression")
-    loop_type: Optional[str] = Field(default=None, description="FOR for loop steps")
+    loop_type: Optional[str] = Field(default=None, description="FOR (each item of a collection); REPEAT / UNTIL (repeat until the page shows a text)")
     loop_source: Optional[str] = Field(default=None, description="Element containing items to loop")
     condition_expression: Optional[str] = Field(default=None, description="Expression for Should Be True")
 
@@ -114,7 +115,7 @@ def _extract_json_by_key(raw: str, required_key: str, log_prefix: str) -> Option
         if brace_start == -1:
             break
         try:
-            decoder = json.JSONDecoder()
+            decoder = json.JSONDecoder(strict=False)  # a cheaper model writes real line breaks inside the string
             data, _ = decoder.raw_decode(raw[brace_start:])
             if isinstance(data, dict) and required_key in data:
                 candidates.append({
@@ -154,6 +155,27 @@ def _extract_json_by_key(raw: str, required_key: str, log_prefix: str) -> Option
         return json.dumps(best['data'])
 
 
+# An answer that opens as JSON (also in a ``` fence), or a {"code": anywhere in it; and the end of its last string.
+_JSON_OPEN_RE = re.compile(r'(?:\A\s*(?:```\w*\s*)?\{)|(?:\{\s*"code"\s*:)')
+_JSON_CLOSE_RE = re.compile(r'(?<!\\)"\s*\}[ \t]*(?:```|\r?\n|\Z)')
+_ROBOT_HEADER_RE = re.compile(r'^\*\*\*\s*(?:Settings|Variables|Test Cases|Keywords|Tasks)\s*\*\*\*', re.IGNORECASE | re.MULTILINE)
+
+
+def _is_robot_text(raw: str, opened: re.Match[str]) -> bool:
+    """True for a {"code": inside a line of a Robot file (`Should Contain    ${text}    {"code":`, or a comment): under a
+    section header, behind another cell or a #, and with no test in it."""
+    line = raw[raw.rfind("\n", 0, opened.start()) + 1:opened.start()]
+    return (_ROBOT_HEADER_RE.search(raw, 0, opened.start()) is not None
+            and re.search(r'(?:\S(?: {2}|\t))|(?:^\s*#)', line) is not None
+            and re.match(r'\s*"(?:\s|\\n)*\*\*\*', raw[opened.end():]) is None)
+
+
+def _is_cut_json(raw: str) -> bool:
+    """True when the answer opens a JSON object and never closes it: the model stopped in the middle of the test."""
+    opened = [match for match in _JSON_OPEN_RE.finditer(raw) if not _is_robot_text(raw, match)]
+    return bool(opened) and not _JSON_CLOSE_RE.search(raw, opened[-1].end())
+
+
 def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     """
     Guardrail for assemble_code_task that fixes output format without retry.
@@ -163,7 +185,8 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     
     Returns:
         (True, fixed_output) - If we can fix the format, PASS immediately
-        (False, feedback) - Only if truly no code found, triggers retry
+        (False, feedback) - No code found, or a JSON answer cut in the middle (a test cut
+            before its check passes on any page): triggers retry
     """
     raw = result.raw
     logger.debug(f"Guardrail received output (length: {len(raw)})")
@@ -172,6 +195,10 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     extracted = _extract_json_by_key(raw, "code", "AssemblyOutput")
     if extracted:
         return (True, extracted)
+    
+    if _is_cut_json(raw):
+        logger.warning(f"❌ Guardrail: the answer stops inside its JSON ({len(raw)} chars), requesting retry (signal: cut-answer)")
+        return (False, f'Your {CUT_ANSWER}. Return the complete test file again as {{"code": "..."}}.')
     
     # Strategy 3: Extract RF code and wrap in JSON (unique to assembly)
     # Find LAST occurrence of *** Settings *** - LLMs often self-correct and output
@@ -216,13 +243,13 @@ def assembly_output_guardrail(result: TaskOutput) -> Tuple[bool, Any]:
     
     # Only fail if truly no code found - this triggers a retry
     logger.warning("❌ Guardrail: No RF code found, requesting retry")
-    return (False, "Output must contain Robot Framework code. Start with *** Settings *** section.")
+    return (False, 'Output must contain Robot Framework code. Return the complete test file as {"code": "..."}.')
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # DETERMINISTIC PROMPT COMPOSER (Task 24R Stage 2)
 # ═══════════════════════════════════════════════════════════════════════════
-# The 8 element-type blocks are included only when a MERGED step's own
+# The 9 element-type blocks are included only when a MERGED step's own
 # routing fields need them (plan §B trigger table — each trigger reads the
 # same fields its block routes on). Fail-open: ANY doubt or exception →
 # include ALL blocks and ship the steps JSON verbatim = today's prompt.
@@ -246,7 +273,7 @@ def _needs_conditional(step: dict) -> bool:
 def _needs_loop(step: dict) -> bool:
     # Either loop key is enough, mirroring _needs_conditional: LOOP_HANDLING
     # routes on loop_type AND loop_source, so a step carrying only one of
-    # them still needs the block.
+    # them still needs the block (unless loop_type is REPEAT/UNTIL, below).
     #
     # element_type == "collection" is the third signal, and the one the
     # planner cannot give us: the service classifies a multi-match element as
@@ -260,10 +287,16 @@ def _needs_loop(step: dict) -> bool:
     # _needs_checkbox_radio, _needs_file_upload and _needs_date_picker all
     # route on element_type.
     return (
-        bool(step.get("loop_type") or step.get("loop_source"))
+        # REPEAT/UNTIL loop keys mean repeat-until; this block's for-each rule contradicts it.
+        (bool(step.get("loop_type") or step.get("loop_source"))
+         and not _needs_repeat_until(step))
         or _norm(step.get("element_type")) == "collection"
         or _norm(step.get("keyword")) == "get elements"
     )
+
+
+def _needs_repeat_until(step: dict) -> bool:
+    return _norm(step.get("loop_type")) in ("repeat", "until")
 
 
 def _needs_dropdown(step: dict) -> bool:
@@ -326,6 +359,7 @@ _ASSEMBLER_RULE_SECTIONS = (
     ("VALIDATION_RULES", None),
     ("CONDITIONAL_LOGIC_HANDLING", _needs_conditional),
     ("LOOP_HANDLING", _needs_loop),
+    ("REPEAT_UNTIL_HANDLING", _needs_repeat_until),
     ("DROPDOWN_HANDLING", _needs_dropdown),
     ("CHECKBOX_RADIO_HANDLING", _needs_checkbox_radio),
     ("FILE_UPLOAD_HANDLING", _needs_file_upload),
@@ -457,8 +491,6 @@ class RobotTasks:
             "The following corrections are based on real execution failures. "
             "You MUST apply ALL of them to your output.\n\n"
             f"{hint_text}\n\n"
-            "**CRITICAL**: Ignoring these corrections will cause the test to FAIL again.\n"
-            "Apply every correction listed above.\n\n"
         )
 
     def plan_steps_task(self, agent, query) -> Task:
@@ -469,23 +501,20 @@ class RobotTasks:
         planner_hints = self._get_task_hints("planner")
         if planner_hints:
             planner_hints += (
-                "CRITICAL: Any code examples in the USER FEEDBACK blocks above are reference context only.\n"
-                "Your output MUST be pure JSON — do NOT echo, copy, or reproduce any Robot Framework code from those blocks.\n"
+                "Code examples in the USER FEEDBACK blocks above are context only: "
+                "do NOT copy Robot Framework code from them into the plan.\n"
             )
         description = f"""{planner_hints}
-            Your mission is to act as an expert Test Automation Planner. You must analyze a user's natural language query and decompose it into a comprehensive, step-by-step test plan that a junior test engineer could follow.
+            Read the user's natural language query and decompose it into a step-by-step test plan.
 
             The user query is: "{query}"
 
             {PromptComponents.EXPLICIT_ELEMENTS_ONLY_RULES}
 
             --- CORE PRINCIPLES ---
-            1.  **Explicitness:** Your plan must be explicit. Do not assume any prior context. If a user says "log in", you must include steps for navigating to the login page, entering the username, entering the password, and clicking the submit button.
-            2.  **Decomposition:** Break down complex actions into smaller, single-action steps. For example, "search for a product and add it to the cart" should be multiple steps: "Input text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
-            3.  **Keyword Precision:** Use the most appropriate Robot Framework keyword for each action.
-            4.  **User Intent Only:** ONLY create steps for what the user explicitly asked for.
+            1.  **Explicitness:** Your plan must be explicit. Do not assume any prior context.
+            2.  **Decomposition:** One action per step. For example, "search for a product and add it to the cart" is four steps: "Fill Text into search bar", "Press Keys with Enter to search", "Click product link", "Click add to cart button".
 
-            --- KEYWORD GUIDELINES ---
             {self._cached_keyword_guidelines}
 
             {PromptComponents.SEARCH_OPTIMIZATION_RULES}
@@ -505,7 +534,7 @@ class RobotTasks:
             """
         return Task(
             description=description,
-            expected_output="A JSON object with 'steps' key containing an array of test step objects. Each step has: 'step_description', 'element_description', 'value', 'keyword', and optional keys for conditions and loops.",
+            expected_output="A JSON object with 'steps' key containing the array of test steps.",
             agent=agent,
             output_pydantic=PlanOutput,
         )
@@ -561,8 +590,7 @@ class RobotTasks:
             f"--- LIBRARIES TO INCLUDE ---\n"
             f"Always include these libraries in the Settings section:\n"
             f"- {library_name} (for web automation)\n"
-            f"- BuiltIn (for basic Robot Framework keywords like Should Be True, Evaluate)\n"
-            f"- Collections (for Get Length with lists)\n\n"
+            f"- Collections (for list and dictionary keywords such as Get From List)\n\n"
         )
 
         description = (
@@ -571,8 +599,6 @@ class RobotTasks:
             f"{rule_sections}\n"
             f"{libraries_section}"
             "--- TEST STEPS WITH LOCATORS (deterministic element identification) ---\n"
-            "The following JSON object holds the test steps; steps that target page "
-            "elements carry validated locators and their metadata. "
             "Extract the steps array from the 'steps' key to generate Robot Framework code.\n"
             f"{steps_json_for_prompt}"
         )
@@ -580,16 +606,17 @@ class RobotTasks:
         return Task(
             description=description,
             expected_output=(
-                "A JSON object with 'code' key containing the complete Robot Framework code. "
-                "Format: {\"code\": \"*** Settings ***\\nLibrary    Browser\\n...\"}. "
-                "The code value must be a valid .robot file content with proper newlines (\\n)."
+                "A JSON object with 'code' key containing the complete Robot Framework code, "
+                "a valid .robot file with proper newlines (\\n). "
+                "Format: {\"code\": \"*** Settings ***\\nLibrary    Browser\\n...\"}."
             ),
             agent=agent,
             output_pydantic=AssemblyOutput,
             guardrail=self._track_guardrail("assembly_output"),  # Fixes format without retry
+            guardrail_max_retries=1,  # each retry is a whole new answer plus crewai's 3 tries to repair it
         )
 
-    def repair_code_task(self, agent, robot_code: str, dryrun_errors: str) -> Task:
+    def repair_code_task(self, agent, robot_code: str, dryrun_errors: str, missing=()) -> Task:
         """Conservative repair task for the dryrun gate's bounded repair loop.
 
         Built by the top-level repair mini-crew in dryrun_service.repair_robot_code
@@ -599,45 +626,67 @@ class RobotTasks:
         (production-hardening §8.1 — prevents a one-keyword fix from silently
         rewriting a carefully-chosen locator from the locator engine).
 
+        `missing` (texts of `plan_check.PlanMiss`): what the plan asked for and the test lacks. One rule changes for
+        them: exactly those lines are added. `dryrun_errors` is "" when the code passed the dryrun and only lacks them.
+
         Reuses AssemblyOutput + assembly_output_guardrail so the repaired output is
         parsed by the SAME pipeline (dryrun_service.extract_and_normalize_robot_code)
         as the main assembler output — no special-casing.
         """
-        description = (
-            "⚠️ **CONSERVATIVE REPAIR TASK — FIX ONLY WHAT IS FLAGGED** ⚠️\n"
-            "The Robot Framework code below FAILED `robot --dryrun` — a compile-time "
+        problem = (
+            "The Robot Framework code below FAILED `robot --dryrun`, a compile-time "
             "check of keyword names, argument counts, library imports, and syntax. "
-            "Your ONLY job is to correct the specific problem(s) reported, then output "
-            "the COMPLETE corrected file.\n\n"
-
-            "🔒 **CRITICAL — PRESERVE EVERYTHING ELSE VERBATIM** 🔒\n"
-            "1. Change ONLY the keyword(s)/syntax the error names. Touch nothing else.\n"
-            "2. Reproduce EVERY locator (css=, xpath=, id=, name=, etc.) and EVERY "
-            "value/argument EXACTLY as given. Do NOT re-style, rename, reorder, "
-            "'improve', or substitute any locator or value.\n"
-            "3. Do NOT add, remove, or reorder test steps, settings, or variables.\n"
-            "4. If the error says a keyword does not exist and SUGGESTS an alternative "
-            "(e.g. \"Did you mean: Browser.Click\"), use the suggested keyword.\n"
-            "5. Fix to the keyword that belongs to the library already imported "
-            "in the Settings section.\n\n"
-
+            "Correct the problem(s) reported, then output the COMPLETE corrected file.\n\n"
+        )
+        errors = (
             "--- ROBOT --DRYRUN ERRORS (fix exactly these) ---\n"
             f"{dryrun_errors}\n\n"
+        )
+        if missing and not dryrun_errors:
+            problem = (
+                "The Robot Framework code below runs, but it leaves out something its test plan asks for. "
+                "Add what is listed as missing, then output the COMPLETE corrected file.\n\n"
+            )
+            errors = ""
+        if missing:
+            errors += (
+                "--- MISSING FROM THE TEST PLAN (add exactly these) ---\n"
+                "For these only, rules 1 and 3 change: add exactly the missing check or value, and nothing else. Use the "
+                "names, locators and {{NAME}} placeholders as they are written here and in the code. A value that only "
+                "describes the text (\"today's date\") is not a text to look for: then leave the code as it is.\n"
+                + "".join(f"- {text}\n" for text in missing) + "\n"
+            )
+        description = (
+            "--- CONSERVATIVE REPAIR TASK: FIX ONLY WHAT IS FLAGGED ---\n"
+            f"{problem}"
 
-            "--- CURRENT CODE (correct in place, preserve all locators/values verbatim) ---\n"
+            "--- KEEP EVERYTHING ELSE VERBATIM ---\n"
+            "1. Change ONLY the keyword(s)/syntax the error names.\n"
+            "2. Reproduce EVERY locator and EVERY value/argument EXACTLY as given: do NOT re-style, "
+            "rename, reorder, 'improve', or substitute any of them. The one exception: a locator that starts "
+            "with a bare `#` is read as a comment, so write it as `css=#...`.\n"
+            "3. Do NOT add, remove, or reorder test steps or variables. In the settings, add only the "
+            "`Library` line of a Robot Framework standard library the failing keyword belongs to.\n"
+            "4. If the error says a keyword does not exist and SUGGESTS an alternative "
+            "(e.g. \"Did you mean: Browser.Click\"), use the suggested keyword.\n"
+            "5. Otherwise use a keyword of a library already imported in the Settings section.\n\n"
+
+            f"{errors}"
+
+            "--- CURRENT CODE ---\n"
             f"{robot_code}\n"
         )
         return Task(
             description=description,
             expected_output=(
                 "A JSON object with 'code' key containing the COMPLETE corrected Robot "
-                "Framework file. Format: {\"code\": \"*** Settings ***\\n...\"}. Only the "
-                "flagged keyword/syntax is changed; all locators and values are reproduced "
-                "verbatim. No explanations, no markdown — only the JSON object."
+                "Framework file. Format: {\"code\": \"*** Settings ***\\n...\"}. "
+                "No explanations, no markdown — only the JSON object."
             ),
             agent=agent,
             output_pydantic=AssemblyOutput,
             guardrail=self._track_guardrail("repair_output"),  # same format-fixer as the main assembler
+            guardrail_max_retries=1,
         )
 
     # NOTE: analyze_popup_strategy_task has been REMOVED
