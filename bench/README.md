@@ -145,7 +145,8 @@ mid-run, check `workflow_metrics` for strays from that time window.
 `bench/gate.py` gives one verdict for a bench CSV. It compares the CSV with the one
 baseline of its model — `BASELINE_CSVS` in `bench/gate_inputs.py`, picked by the `online_model` in the CSV's
 `.meta.json`; for `gemini-3.8-flash` that is
-`bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv` — and reads only
+`bench/baselines/2026-12-27-release1-5725d0c-bs-9be5a4d-gemini-3.8-flash.csv`, for `meta/muse-ember-1.1`
+`bench/baselines/2026-12-27-release1-5725d0c-bs-9be5a4d-muse-ember-1.1.csv` — and reads only
 `bench/baselines/`, `bench/runs/` and `logs/` — no database, no network. A model without a baseline is
 `REFUSED`, and the line names the model and the known ones.
 The baseline CSV, its `.meta.json` and its run captures are local files: bench data is never committed

@@ -63,7 +63,8 @@ from src.backend.core.pass_quality import page_count_notes
 
 # online_model (the candidate's .meta.json) -> its one baseline, which is also its timing reference
 BASELINE_CSVS = {
-    "gemini-3.8-flash": "bench/baselines/2026-10-01-develop-fda923f-bs-1.0.39-gemini-3.8-flash-run2.csv",
+    "gemini-3.8-flash": "bench/baselines/2026-12-27-release1-5725d0c-bs-9be5a4d-gemini-3.8-flash.csv",
+    "meta/muse-ember-1.1": "bench/baselines/2026-12-27-release1-5725d0c-bs-9be5a4d-muse-ember-1.1.csv",
 }
 PASS_RATE_GATE = 96.7
 
