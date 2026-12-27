@@ -108,7 +108,7 @@ function NavUser() {
 
   function handleLogout() {
     logout()
-    navigate('/login', { replace: true })
+    void navigate('/login', { replace: true })
   }
 
   async function handleLogoutAll() {
@@ -116,7 +116,7 @@ function NavUser() {
     setSignOutAllError('')
     try {
       await logoutAll()
-      navigate('/login', { replace: true })
+      void navigate('/login', { replace: true })
     } catch (e) {
       setSignOutAllError(e instanceof Error ? e.message : 'Request failed')
     } finally {
@@ -242,7 +242,7 @@ function GroupsNavItem({ item, countField, pathname }: {
     setGroupFilter(groupId)
     // Already on the page? Only the filter changes — no navigation, so the
     // page keeps its scroll position and open drawer.
-    if (pathname !== item.url) navigate(item.url)
+    if (pathname !== item.url) void navigate(item.url)
     else setOpenMobile(false)
   }
 
