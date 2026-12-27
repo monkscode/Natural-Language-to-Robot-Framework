@@ -1299,7 +1299,8 @@ export default function HistoryPage() {
                             aria-label={`${row.user_query || 'Pasted code run'} (${row.run_id})`}
                             onClick={e => { e.stopPropagation(); activateRow(row) }}
                           >
-                            <span className="line-clamp-1 text-sm">
+                            {/* break-all: else a long web address moves whole to the hidden second line ("Open…"). */}
+                            <span className="line-clamp-1 break-all text-sm">
                               {row.user_query || <span className="text-muted-foreground italic">Pasted code run</span>}
                             </span>
                           </button>
@@ -1447,7 +1448,7 @@ export default function HistoryPage() {
             groups={groups}
             rerunDisabled={rerunDisabled}
             onRunAgain={runAgain}
-            onRegenerate={q => navigate('/generate', { state: { prefillQuery: q } })}
+            onRegenerate={q => { void navigate('/generate', { state: { prefillQuery: q } }) }}
             onMove={moveRuns}
             onCreateGroup={createGroup}
           />

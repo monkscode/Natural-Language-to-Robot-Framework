@@ -18,7 +18,7 @@ React + Vite + TypeScript + shadcn/ui conversion of the original HTML/JS/CSS fro
 ## Quick start
 
 ```bash
-# 1. Install dependencies (Node 20 or newer; again after every update)
+# 1. Install dependencies (Node 22; again after every update)
 cd src/frontend-react
 npm install
 
