@@ -871,6 +871,12 @@ _N1_SECRET_FORMS = [
     ("accepted cost: a backslash in a WARNING comment", _n1(
         _TYPE, "# WARNING: locator for 'the \\'edit\\' link in the row containing \\'Smith\\'' is positional"
                " — may break in a fresh session", _ATTR, _USE), "\\'", "'"),
+    # `\#` is only the text `#` (normalize_robot_code writes it), so each control below holds one and is rewritten.
+    ("a hex escape beside an escaped #", _n1(_TYPE, "Log    \\#tag", _HIDDEN_FILL + "\\x24pw", _ATTR, _USE), "\\x24pw", "pw"),
+    ("an escaped ${name} beside an escaped #", _n1(_TYPE, "Log    \\#tag", _HIDDEN_FILL + "\\${pw}", _ATTR, _USE),
+     "\\${pw}", "pw"),
+    ("an escaped backslash before a #", _n1(_TYPE, "Log    \\\\#tag", _ATTR, _USE), "\\\\#tag", "\\#tag"),
+    ("an escaped backslash before an escaped #", _n1(_TYPE, "Log    \\\\\\#tag", _ATTR, _USE), "\\\\\\#tag", "\\#tag"),
 ]
 _N1_SECRET_FORM_IDS = [case[0] for case in _N1_SECRET_FORMS]
 
@@ -966,7 +972,7 @@ class TestTypedValueRewritten:
         assert rewrite_typed_value_reads(_n1(_TYPE, attr, _USE)) == _n1(_TYPE, prop, _USE)
 
     @pytest.mark.parametrize("typed, read", [("id=city", "css=#city"), ("css=#city", "id=city"),
-                                             ("id=city", "id=city")])
+                                             ("id=city", "id=city"), ("\\#city", "id=city")])
     def test_the_same_element_in_every_spelling(self, typed, read):
         typing = f"Fill Text    {typed}    NewYork"
         attr = f"${{v}}=    Get Attribute    {read}    value"

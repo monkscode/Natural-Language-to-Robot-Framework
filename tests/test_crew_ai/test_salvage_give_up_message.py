@@ -23,6 +23,7 @@ import os
 from unittest.mock import patch
 
 import litellm
+import pytest
 
 from src.backend.core.config import settings
 from src.backend.core.provider_errors import friendly_provider_error
@@ -152,15 +153,14 @@ class TestAssembler:
         assert agents.llm._salvage_give_up is None
         assert event["message"] == PARSE_ERROR + "Assembler output contained no code"
 
-    def test_a_give_up_cleared_by_a_later_agent_call_keeps_the_normal_path(self, tmp_path):
-        """Guardrail retry: the 2nd answer's export (crewai task.py:1602) gives up, the guardrail
-        still fails, and the 3rd agent call clears the memory before a clean export."""
+    def test_no_code_twice_ends_the_run_also_when_the_salvage_gave_up(self, tmp_path):
+        """Guardrail retry: the 2nd answer's export (crewai task.py:1602) gives up and the guardrail
+        still fails; its one retry is spent, so there is no 3rd agent call."""
         event, exc, agents, seen = _drive(
-            [_ok(PLAN), _ok(NO_CODE), _ok(NO_CODE)] + [_timeout] * 3 + [_ok(CODE)], tmp_path)
-        assert len(seen) == 7
-        assert exc is None
-        assert agents.llm._salvage_give_up is None
-        assert event["status"] == "complete"
+            [_ok(PLAN), _ok(NO_CODE), _ok(NO_CODE)] + [_timeout] * 3, tmp_path)
+        assert len(seen) == 6
+        assert event["status"] == "error"
+        assert "Output must contain Robot Framework code" in event["message"]
 
     def test_the_second_export_after_a_guardrail_retry_re_raises_without_a_request(self, tmp_path):
         """The 2nd answer's export (task.py:1602) gives up; the guardrail passes it, and the
@@ -170,6 +170,29 @@ class TestAssembler:
         assert len(seen) == 6
         assert exc is agents.llm._salvage_give_up[1]
         _assert_provider_sentence(event, exc)
+
+
+_CUT = {"mock_response": litellm.ModelResponse(
+    choices=[litellm.Choices(message=litellm.Message(role="assistant", content='{"steps": [{"step_des'), finish_reason="length")],
+    usage=litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2))}
+
+
+class TestACutAnswer:
+    """The model stopped at its length limit twice: 2 requests, and one plain sentence for the user."""
+
+    @pytest.mark.parametrize("answers, requests", [
+        ([_CUT, _CUT], 2),
+        ([_ok(NOT_JSON), _CUT, _CUT], 3),  # crewai's salvage of the plan: not sent a 2nd and 3rd time
+        ([_ok(PLAN), _CUT, _CUT], 3),
+        ([_ok(PLAN), _ok(NULL_CODE), _CUT, _CUT], 4),
+    ], ids=["the plan", "the plan's salvage", "the test", "the test's salvage"])
+    def test_the_user_reads_that_the_answer_was_cut(self, tmp_path, answers, requests):
+        event, exc, agents, seen = _drive(answers, tmp_path)
+        assert len(seen) == requests
+        assert isinstance(exc, litellm.APIResponseValidationError)
+        assert event["status"] == "error"
+        assert event["message"].startswith("The AI model stopped in the middle of its answer")
+        assert "litellm" not in event["message"]
 
 
 class TestNoSite:

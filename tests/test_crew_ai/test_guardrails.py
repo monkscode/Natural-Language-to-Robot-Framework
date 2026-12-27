@@ -17,10 +17,13 @@ deterministic Python and need no output repair.)
 
 import pytest
 import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 from src.backend.crew_ai.tasks import (
     _extract_json_by_key,
     assembly_output_guardrail,
 )
+from src.backend.services.dryrun_service import extract_and_normalize_robot_code
 
 
 class TestExtractJsonByKey:
@@ -85,6 +88,81 @@ class TestAssemblyOutputGuardrail:
         is_valid, result = assembly_output_guardrail(task_out)
         assert is_valid is False
         assert isinstance(result, str)  # Feedback message
+        assert '{"code": "..."}' in result  # it asks for the one format every other line asks for
+
+
+_CODE = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
+         "    ${x}=    Get Text    css=[data-testid=\"msg\"]\n    Should Contain    ${x}    Order placed\n    Close Browser")
+_JSON = json.dumps({"code": _CODE})
+_RAW_LINES = _CODE.replace('"', '\\"')  # real line breaks inside the JSON string, quotes escaped
+
+
+class TestACutAnswerNeverShips:
+    """A test cut before its check passes on any page, so an answer that opens as JSON and does not close is no answer."""
+
+    @pytest.mark.parametrize("raw", [
+        _JSON[:_JSON.index("    Should Contain")],
+        _JSON[:_JSON.index("placed")],
+        _JSON[:_JSON.rindex("Close Browser") + 4],
+        _JSON[:_JSON.index("msg") + 5],  # right after an escaped quote
+        _JSON[:-1],
+        "```json\n" + _JSON[:_JSON.index("placed")] + "\n```",
+        "Here is the test:\n" + _JSON[:_JSON.index("placed")],
+        '{"code": "' + _RAW_LINES[:_RAW_LINES.index("placed")],
+        '{"explanation": "A test", "code": "' + _JSON[10:_JSON.index("placed")],
+        '{"code": "# The test\\nLibrary    Browser',
+    ])
+    def test_it_is_asked_again(self, raw):
+        ok, feedback = assembly_output_guardrail(MagicMock(raw=raw))
+        assert ok is False
+        assert "complete" in feedback
+
+    @pytest.mark.parametrize("raw", [
+        _JSON,
+        "```json\n" + _JSON + "\n```",
+        "Here is the test:\n" + _JSON + "\n\nThis test opens the page.",
+        '<think>I will write {"code": "..."} now</think>' + _JSON,
+        '{"code": "' + _RAW_LINES + '"}',
+        '{\n  "code": "' + _RAW_LINES + '"\n}',
+    ])
+    def test_a_whole_answer_gives_its_code_byte_for_byte(self, raw):
+        ok, fixed = assembly_output_guardrail(MagicMock(raw=raw))
+        assert ok is True
+        assert json.loads(fixed)["code"] == _CODE
+
+    @pytest.mark.parametrize("raw", [
+        '{"code": """' + _CODE + '"""}',
+        '{"code": "' + _CODE + '"}',  # its quotes not escaped
+        "```json\n{\"code\": \"" + _CODE + "\"\n}\n```",
+        "```robotframework\n" + _CODE + "\n```\nLet me know if you need changes.",
+        _CODE,
+    ])
+    def test_a_whole_answer_that_is_no_json_still_gives_its_code(self, raw):
+        ok, fixed = assembly_output_guardrail(MagicMock(raw=raw))
+        assert ok is True
+        code = extract_and_normalize_robot_code(SimpleNamespace(pydantic=None, json_dict=None, raw=fixed))
+        assert code == extract_and_normalize_robot_code(SimpleNamespace(pydantic=None, json_dict=None, raw=_CODE))
+
+
+    @pytest.mark.parametrize("line", [
+        '    Should Contain    ${x}    {"code":', '    Should Contain    ${x}    { "code" : 5', '    Log    a\n    ...    {"code":',
+        '    Should Contain    ${x}    answer {"code":    ignore_case=True', '    # the page shows {"code":', '\tLog\t{"code":',
+    ])
+    @pytest.mark.parametrize("fence", ["{}", "Here is the test:\n```robotframework\n{}\n```"])
+    def test_a_json_text_in_a_whole_robot_file_opens_no_answer(self, line, fence):
+        code = _CODE.replace("    Close Browser", line + "\n    Close Browser")
+        ok, fixed = assembly_output_guardrail(MagicMock(raw=fence.replace("{}", code)))
+        assert ok is True and json.loads(fixed)["code"].startswith(code)
+
+    @pytest.mark.parametrize("between", ["", "Corrected:\n", "Here it is:  ", "    "])
+    def test_a_json_answer_cut_after_a_robot_draft_is_asked_again(self, between):
+        ok, _ = assembly_output_guardrail(MagicMock(raw=_CODE + "\n\n" + between + _JSON[:_JSON.index("placed")]))
+        assert ok is False
+
+    def test_a_cut_answer_whose_test_holds_a_json_text_is_asked_again(self):
+        cut = '{"code": "' + _CODE.replace("Order placed", '{"code":')
+        ok, _ = assembly_output_guardrail(MagicMock(raw=cut))
+        assert ok is False
 
 
 class TestStepsKeyExtraction:

@@ -10,12 +10,19 @@ These tests guard:
   - Framework routing order (dropdown_framework checked before element_type)
   - Correct JS templates for both code paths (select_id known / unknown)
   - Decision logic priority (Tom Select before native select)
-  - Worked examples present for both paths
+  - One worked example: the select_id template with real values in it
 
 Reference: docs/ELEMENT_TYPE_CLASSIFIER_ARCHITECTURE.md Section 6.
 """
 
+import re
+from types import SimpleNamespace
+
+import pytest
+
+from src.backend.crew_ai.plan_check import _compared_words, unset_names
 from src.backend.crew_ai.prompts.components import PromptComponents
+from src.backend.services.dryrun_service import extract_and_normalize_robot_code
 
 
 class TestDropdownHandlingPromptComponent:
@@ -83,17 +90,13 @@ class TestDropdownHandlingPromptComponent:
             "Tom Select framework check must take priority over element_type routing"
         )
 
-    def test_includes_tom_select_examples_for_both_paths(self):
-        """A worked example must exist for each code path so the LLM has a
-        concrete substitution pattern to follow."""
+    def test_tom_select_example_shows_the_real_values_in_the_template(self):
+        """One worked example gives the LLM a concrete substitution pattern: it is the
+        select_id template with the step's own select_id and option text filled in."""
         body = PromptComponents.DROPDOWN_HANDLING
-        # Preferred path example uses a real select_id.
-        assert "id=permission_id" in body
-        assert "Customer_permission" in body
-        # Fallback path example uses an xpath label-based locator
-        # (the shape produced by browser-service Strategy 2/3 output).
-        assert "xpath=//label" in body
-        assert "Asia/Kolkata" in body
+        template = next(ln for ln in body.splitlines() if ln.startswith("Evaluate JavaScript    id=${select_id}"))
+        assert '"select_id": "country", "value": "label    India"' in body
+        assert "    " + template.replace("${select_id}", "country").replace("${value}", "India") in body.splitlines()
 
 
 class TestFileUploadHandlingPromptComponent:
@@ -132,7 +135,7 @@ class TestFileUploadHandlingPromptComponent:
 
     def test_worked_example_present(self):
         body = PromptComponents.FILE_UPLOAD_HANDLING
-        assert "customer_import_mapper" in body
+        assert "    Upload File By Selector    ${locator}    ${CURDIR}${/}customers.csv" in body.splitlines()
 
     def test_wired_into_assemble_task(self):
         """The block only helps if assemble_code_task actually includes it."""
@@ -183,10 +186,12 @@ class TestDatePickerHandlingPromptComponent:
         assert "Fill Text" in body
 
     def test_worked_example_present(self):
-        """A worked example with the real ASTPP locator gives the LLM a
-        concrete substitution pattern."""
-        body = PromptComponents.DATE_PICKER_HANDLING
-        assert "customer_cdr_from_date" in body
+        """A line with a real date in it gives the LLM a concrete
+        substitution pattern, one per path."""
+        lines = PromptComponents.DATE_PICKER_HANDLING.splitlines()
+        assert ("    Evaluate JavaScript    ${locator}    (el) => { const fp = el._flatpickr; "
+                "if (fp) fp.setDate('2026-07-01', true); }") in lines
+        assert "    Fill Text    ${locator}    2026-07-01" in lines
 
     def test_wired_into_assemble_task(self):
         from pathlib import Path
@@ -242,9 +247,9 @@ class TestStabilityWarningPromptComponent:
         assert "still use" in body.lower() or "use it anyway" in body.lower() \
             or "exactly as provided" in body.lower()
 
-    def test_worked_example_present(self):
+    def test_the_comment_line_is_given_once_to_fill_in(self):
         body = PromptComponents.STABILITY_WARNING_RULES
-        assert "xpath=" in body
+        assert body.count("`# WARNING: locator for '<element_description>' is <stability> — may break in a fresh session`") == 1
 
     def test_wired_into_assemble_task(self):
         from pathlib import Path
@@ -291,6 +296,19 @@ class TestStateVerificationPlanning:
         import src.backend.crew_ai.tasks as tasks_mod
         src_text = Path(tasks_mod.__file__).read_text(encoding="utf-8")
         assert "PLANNING_STATE_VERIFICATION" in src_text
+
+
+def test_the_planner_is_taught_browser_keyword_names_only():
+    """A cheaper model copies the names it is shown: DeepSeek planned `Open Browser` in 9 of 10 plans (2026-12-23)."""
+    from unittest.mock import MagicMock, patch
+    from src.backend.crew_ai.library_context import get_library_context
+    from src.backend.crew_ai.tasks import RobotTasks
+
+    with patch("src.backend.crew_ai.tasks.Task") as task:
+        RobotTasks(library_context=get_library_context("browser")).plan_steps_task(MagicMock(), "search for shoes")
+    text = task.call_args.kwargs["description"].lower()
+    assert not [old for old in ("open browser", "input text", "click element") if old in text]
+    assert "new page" in text and "fill text" in text
 
 
 class TestStateVerificationHandling:
@@ -483,40 +501,114 @@ class TestAssemblerComparesIgnoreCase:
     """Every shown-as-correct Should Contain carries ignore_case=True."""
 
     def test_validation_rules_correct_line_and_rule(self):
-        rules = PromptComponents.VALIDATION_RULES
-        correct = [ln for ln in rules.splitlines() if "✅ CORRECT" in ln]
-        assert len(correct) == 1
-        assert "`Should Contain    ${row_text}    Cierra    ignore_case=True`" in correct[0]
-        rule = [ln for ln in rules.splitlines() if ln.startswith("**Rule:**")]
+        lines = PromptComponents.VALIDATION_RULES.splitlines()
+        rule = [ln for ln in lines if ln.startswith("**Rule:**")]
         assert len(rule) == 1
-        assert "ignore_case=True" in rule[0]
-        wrong = [ln for ln in rules.splitlines() if "❌ WRONG" in ln]
+        assert "`Should Contain` and `ignore_case=True`" in rule[0]
+        assert lines[lines.index(rule[0]) + 1] == "- `Should Contain    ${row_text}    Shipped    ignore_case=True`"
+        wrong = [ln for ln in lines if '"${row_text}"' in ln]
         assert len(wrong) == 1
+        assert wrong[0].startswith("Never put the text inside quotes in an expression")
         assert "ignore_case" not in wrong[0]
 
-    def test_loop_handling_examples_and_rule(self):
+    def test_loop_handling_example_and_rule(self):
         lines = PromptComponents.LOOP_HANDLING.splitlines()
         example = [ln for ln in lines if ln.strip().startswith("Should Contain")]
         assert example == ["        Should Contain    ${text}    expected_text    ignore_case=True"]
-        correct = [ln for ln in lines if "✅ CORRECT" in ln and "Should Contain" in ln]
-        assert correct == [
-            "- ✅ CORRECT: `Should Contain    ${text}    expected_text    ignore_case=True`"
-        ]
-        item3 = [ln for ln in lines if ln.startswith("3. ")]
-        assert len(item3) == 1
-        assert "ignore_case=True" in item3[0]
-        wrong = [ln for ln in lines if "❌ WRONG" in ln]
-        assert len(wrong) == 2
-        assert all("ignore_case" not in ln for ln in wrong)
+        quoted = [ln for ln in lines if "'${text}'" in ln]
+        assert len(quoted) == 1
+        assert quoted[0].startswith("In an expression write `$text`, never `'${text}'`")
 
-    def test_exactly_five_places(self):
-        """Three code examples (four spaces before the argument) and two
-        prose rules; nothing else mentions ignore_case."""
+    def test_exactly_four_places(self):
+        """Three code examples (four spaces before the argument; one is the
+        must-not text) and one prose rule; nothing else mentions ignore_case."""
         lines = (PromptComponents.VALIDATION_RULES
                  + PromptComponents.LOOP_HANDLING).splitlines()
         mentions = [ln for ln in lines if "ignore_case=True" in ln]
-        assert len(mentions) == 5
+        assert len(mentions) == 4
         assert sum("    ignore_case=True" in ln for ln in mentions) == 3
+        assert not [ln for ln in lines if "Should Contain    $" in ln and "ignore_case=True" not in ln]
+
+
+def _example_lines(rules: str) -> list[str]:
+    """The Robot lines a rule shows on a line of their own, without the backticks."""
+    return [ln.strip("`") for ln in rules.splitlines() if ln.startswith("`    ")]
+
+
+def _read_number(text: str) -> float:
+    """What the prompt's own number line makes of a page text, as Robot's Evaluate runs it."""
+    line = next(ln for ln in _example_lines(PromptComponents.VALIDATION_RULES) if "    Evaluate    " in ln)
+    expression = line.split("    Evaluate    ")[1]
+    return eval(expression.replace("$product_price", "text"), {"re": re, "text": text})
+
+
+class TestAssemblerValidationExamples:
+    """The writer copies these lines, so they are run here, not only looked for."""
+
+    @pytest.mark.parametrize("text, number", [
+        ("₹1,299", 1299), ("₹1,299.50", 1299.5), ("-₹50", -50), ("₹-50", -50), ("₹ 1,299", 1299), ("₹\u00a01,299", 1299),
+        ("₹1,29,999", 129999), ("$1,299.00", 1299), ("-$1,299.00", -1299), ("45 USD", 45), ("USD 45", 45), ("Rs. 500", 500),
+        ("12.5%", 12.5), ("12 items", 12), ("(6)", 6), ("0", 0), ("83.1234", 83.1234), ("₹1,299\nM.R.P.", 1299),
+        ("Rs.500", 500), ("Rs.1,299.00", 1299), ("-Rs.500", -500), ("MRP Rs.1,299/-", 1299), ("-$50", -50),
+    ])
+    def test_the_number_line_reads_a_number(self, text, number):
+        assert _read_number(text) == number
+
+    @pytest.mark.parametrize("text", [
+        "", " ", "free", "undefined", "1.299,50", "1,50", "1.299", "€1.299", "1 299,50 €", "1,299,50", "$.50",
+        "₹500 – ₹900", "4.5 out of 5", "Price - ₹500", ".50", "Rs .50", "Rs.1.299", "1,299.500", "Rs.500 Rs.900",
+    ])
+    def test_the_number_line_stops_where_it_cannot_be_sure(self, text):
+        """An error that names the text, never a wrong number: "1.299,50" used to read as 1.2995, and 1.2995 < 9999 passes."""
+        with pytest.raises(KeyError) as error:
+            _read_number(text)
+        assert error.value.args == (f"not one clear number: {text}",)
+
+    def test_the_number_line_stops_at_a_typographic_minus(self):
+        with pytest.raises(ValueError, match="could not convert string to float: '\u221250'"):
+            _read_number("\u2212₹50")
+
+    def test_the_number_rule_leaves_an_expression_that_picks_the_number_itself(self):
+        """The copied line refuses "4.5 out of 5", so a plan that takes the 4.5 out itself would never pass with it."""
+        said = PromptComponents.VALIDATION_RULES.splitlines()[-1]
+        assert said.startswith("Copy that Evaluate line exactly for a number read with `Get Text`")
+        assert said.endswith("If the step's expression itself picks one number out of a longer text (a split, a regex), "
+                             "keep that expression.")
+
+    def test_every_number_read_is_converted_on_both_sides(self):
+        assert ("Convert every number read with `Get Text` first, on both sides of a comparison, also for `==` and `!=`: "
+                "as text, '1299' < '999' is true.") in PromptComponents.VALIDATION_RULES.splitlines()
+        assert '1299' < '999'
+
+    def test_the_examples_survive_json_robot_and_the_cleanup(self):
+        lines = _example_lines(PromptComponents.VALIDATION_RULES)
+        assert len(lines) == 4
+        assert not any("\\" in ln or '"' in ln for ln in lines)  # nothing to escape in the JSON answer
+        assert re.findall(r"\$\w*", lines[2].split("=", 1)[1]) == ["$product_price"] * 2  # the sentence below says "twice"
+        assert all(len(ln.strip().split("    ")) == n for ln, n in zip(lines, (2, 5, 3, 2), strict=True))
+        code = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
+                "    ${product_price}=    Get Text    id=p\n    ${delivery_text}=    Get Text    id=d\n" + "\n".join(lines))
+        out = extract_and_normalize_robot_code(SimpleNamespace(pydantic=SimpleNamespace(code=code)))
+        assert "\n".join(lines) in out
+
+    def test_a_text_that_must_not_be_there_is_two_lines(self):
+        """Without `collapse_spaces` a must-not "Not available" passes on a page that shows "Not&nbsp;available"."""
+        lines = _example_lines(PromptComponents.VALIDATION_RULES)
+        assert lines[:2] == ["    Should Not Be Empty    ${delivery_text}",
+                             "    Should Not Contain    ${delivery_text}    undefined    ignore_case=True    collapse_spaces=True"]
+
+    def test_one_sentence_says_what_a_get_text_value_is(self):
+        said = [ln for ln in PromptComponents.VALIDATION_RULES.splitlines() if ln.startswith("**A `Get Text` step with a 'value'")]
+        assert len(said) == 1
+        assert "the element must show" in said[0] and "`Should Contain`" in said[0]
+        assert "`product_price`" in said[0]  # the planner also puts the variable's name there
+
+    def test_the_number_rule_leaves_the_must_not_text_to_its_own(self):
+        """A must-not text also comes as Should Be True + condition_expression; every other condition stays with this rule."""
+        rules = PromptComponents.VALIDATION_RULES
+        claim = "When you encounter any other step with keyword 'Should Be True' and a 'condition_expression' key:"
+        assert rules.index("**A text that must NOT be there**") < rules.index(claim)
+        assert ".replace('₹', '').replace(',', ''))`" not in rules
 
 
 _SKIP_BLANK = "Continue For Loop If    len($text.strip()) == 0"
@@ -533,15 +625,10 @@ class TestAssemblerRulesDoNotContradict:
         assert "        " + _SKIP_BLANK in lines
         assert "        Exit For Loop If    len($text.strip()) == 0" not in lines
 
-    def test_newline_safe_correct_line_skips_a_blank_item(self):
+    def test_the_rule_says_to_skip_a_blank_item_and_keep_looping(self):
         lines = PromptComponents.LOOP_HANDLING.splitlines()
-        assert f"- ✅ CORRECT: `{_SKIP_BLANK}`  (uses $var for Python object)" in lines
-        assert not any("✅ CORRECT: `Exit For Loop If" in ln for ln in lines)
-
-    def test_key_rule_2_skips_a_blank_item(self):
-        lines = PromptComponents.LOOP_HANDLING.splitlines()
-        assert f"2. Skip an empty/whitespace item and keep looping: `{_SKIP_BLANK}`" in lines
-        assert not any(ln.startswith("2. Exit on empty/whitespace") for ln in lines)
+        assert f"Skip an empty/whitespace item and keep looping: `{_SKIP_BLANK}`" in lines
+        assert not any("on empty/whitespace" in ln for ln in lines)
 
     def test_no_loop_text_stops_the_loop(self):
         assert "Exit For Loop If" not in PromptComponents.LOOP_HANDLING
@@ -556,8 +643,8 @@ class TestAssemblerRulesDoNotContradict:
     def test_price_example_passes_the_variable_unquoted(self):
         """Quoting '${var}' in Evaluate contradicted the newline-safe rule."""
         lines = PromptComponents.VALIDATION_RULES.splitlines()
-        assert ("`    ${price_numeric}=    Evaluate    "
-                "float($product_price.replace('₹', '').replace(',', ''))`") in lines
+        price = [ln for ln in lines if ln.startswith("`    ${price_numeric}=    Evaluate    ")]
+        assert len(price) == 1 and ", $product_price)" in price[0]
         assert "'${product_price}'" not in PromptComponents.VALIDATION_RULES
 
     def test_output_rules_carry_no_example_without_new_context(self):
@@ -567,3 +654,71 @@ class TestAssemblerRulesDoNotContradict:
         assert '{"code": "*** Settings ***\\nLibrary    Browser\\n..."}' in rules
         assert "**CORRECT Example:**" not in rules
         assert "New Browser" not in rules
+
+
+def _texts() -> dict[str, str]:
+    return {name: text for name, text in vars(PromptComponents).items() if name.isupper()}
+
+
+class TestPromptsAgreeWithTheCode:
+    """A sentence that is wrong makes a wrong test: each of these was in a prompt before 2026-12-24."""
+
+    def test_no_variable_row_without_a_value(self):
+        """`Should Contain    ${product}    ${product_name}` with an empty ${product_name} passes on every page."""
+        assert ("For Get Text results: no row here. The line that reads the text creates the variable. "
+                "Never write a row without a value.") in PromptComponents.VARIABLE_DECLARATION_RULES.splitlines()
+        assert not [ln for text in _texts().values() for ln in text.splitlines() if re.fullmatch(r"\$\{\w+\}\s*", ln)]
+        assert "no initial value needed" not in PromptComponents.VARIABLE_DECLARATION_RULES
+
+    def test_the_opening_names_no_address_of_its_own(self):
+        """A copied `https://example.com` opens the wrong site, and a check that a text is absent passes there. A copied
+        `${url}` without its row is a name without a value, which the plan check reports."""
+        from src.backend.crew_ai.library_context.browser_context import BrowserLibraryContext
+
+        assert "${url}    <the address of the plan's page step>" in PromptComponents.VARIABLE_DECLARATION_RULES.splitlines()
+        context = BrowserLibraryContext()
+        for text in (context.core_rules, context.code_assembly_context):
+            assert [ln.split() for ln in text.splitlines() if "New Page" in ln] == [["New", "Page", "${url}"]]
+            assert "http" not in text
+            opening = "\n".join(ln for ln in text.splitlines() if re.match(r"\s+New (?:Browser|Context|Page)    ", ln))
+            assert unset_names(f"*** Variables ***\n${{browser}}    chromium\n${{headless}}    True\n\n"
+                               f"*** Test Cases ***\nT\n{opening}\n") == ["${url}"]
+
+    def test_the_browser_is_the_one_a_step_names(self):
+        rules = PromptComponents.VARIABLE_DECLARATION_RULES.splitlines()
+        assert "${browser}    chromium" in rules
+        assert "The browser is chromium, unless a step names another browser." in rules
+
+    def test_each_element_that_was_not_found_has_a_placeholder_of_its_own(self):
+        """Two elements with the example's `elem_2` share one locator, and one repair of it would serve both."""
+        assert ("use a placeholder of this form, with a number or name of its own for each element."
+                in PromptComponents.LOCATOR_RULES)
+        assert "xpath=//PLACEHOLDER_FOR_elem_2" in PromptComponents.LOCATOR_RULES
+
+    def test_planner_and_writer_show_the_same_price_condition(self):
+        """`${float(product_price...) < 9999}` is no Robot variable: copied into a test it fails on a right page."""
+        shown = '"$product_price < 9999"'
+        assert f"condition_expression = {shown}" in PromptComponents.PLANNING_CONDITIONAL_LOGIC
+        assert f'"condition_expression": {shown}' in PromptComponents.VALIDATION_RULES
+        assert _compared_words(shown.strip('"')) == {"9999.0"}  # the plan check finds the number in it
+        assert not [name for name, text in _texts().items() if "${float(" in text]
+
+    def test_a_for_step_clicks_the_loop_variable(self):
+        """The table's `Click` row (ONE of many) must not be read as the answer to "click every link"."""
+        assert "(a `Click` step is `Click    ${element}`)" in PromptComponents.LOOP_HANDLING
+
+    def test_no_customer_site_or_bench_word(self):
+        """The prompts serve any site: no name of one, and no answer of a bench query."""
+        found = [(name, word) for name, text in _texts().items()
+                 for word in ("astpp", "flipkart", "cierra", "rt-tr-group", "customer_") if word in text.lower()]
+        assert found == []
+
+    def test_libraries_section_gives_the_right_reason(self):
+        from unittest.mock import MagicMock, patch
+        from src.backend.crew_ai.tasks import RobotTasks
+
+        with patch("src.backend.crew_ai.tasks.Task") as task:
+            RobotTasks().assemble_code_task(MagicMock(), '{"steps": []}')
+        text = task.call_args.kwargs["description"]
+        assert "- Collections (for list and dictionary keywords such as Get From List)\n" in text
+        assert "Get Length" not in text  # it is built in

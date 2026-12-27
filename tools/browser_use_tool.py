@@ -414,6 +414,17 @@ class BatchBrowserUseTool(BaseTool):
                 logger.info(f"Summary: {summary}")
                 logger.info(f"Execution time: {execution_time:.1f}s")
 
+                # Not one model call was answered (a refused key, no credit, an outage): nobody looked at the
+                # page, so no element is "not found" on it. The error text is browser-service's own for an element its
+                # agent never reported; any other result means that a call was answered without a usage count.
+                diagnostics = summary.get("agent_diagnostics") or {}
+                ai_calls = diagnostics.get("llm_calls_actual")
+                if (ai_calls and diagnostics.get("llm_coverage_gap") == -ai_calls
+                        and all(r.get("error") == "No locator reported by the agent" for r in element_results)):
+                    logger.error("The browser AI's %d calls all went unanswered, so no element was looked for: see the "
+                                 "browser service's log for the provider's reason (signal: browser-ai-no-answer)", ai_calls)
+                    element_results = []
+
                 # ============================================
                 # NEW: Store browser-use metrics to temp file
                 # ============================================
@@ -510,7 +521,10 @@ class BatchBrowserUseTool(BaseTool):
                         # bs record tier: the exact option clicked, whether typing revealed
                         # it, and the locator a later read uses and its stability (present only when
                         # recorded; "" = no locator could be proven for reading the value after the pick).
-                        for key in ("option_locator", "option_typed", "read_locator", "read_stability"):
+                        # Counted elements: the page's own number when the test expects another one, and
+                        # whether bs proved it.
+                        for key in ("option_locator", "option_typed", "read_locator", "read_stability",
+                                    "page_count", "page_count_sure"):
                             if key in elem_result:
                                 locator_mapping[element_id][key] = elem_result[key]
                     else:

@@ -147,7 +147,7 @@ class TestBrowserLibraryContext:
         assert "- css=<selector> → Prefix RAW CSS selectors with `css=`" in rules
 
     def test_repair_context_ranks_no_selector_kind(self, ctx):
-        """#223: "Text and role selectors are preferred" contradicted rule 5's
+        """#223: "Text and role selectors are preferred" contradicted the css= rule's
         "use it as-is" in the repair call's prompt."""
         ctx_str = ctx.code_assembly_context
         assert "is not valid CSS and fails\n\n**KEYWORD REFERENCE:**" in ctx_str

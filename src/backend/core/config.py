@@ -15,8 +15,14 @@ class Settings(BaseSettings):
     #               VERTEXAI_PROJECT, VERTEXAI_LOCATION)
     #   "gemini"  — Google AI Studio (requires GEMINI_API_KEY)
     #   "local"   — Ollama (requires a running Ollama server)
+    #   "openrouter" — OpenRouter (requires OPENROUTER_API_KEY; ONLINE_MODEL is
+    #               its id, e.g. qwen/qwen3.8-flash)
     MODEL_PROVIDER: str = "vertex"
     GEMINI_API_KEY: str | None = None
+    OPENROUTER_API_KEY: str | None = None
+    # One JSON object per run: thinking level, hosts, fields not to send. Format and
+    # defaults: parse_openrouter_model_settings in crew_ai/llm_provider_routing.py.
+    OPENROUTER_MODEL_SETTINGS: str = ""
     # The model the bench gate's baseline is measured on: gemini-3.8-flash since
     # 2026-10-01, gemini-3.5-flash before (figures dated earlier describe 3.5). The
     # default once shipped as gemini-2.5-flash, which no baseline has ever covered,
@@ -122,11 +128,9 @@ class Settings(BaseSettings):
     # assembler p99 34.0 s (n=2,342 since the 2026-07-23 thinking fix).
     LLM_REQUEST_TIMEOUT_S: int = Field(
         default=60,
-        description="Seconds the first try of a cloud (gemini/vertex) LLM request may take; tries 2 and 3 get 2x and 4x. Allowed 30-150. Never applied to local Ollama models.",
+        description="Seconds the first try of a cloud (gemini/vertex/openrouter) LLM request may take; tries 2 and 3 get 2x and 4x. Allowed 30-150. Never applied to local Ollama models.",
     )
 
-    # Custom Actions Configuration
-    ENABLE_CUSTOM_ACTIONS: bool = Field(default=True, description="Enable/disable custom actions for browser automation")
     MAX_LOCATOR_STRATEGIES: int = Field(default=21, description="Maximum number of locator strategies to try")
     TRACK_LLM_COSTS: bool = Field(default=True, description="Enable/disable LLM cost tracking and logging")
     CREWAI_VERBOSE: bool = Field(default=False, description="Echo CrewAI agent reasoning and the full prompt to stdout. Off by default: measured 2026-08-14 it was 73.7% of the fastapi container's log stream, carries no workflow_id so it cannot be filtered to a run, and the same prompts are already in llm_traces.prompt_text on every model call")
@@ -247,9 +251,16 @@ class Settings(BaseSettings):
     @validator('MODEL_PROVIDER')
     def validate_model_provider(cls, v):
         """Validate that MODEL_PROVIDER is one of the supported providers."""
-        if v.lower() not in ['gemini', 'vertex', 'local']:
-            raise ValueError(f"MODEL_PROVIDER must be 'gemini', 'vertex', or 'local', got '{v}'")
+        if v.lower() not in ['gemini', 'vertex', 'local', 'openrouter']:
+            raise ValueError(f"MODEL_PROVIDER must be 'gemini', 'vertex', 'local' or 'openrouter', got '{v}'")
         return v.lower()
+
+    @validator('OPENROUTER_MODEL_SETTINGS')
+    def validate_openrouter_model_settings(cls, v):
+        """Refuse a bad value at startup, not on the first request."""
+        from src.backend.crew_ai.llm_provider_routing import parse_openrouter_model_settings
+        parse_openrouter_model_settings(v)
+        return v
 
     @validator('ROBOT_LIBRARY')
     def validate_robot_library(cls, v):

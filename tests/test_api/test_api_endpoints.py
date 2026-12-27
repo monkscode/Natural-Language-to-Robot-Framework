@@ -134,6 +134,17 @@ class TestSecretsInQuery:
         gen.assert_not_called()
 
     @pytest.mark.parametrize("path, stream", _SECRET_ROUTES)
+    def test_openrouter_without_its_key_is_refused_and_nothing_generates(self, api_client, path, stream):
+        client, mock_settings, _ = api_client
+        mock_settings.MODEL_PROVIDER = "openrouter"
+        mock_settings.OPENROUTER_API_KEY = None
+        with patch(f"src.backend.api.endpoints.{stream}") as gen:
+            resp = client.post(path, json={"query": "login to website"})
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "OPENROUTER_API_KEY environment variable is not set."
+        gen.assert_not_called()
+
+    @pytest.mark.parametrize("path, stream", _SECRET_ROUTES)
     def test_query_without_braces_makes_no_store_call(self, api_client, path, stream):
         client, _, _ = api_client
         with patch("src.backend.auth.secrets.org_of") as org, \

@@ -16,6 +16,7 @@ from src.backend.crew_ai.element_identification import not_found_lines, not_foun
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from src.backend.crew_ai.robot_code_normalizer import (
     insert_change_waits,
+    note_page_counts,
     remove_change_waits,
     remove_row_click_guard,
     typed_secret_names,
@@ -685,7 +686,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
     
     Args:
         natural_language_query: User's test description
-        model_provider: "local", "gemini", or "vertex"
+        model_provider: "local", "gemini", "vertex" or "openrouter"
         model_name: Model identifier
     """
     logging.info("--- Starting CrewAI Workflow with Vision Integration ---")
@@ -721,6 +722,13 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         if not os.getenv("GEMINI_API_KEY"):
             logging.error("Orchestrator: GEMINI_API_KEY not found for gemini provider.")
             yield {"status": "error", "message": "GEMINI_API_KEY not found.",
+                   "workflow_id": workflow_id}
+            return
+
+    elif model_provider == "openrouter":
+        if not os.getenv("OPENROUTER_API_KEY"):
+            logging.error("Orchestrator: OPENROUTER_API_KEY not found for openrouter provider.")
+            yield {"status": "error", "message": "OPENROUTER_API_KEY not found.",
                    "workflow_id": workflow_id}
             return
 
@@ -785,6 +793,10 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             secret_fields = getattr(run_result, "secret_fields", ()) or ()
             # Task 6: recorded dropdown option locators the assembled test must still hold.
             option_cells = getattr(run_result, "option_cells", ()) or ()
+            # Counted elements whose number the page does not hold: a comment in the test, a line for the user.
+            page_counts = getattr(run_result, "page_counts", ()) or ()
+            # The plan the test was written from; the gate asks one repair for what the test left out.
+            plan_steps = getattr(run_result, "plan_steps", ()) or ()
 
         # Store hint metadata for the execution phase to consume
         if hint_metadata:
@@ -794,7 +806,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # the assembler crew) and apply the shared normalization pipeline (also used
         # by the dryrun repair path) so both normalize identically.
         robot_code = insert_change_waits(
-            extract_and_normalize_robot_code(crew_with_results.tasks[-1].output, secret_fields), change_waits)
+            extract_and_normalize_robot_code(crew_with_results.tasks[-1].output, secret_fields, plan_steps), change_waits)
         warn_missing_option_locators(robot_code, option_cells)
 
         # Deterministic robot --dryrun gate + bounded Assembler repair loop.
@@ -805,9 +817,10 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         gate = validate_and_repair(
             workflow_id, robot_code, model_provider, model_name,
             progress_queue=progress_queue, change_waits=change_waits, secret_fields=secret_fields,
-            option_cells=option_cells,
+            option_cells=option_cells, plan_steps=plan_steps,
         )
-        robot_code = gate["code"]
+        # Last: nothing changes the test after this, so the comment and the user's line say what it checks.
+        robot_code, page_counts = note_page_counts(gate["code"], page_counts)
         # Names only, never a value: a secret the request names that the final test does not type.
         try:
             untyped = [n for n in secret_names_in_query(natural_language_query)
@@ -1032,8 +1045,8 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # Show finalizing step before completion
         yield {"status": "running", "message": f"{EMOJI['success']} Finalizing test code..."}
 
-        # Confirm the line count; "Success!" is claimed only when every element was found
-        if not_found:
+        # Confirm the line count; "Success!" is claimed only when every element was found, in the number asked for
+        if not_found or page_counts:
             yield {"status": "running", "message": f"Generated {lines} lines of test code."}
         else:
             yield {"status": "running", "message": f"{EMOJI['success']} Success! Generated {lines} lines of test code."}
@@ -1049,9 +1062,10 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # gate did not pass, attach dryrun_status + dryrun_errors so the frontend can
         # surface a warning without a new status.
         complete_event = {"status": "complete", "robot_code": robot_code, "workflow_id": workflow_id, "message": f"{EMOJI['success']} Test generation complete."}
-        if not_found:
-            complete_event["not_found_lines"] = not_found_lines(list(not_found))
-            complete_event["not_found_notice"] = not_found_notice(len(not_found))
+        if not_found or page_counts:
+            complete_event["not_found_lines"] = not_found_lines(list(not_found), [
+                {**count, "description": redact_secrets(count["description"])} for count in page_counts])
+            complete_event["not_found_notice"] = not_found_notice(len(not_found), bool(page_counts))
         if gate["dryrun_status"] != "passed":
             complete_event["dryrun_status"] = gate["dryrun_status"]
             complete_event["dryrun_errors"] = gate.get("dryrun_errors", "")

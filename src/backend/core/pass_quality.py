@@ -26,7 +26,8 @@ reported and never hollow.
   an assertion that uses a variable a counting keyword filled (`Should Be True
   ${n} == 20`), with N as a whole number ("1920", "20.5" and "20s" hold no 20).
   A number word ("twenty"), another number, or no assertion on the count: still
-  reported. Words inside a URL ("/get-started") and the words after click /
+  reported, unless the test carries the framework's own comment that the page showed
+  another number (PAGE_COUNT_NOTE): then a count asserted against that one counts. Words inside a URL ("/get-started") and the words after click /
   press / tap / hover, up to the clause end or a "to get / to verify" purpose
   ("click the Get started button"), are not read as instructions.
 - SELECT_CHECK_CANNOT_FAIL: `Select Options By  L  <attr>  V`, then `Get Text`
@@ -261,6 +262,10 @@ ROW_CLICK_FLAG_OFF = (f"${{{ROW_CLICK_FLAG}}}=", "Set Variable", "${False}")
 ROW_CLICK_FLAG_ON = (f"${{{ROW_CLICK_FLAG}}}=", "Set Variable", "${True}")
 ROW_CLICK_CHECK = ("Should Be True", f"${ROW_CLICK_FLAG}", "msg=No row matched, so the requested click never ran")
 ROW_CLICK_LINES = frozenset({ROW_CLICK_FLAG_OFF, ROW_CLICK_FLAG_ON, ROW_CLICK_CHECK})
+# The comment robot_code_normalizer.note_page_counts writes above a count check whose number is the page's, not the
+# request's. A run of such a test is no pass of its request: the bench gate, the sweep and learning look for it.
+PAGE_COUNT_NOTE = "# Your request says {said}, the page showed {shows}"
+_PAGE_COUNT_NOTE = re.compile(r"^[ \t]+# Your request says (\d{1,18}), the page showed (\d{1,18})[ \t]*\r?$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -793,7 +798,13 @@ def _resolved_arguments(args: tuple[str, ...], variables: dict[str, str]) -> lis
     return texts
 
 
-def _count_is_checked(query: str, variables: dict[str, str], stmts: list[_Statement]) -> bool:
+def page_count_notes(robot_code: str | None) -> list[tuple[int, int]]:
+    """(the request's number, the page's) of each PAGE_COUNT_NOTE comment in the test."""
+    return [(int(said), int(shows)) for said, shows in _PAGE_COUNT_NOTE.findall(robot_code or "")]
+
+
+def _count_is_checked(query: str, variables: dict[str, str], stmts: list[_Statement],
+                      notes: list[tuple[int, int]]) -> bool:
     """True when the query reads a whole collection, asks to verify a number N and the test asserts a count against N.
 
     q10 ("get the titles of ALL books ... verify there are 20 books") answered by
@@ -811,12 +822,14 @@ def _count_is_checked(query: str, variables: dict[str, str], stmts: list[_Statem
     argument is resolved on its own, the arguments of one statement share one
     bound, and a value the bound stops is not read, nor a `${{` left in a file
     that declares a `${{ … }}` name; the rule reports nothing rather than guess.
+    `notes`: a number N the query names is checked by M too when the test's comment says the page showed M.
     """
     if not _asks_for_a_whole_collection(query):
         return False
     wanted = {n for clause in _verify_clauses(query) for n in _whole_numbers(clause)}
     if not wanted:
         return False
+    wanted |= {shows for said, shows in notes if said in wanted}
     assigned = {name for stmt in stmts for name in stmt.assigned}
     declared = {name: value for name, value in variables.items() if name not in assigned}
     counts: set[str] = set()
@@ -850,7 +863,7 @@ def check_pass_quality(robot_code: str, user_query: str | None) -> list[Finding]
     is_verify = bool(query) and bool(_verify_words(request))
 
     if (is_read and not any(s.keyword.startswith(_READERS) for s in stmts)
-            and not _count_is_checked(request, variables, stmts)):
+            and not _count_is_checked(request, variables, stmts, page_count_notes(robot_code))):
         found[READ_NOT_PERFORMED] = ""
     if is_verify and not any(_is_assertion(s) for s in stmts):
         found[VERIFY_WITHOUT_ASSERTION] = ""

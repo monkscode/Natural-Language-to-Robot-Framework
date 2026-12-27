@@ -1,7 +1,7 @@
 """bench/gate_hollow.py: the (query, shape) hollow registry and the verified rate."""
 
 from bench.gate_hollow import REGISTERED_HOLLOW, hollow_lines
-from bench.gate_inputs import build_slots, load_runs
+from bench.gate_inputs import build_slots, load_runs, pass_rate_line
 from src.backend.core.pass_quality import READ_LOCATOR_IS_THE_ANSWER
 from tests.test_bench.gate_fixtures import (
     ANSWER_LOCATOR_Q05,
@@ -87,3 +87,17 @@ def test_a_numeric_id_read_is_reported_not_hollow(tmp_path):
 
 def test_the_report_says_what_it_cannot_see(tmp_path):
     assert "3555f609-1258-48df-8188-ecf1a07fa12a" in lines_for(tmp_path)["NOT CHECKED"].text
+
+
+def test_a_run_on_the_pages_number_is_no_pass_and_is_named(tmp_path):
+    noted = COUNT_ONLY_Q10.replace(
+        "    Should Be True    ${n} == 20\n",
+        "    # Your request says 20, the page showed 55\n    Should Be True    ${n} == 55\n")
+    cand, _ = write_bench(tmp_path, "cand", codes={("q10", 1): noted})
+    slots = build_slots(load_runs(cand, tmp_path / "bench" / "runs"), [])
+    rate = pass_rate_line(slots)
+    assert rate.text.startswith("29/30 = 96.7%")
+    assert rate.details == [f"failed: q10 r1 {wf_id('cand', 'q10', 1)} — the test checks the page's number, not the "
+                            "request's: 55 instead of 20"]
+    lines = {line.name: line for line in hollow_lines(slots)}
+    assert lines["VERIFIED"].text.startswith("verified pass rate 29/30 = 96.7% (29 passes minus 0 hollow)")

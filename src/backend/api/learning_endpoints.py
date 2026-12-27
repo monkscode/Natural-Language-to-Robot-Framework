@@ -36,6 +36,7 @@ from src.backend.auth.ownership import is_dashboard_viewer, hint_mutation_verdic
 from src.backend.crew_ai.optimization.learning_registry import get_feedback_loop
 from src.backend.crew_ai.optimization import pg_compat
 from src.backend.core.config import settings
+from src.backend.core.secret_redaction import redact_secrets
 from src.backend.core.url_utils import extract_domain
 from src.backend.crew_ai.optimization.learning_config import (
     MAX_FEEDBACK_TEXT_CHARS,
@@ -2254,7 +2255,7 @@ def _run_hint_review(session_id: int, feedback_loop) -> None:
                             exc,
                         )
                     else:
-                        chunk_error = str(exc)[:500]
+                        chunk_error = redact_secrets(str(exc))[:500]
                         logger.error(
                             "[REVIEW] Session %d chunk '%s' failed after retry: %s",
                             session_id,
@@ -2307,7 +2308,7 @@ def _run_hint_review(session_id: int, feedback_loop) -> None:
         conn.commit()
 
     except Exception as e:
-        error_to_report = str(e)[:500]
+        error_to_report = redact_secrets(str(e))[:500]
         logger.error("[REVIEW] Session %d failed: %s", session_id, e)
 
     finally:

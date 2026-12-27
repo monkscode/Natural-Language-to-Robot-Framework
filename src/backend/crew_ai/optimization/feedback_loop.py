@@ -23,7 +23,7 @@ Referenced by: workflow_service.py (DAY_07), /api/feedback endpoint (DAY_08).
 Depends on: execution_memory.py (DAY_01), failure_analyzer.py (DAY_02),
             structural_rule_engine.py (DAY_03), keyword_correction_engine.py (DAY_03),
             anti_pattern_engine.py (DAY_04), learning_config.py (DAY_00),
-            src/backend/core/pass_quality.py (hollow_shapes).
+            src/backend/core/pass_quality.py (hollow_shapes), src/backend/core/secret_redaction.py.
 """
 
 import base64
@@ -52,7 +52,8 @@ from src.backend.crew_ai.optimization.postgres_execution_memory import (
 )
 from src.backend.crew_ai.optimization.failure_analyzer import FailureAnalyzer
 from src.backend.crew_ai.optimization.pattern_learning import QueryPatternMatcher
-from src.backend.core.pass_quality import hollow_shapes
+from src.backend.core.pass_quality import hollow_shapes, page_count_notes
+from src.backend.core.secret_redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +63,12 @@ def hollow_pass_shapes(robot_code: str, user_query: str) -> set[str]:
 
     A hollow pass is no evidence its keywords work, so learning skips it. A
     checker that cannot answer must not let a possibly hollow pass be learned.
+    So does a pass with a number taken from the page: whether the request or the
+    page is right is still the user's to say, and an engine may keep the code.
     """
     try:
-        return hollow_shapes(robot_code, user_query)
+        shapes = hollow_shapes(robot_code, user_query)
+        return shapes | {"PAGE_COUNT_NOTE"} if page_count_notes(robot_code) else shapes
     except Exception as e:
         logger.warning(
             # The exception type only: its message could quote the test code.
@@ -1548,7 +1552,7 @@ class FeedbackLoop:
                     json.dumps(actually_flagged_hint_ids),
                     reason, llm_model,
                     input_tokens, output_tokens, llm_latency_ms,
-                    status, error_message,
+                    status, redact_secrets(error_message),
                     json.dumps(used_hint_ids) if used_hint_ids is not None else None,
                     json.dumps(unused_hint_ids) if unused_hint_ids is not None else None,
                     datetime.now(timezone.utc).isoformat(),

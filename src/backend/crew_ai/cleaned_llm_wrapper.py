@@ -5,6 +5,7 @@ This module provides a single CleanedLLMWrapper that works for all providers:
 - Gemini  models (Google AI Studio): model="gemini/gemini-2.5-flash"   (prefix added by get_llm())
 - Vertex  models (Google Cloud):     model="vertex_ai/gemini-2.5-flash" (prefix added by get_llm())
 - Local   models (Ollama):           model="ollama/<model_name>"         (prefix added by get_llm())
+- OpenRouter models:                 model="openrouter/<org>/<model>"    (prefix added by get_llm())
 
 Callers always pass bare model names (e.g. "gemini-2.5-flash") via ONLINE_MODEL.
 get_llm() derives the LiteLLM-routable string based on MODEL_PROVIDER.
@@ -75,10 +76,12 @@ from pydantic import BaseModel
 
 from .llm_output_cleaner import LLMOutputCleaner, LLMFormattingMonitor
 from .provider_retry import (
+    CUT_ANSWER,
     ProviderRetryPolicy,
     RetryBudget,
     attach_report,
     classify_provider_error,
+    cut_answer_error,
     provider_retry_delay_s,
     report_of,
 )
@@ -530,7 +533,7 @@ class CleanedLLMWrapper(LLM):
 
     # W5.1 B-lite (owner D12): the give-up of this wrapper's PREVIOUS call(), kept
     # only when that call was a routed salvage whose W5 retries gave up on a
-    # provider error -- (the salvage's response model, the exception it raised).
+    # provider error or was cut twice -- (the salvage's response model, the exception it raised).
     # A Pydantic private attribute on crewai 1.15: BaseLLM.__init__ (which __new__
     # calls) gives every instance its own None. Never shared: the planner and
     # assembler wrappers alias only _monitor and _token_usage (agents.py), and each
@@ -554,7 +557,7 @@ class CleanedLLMWrapper(LLM):
         One budget per salvage (owner D12, "B-lite"): the Converter retries any
         error up to 3 times, back to back. When this wrapper's previous call() was
         a salvage for the same model that gave up after W5's retries (its exception
-        carries a retry report), the next one re-raises that same exception at once
+        carries a retry report) or was cut at the length limit, the next one re-raises that same exception at once
         instead of spending another budget. Any other call clears the memory, and so
         does a salvage that ends any other way (an answer, a fatal error). The memory
         also answers a SECOND Converter run: after a guardrail retry crewai exports the
@@ -583,7 +586,7 @@ class CleanedLLMWrapper(LLM):
             try:
                 return self._call_cleaned(messages, *args, **kwargs)
             except Exception as exc:
-                if report_of(exc) is not None:
+                if report_of(exc) is not None or CUT_ANSWER in str(exc):
                     self._salvage_give_up = (salvage_model, exc)
                 raise
             finally:
@@ -633,8 +636,9 @@ class CleanedLLMWrapper(LLM):
         # plan into one step (probe, 45 calls each: 16 folded or timed out raw, 0 strict, p = 6.0e-6).
         # shortcut: remove when litellm ships a fix — BerriAI/litellm#34943 (PR #38255)
         # Gemini family only, read on the routed string: Vertex also serves Claude / Llama / Mistral, which litellm converts its own way.
+        # Every OpenRouter route too: OpenAI-style strict json_schema needs every field required.
         if (isinstance(schema, type) and issubclass(schema, BaseModel)
-                and (self.model.startswith("gemini/")
+                and (self.model.startswith(("gemini/", "openrouter/"))
                      or (self.model.startswith("vertex_ai/") and "gemini" in self.model.lower()))):
             try:
                 from litellm.utils import type_to_response_format_param
@@ -644,11 +648,23 @@ class CleanedLLMWrapper(LLM):
                                schema.__name__, self.model, exc_info=True)
         return params
 
+    # Why the provider ended the last answer, as LiteLLM names it for every provider ("stop", "length", …).
+    _finish_reason: str | None = None
+
+    def _extract_finish_reason_and_response_id(self, response_or_chunk):
+        """crewai reads it from every response and only puts it on its events; keep it for _call_cleaned."""
+        reason, response_id = super()._extract_finish_reason_and_response_id(response_or_chunk)
+        self._finish_reason = reason
+        return reason, response_id
+
     def _call_cleaned(self, messages, *args, **kwargs) -> str:
         """
         CrewAI LLM.call wrapper. Applies Action/ActionInput cleaning and retries
         on empty responses (None / "" / whitespace), which Vertex AI Gemini —
         notably gemini-3.5-flash — emits intermittently with finish_reason=stop.
+        An answer cut at the provider's length limit (finish_reason=length) is asked again like an
+        empty one: half a test can pass on any page. When the last one is cut too the call raises
+        cut_answer_error, which crewai does not repeat (it asks 5 more times for an empty answer).
         Tool results in `messages` are reused on retry (no tool re-invocation).
 
         Pass-through:
@@ -682,10 +698,16 @@ class CleanedLLMWrapper(LLM):
         budget = self._provider_retry.new_budget() if self._provider_retry else None
 
         result = None
-        saw_empty = False
+        saw_empty = cut = False
 
         for attempt in range(max_retries + 1):
+            self._finish_reason = None
             result = self._call_provider(budget, messages, *args, **kwargs)
+            cut = self._finish_reason == "length" and (result is None or isinstance(result, str))
+            if cut:
+                logger.warning("[LLM_RETRY] %s: the answer was cut at the length limit after %d characters "
+                               "(signal: cut-answer)", self.model, len(result or ""))
+                result = ""
 
             # Structured tool-call response (e.g. function-calling object) — pass through.
             if result is not None and not isinstance(result, str):
@@ -714,7 +736,7 @@ class CleanedLLMWrapper(LLM):
 
             out_of_time = budget is not None and budget.next_timeout_s() is None
             if attempt >= max_retries or out_of_time:
-                self._give_up_on_empty(attempt + 1, out_of_time)
+                self._give_up_on_empty(attempt + 1, out_of_time, cut)
                 break
 
             backoff_seconds = min(
@@ -722,9 +744,9 @@ class CleanedLLMWrapper(LLM):
                 self._EMPTY_RETRY_CAP_SECONDS,
             )
             logger.warning(
-                "[LLM_RETRY] Empty response from %s on attempt %d/%d; "
+                "[LLM_RETRY] %s response from %s on attempt %d/%d; "
                 "retry %d/%d after %.0fms backoff.",
-                self.model,
+                "Cut" if cut else "Empty", self.model,
                 attempt + 1, max_retries + 1,
                 attempt + 1, max_retries,
                 backoff_seconds * 1000,
@@ -733,7 +755,7 @@ class CleanedLLMWrapper(LLM):
             # The backoff may have spent the budget's last usable seconds: ask again
             # right before the next try, so no try ever starts without a timeout.
             if budget is not None and budget.next_timeout_s() is None:
-                self._give_up_on_empty(attempt + 1, out_of_time=True)
+                self._give_up_on_empty(attempt + 1, True, cut)
                 break
             self._monitor.log_empty_retry()
 
@@ -747,6 +769,8 @@ class CleanedLLMWrapper(LLM):
         # persistent whitespace-only response fails loudly instead of being formatted.
         if not result.strip():
             self._monitor.log_response(was_cleaned=False)
+            if cut:
+                raise cut_answer_error(self.model)
             return ""
 
         cleaned = LLMOutputCleaner.clean_output(result)
@@ -827,13 +851,13 @@ class CleanedLLMWrapper(LLM):
             time.sleep(wait_s)
         return budget.next_timeout_s()
 
-    def _give_up_on_empty(self, attempts: int, out_of_time: bool) -> None:
-        """Count and log a call whose every attempt came back empty."""
+    def _give_up_on_empty(self, attempts: int, out_of_time: bool, cut: bool) -> None:
+        """Count and log a call whose every attempt came back empty or cut (`cut`: the last one)."""
         self._monitor.log_empty_failure()
         logger.error(
-            "[LLM_RETRY] Empty response from %s through %d attempt(s)%s; giving up. "
+            "[LLM_RETRY] %s response from %s through %d attempt(s)%s; giving up. "
             "Workflow totals — retries: %d, recoveries: %d, failures: %d.",
-            self.model, attempts,
+            "Cut" if cut else "Empty", self.model, attempts,
             " (no time left in this call's budget)" if out_of_time else "",
             self._monitor.empty_response_retries,
             self._monitor.empty_response_recoveries,
@@ -862,16 +886,17 @@ def get_llm(model_provider: str, model_name: str, api_key: Optional[str] = None,
       provider factory entirely — no provider SDK needs to be installed)
     - Cleans 'Action: tool_name` extra text' → 'Action: tool_name'
     - Cleans 'Action Input: prefix {...}' → 'Action Input: {...}'
-    - Cloud (vertex/gemini): per-try timeouts of 1x/2x/4x LLM_REQUEST_TIMEOUT_S and wrapper-owned retries (provider_retry.py); local: LiteLLM's num_retries=3 and no timeout
+    - Cloud (vertex/gemini/openrouter): per-try timeouts of 1x/2x/4x LLM_REQUEST_TIMEOUT_S and wrapper-owned retries (provider_retry.py); local: LiteLLM's num_retries=3 and no timeout
     - Tracks all responses via self._monitor (per-instance, never shared across workflows)
 
     Args:
         model_provider: "gemini" for Google AI Studio, "vertex" for Vertex AI,
-                        "local" for Ollama. Any other value raises ValueError.
+                        "local" for Ollama, "openrouter" for OpenRouter. Any other value raises ValueError.
         model_name: Bare model name without provider prefix (e.g. "gemini-2.5-flash",
                     "qwen2.5-coder:14b"). The provider prefix is prepended here.
         api_key: API key for Gemini models (optional, falls back to GEMINI_API_KEY
-                 env var). Not used for Vertex AI or local Ollama models.
+                 env var) or OpenRouter (falls back to OPENROUTER_API_KEY).
+                 Not used for Vertex AI or local Ollama models.
         response_format: Optional Pydantic model class for provider-enforced
                  structured output (Task 22). Forwarded to the wrapper ONLY
                  when LiteLLM's capability table says the routed model supports
@@ -883,7 +908,7 @@ def get_llm(model_provider: str, model_name: str, api_key: Optional[str] = None,
         CleanedLLMWrapper instance ready for use with CrewAI agents
 
     Raises:
-        ValueError: If model_provider is not one of: "gemini", "vertex", "local".
+        ValueError: If model_provider is not one of: "gemini", "vertex", "local", "openrouter".
     """
     # Provider→prefix routing and Ollama api_base resolution live in
     # llm_provider_routing.py so the same logic is reused by the learning
@@ -977,6 +1002,21 @@ def get_llm(model_provider: str, model_name: str, api_key: Optional[str] = None,
         llm.additional_params.update(
             resolve_thinking_kwargs(model_provider, routed_model)
         )
+        return llm
+
+    if model_provider == "openrouter":
+        # OpenAI-compatible; LiteLLM builds the body (litellm/llms/openrouter/chat/transformation.py).
+        logger.info(f"🧹 Creating CleanedLLMWrapper for OpenRouter model: {routed_model}")
+        llm = CleanedLLMWrapper(
+            api_key=api_key or os.getenv("OPENROUTER_API_KEY"),
+            model=routed_model,
+            num_retries=0,    # The wrapper retries (W5) — see the vertex branch.
+            is_litellm=True,
+            **schema_kwargs,
+        )
+        llm._provider_retry = ProviderRetryPolicy(settings.LLM_REQUEST_TIMEOUT_S)
+        # OPENROUTER_MODEL_SETTINGS' body and omit from the one shared rule (additional_params: see the vertex branch).
+        llm.additional_params.update(resolve_thinking_kwargs(model_provider, routed_model))
         return llm
 
     # model_provider == "gemini" — Google AI Studio.

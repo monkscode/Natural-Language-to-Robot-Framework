@@ -3,7 +3,7 @@
 `Should Contain    ${v}    Active    ignore_case=True` is a substring test: it passes "Active" on
 "Inactive". Without the flag it fails CSS-uppercased text ("CONTAINED"). The rewrite turns a text
 check on a `Get Text` read into `Should Match Regexp` with a whole-word, any-letter-case pattern
-that holds no backslash.
+in which a space is any space of one line (a `&nbsp;` too) and never a line break.
 
 Every positive case is written in the assembler's REAL file shape (Settings + Variables + Test
 Cases), as in test_robot_code_normalizer_reads.py. Each "left alone" case has a control: the base
@@ -73,21 +73,23 @@ def _new(literal: str, pattern: str, variable: str = "${status}", keyword: str =
 _ACTIVE = "(?i)(?<![0-9a-z_])Active(?![0-9a-z_])"
 _NEW = _new("Active", _ACTIVE)
 
+# A space of the literal, as it stands in the file (Robot halves the backslashes).
+_SPACE = r"[^\\S\\r\\n]+"
 # The brief's five pattern examples, exact.
 _PATTERNS = [
     ("Active", "(?i)(?<![0-9a-z_])Active(?![0-9a-z_])"),
     ("$29.99", "(?i)[$]29[.]99(?![0-9a-z_])"),
-    ("Hello World!", "(?i)(?<![0-9a-z_])Hello World!"),
-    ("Products (6)", "(?i)(?<![0-9a-z_])Products [(]6[)]"),
+    ("Hello World!", f"(?i)(?<![0-9a-z_])Hello{_SPACE}World!"),
+    ("Products (6)", f"(?i)(?<![0-9a-z_])Products{_SPACE}[(]6[)]"),
     ("a|b?", "(?i)(?<![0-9a-z_])a[|]b[?]"),
 ]
 
 
 def _pattern_of(literal: str) -> str:
-    """The pattern cell the rewrite writes for `literal`, read from its output."""
+    """The pattern `re` gets for `literal`: the cell the rewrite writes, unescaped as Robot does it."""
     out = rewrite_text_checks_whole_word(_suite(_READ, f"Should Contain    ${{status}}    {literal}"))
     line = next(ln for ln in out.split("\n") if "Should Match Regexp" in ln)
-    return line.strip().split("    ")[2]
+    return line.strip().split("    ")[2].replace("\\\\", "\\")
 
 
 # ---------------------------------------------------------------------------
@@ -136,16 +138,26 @@ class TestTextCheckRewritten:
         source = _suite(_READ, _CHECK + _FLAG + "    # the account status")
         assert rewrite_text_checks_whole_word(source) == _suite(_READ, _NEW + "    # the account status")
 
-    def test_no_backslash_is_written(self):
+    def test_the_space_class_is_the_only_backslash_written(self):
         source = _suite(_READ, *(f"Should Contain    ${{status}}    {lit}" for lit, _ in _PATTERNS))
         out = rewrite_text_checks_whole_word(source)
         assert out.count("Should Match Regexp") == len(_PATTERNS)
-        assert "\\" not in out
+        assert out.count(_SPACE) == 2
+        assert "\\" not in out.replace(_SPACE, "")
+
+    def test_the_typed_value_rewrite_still_reads_a_file_with_the_space_class(self):
+        """A repaired test comes back with the pattern in it; any other backslash still stops that rewrite."""
+        checked = rewrite_text_checks_whole_word(_suite(
+            "Fill Text    id=q    Two", "${v}=    Get Attribute    id=q    value", "Should Be Equal    ${v}    Two",
+            _READ, "Should Contain    ${status}    Order placed"))
+        assert _SPACE in checked
+        assert "${v}=    Get Property    id=q    value\n" in rewrite_typed_value_reads(checked)
+        other = checked.replace("Close Browser", "Log    a\\x24b\n    Close Browser")
+        assert rewrite_typed_value_reads(other) == other
 
 
 # ---------------------------------------------------------------------------
-# What the written pattern does (the cell IS the regex: it holds no backslash,
-# so Robot passes it to `re` unchanged)
+# What the written pattern does, as `re` gets it
 # ---------------------------------------------------------------------------
 
 _SEMANTICS = [
@@ -159,17 +171,34 @@ _SEMANTICS = [
     ("Products", "Prod", False),
     ("$129.99", "$29.99", False),
     ("Total: $29.99", "$29.99", True),
+    # a space of the page: `&nbsp;`, a thin or narrow one, a tab, several
+    ("2 items", "2 items", True),
+    ("2\u00a0items in your cart", "2 items", True),
+    ("2\u2009items", "2 items", True),
+    ("2\u202fitems", "2 items", True),
+    ("2  items", "2 items", True),
+    ("2\titems", "2 items", True),
+    ("Order \u00a0 PLACED today", "Order placed today", True),
+    ("Total: ₹\u00a01,299", "₹ 1,299", True),
+    # a line break is no space, and no space is none
+    ("Qty 2\nItems per page 10", "2 items", False),
+    ("Qty 2\r\nItems per page 10", "2 items", False),
+    ("Qty 2 \n Items per page 10", "2 items", False),
+    ("2items", "2 items", False),
+    ("Orderplaced", "Order placed", False),
+    ("Order not placed", "Order placed", False),
+    ("12\u00a0items", "2 items", False),
 ]
 
 
 class TestThePatternMatchesWholeWordsInAnyCase:
     @pytest.mark.parametrize(("text", "literal", "matches"), _SEMANTICS,
-                             ids=[f"{lit} in {text}" for text, lit, _ in _SEMANTICS])
+                             ids=[f"{lit} in {text!a}" for text, lit, _ in _SEMANTICS])
     def test_search(self, text, literal, matches):
         assert (re.search(_pattern_of(literal), text) is not None) is matches
 
     def test_every_pattern_compiles_without_a_warning(self):
-        patterns = [p for _, p in _PATTERNS] + [_pattern_of(lit) for _, lit, _ in _SEMANTICS]
+        patterns = [_pattern_of(lit) for lit in [lit for lit, _ in _PATTERNS] + [lit for _, lit, _ in _SEMANTICS]]
         re.purge()  # a cached pattern would not warn again
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -291,7 +320,7 @@ QUERY = ("Go to https://the-internet.herokuapp.com/dropdown, select Option 2 fro
 _FLAGGED_CHECK = "Should Contain    ${selected_option}    Option 2    ignore_case=True"
 _PLAIN_CHECK = "Should Contain    ${selected_option}    Option 2"
 _OTHER_CASE_CHECK = "Should Contain    ${selected_option}    option 2"
-_OPTION_2_NEW = ("Should Match Regexp    ${selected_option}    (?i)(?<![0-9a-z_])Option 2(?![0-9a-z_])    "
+_OPTION_2_NEW = (f"Should Match Regexp    ${{selected_option}}    (?i)(?<![0-9a-z_])Option{_SPACE}2(?![0-9a-z_])    "
                  "msg='${selected_option}' does not contain 'Option 2' (whole words, any letter case)    values=False")
 
 # (the select's locator, the read's locator): one element in two spellings the pass checker reads as one id.

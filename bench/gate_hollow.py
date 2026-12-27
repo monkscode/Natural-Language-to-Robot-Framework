@@ -22,12 +22,12 @@ wrong column, 3555f609-1258-48df-8188-ecf1a07fa12a) is not statically detectable
 
 Referenced by: bench/gate.py.
 Depends on: src/backend/core/pass_quality.py, bench/gate_inputs.py (GateLine, Run,
-Slot, PASSED).
+Slot, PASSED, captured_code; a run whose number is the page's is no pass there already).
 """
 
 from collections import Counter
 
-from bench.gate_inputs import PASSED, GateLine, Run, Slot
+from bench.gate_inputs import PASSED, GateLine, Run, Slot, captured_code
 from src.backend.core.pass_quality import (
     FRAGILE_NUMERIC_ID,
     READ_LOCATOR_IS_THE_ANSWER,
@@ -38,14 +38,6 @@ REGISTERED_HOLLOW = frozenset({("q05", READ_LOCATOR_IS_THE_ANSWER)})
 WRONG_CELL_EXAMPLE = "3555f609-1258-48df-8188-ecf1a07fa12a"
 
 
-def _code(run: Run) -> str | None:
-    path = run.capture / "artifacts" / "test.robot"
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-
-
 def pass_findings(slots: list[Slot]) -> list[tuple[Run, list]]:
     """(run, findings) for every passed current run."""
     out = []
@@ -53,7 +45,7 @@ def pass_findings(slots: list[Slot]) -> list[tuple[Run, list]]:
         if slot.outcome != PASSED:
             continue
         run = slot.current
-        out.append((run, check_pass_quality(_code(run) or "", run.row.get("query") or "")))
+        out.append((run, check_pass_quality(captured_code(run), run.row.get("query") or "")))
     return out
 
 
