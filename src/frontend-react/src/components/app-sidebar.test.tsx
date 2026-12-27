@@ -246,6 +246,60 @@ describe('AppSidebar — the folder quick-access lists on Tests and Activity', (
   })
 })
 
+describe('AppSidebar — on a phone the menu closes after a choice', () => {
+  const DESKTOP = window.innerWidth
+  beforeEach(() => {
+    window.innerWidth = 390
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: true, media: query, onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    }))
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }))
+  })
+  afterEach(() => { window.innerWidth = DESKTOP; vi.unstubAllGlobals(); vi.resetAllMocks() })
+
+  const FOLDER = { group_id: 'g-1', name: 'Checkout', created_by: 'u1', run_count: 2, test_count: 1 }
+
+  /** The provider's own shortcut: the sheet is closed until something opens it. */
+  async function openMenu() {
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true })
+    return screen.findByRole('dialog')
+  }
+  const expectClosed = () => waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+  it.each([
+    ['another page', 'Generate', '/generate'],
+    ['the page already open', 'Activity', '/history'],
+  ])('closes on %s', async (_name, title, path) => {
+    renderSidebar(PLAIN, {}, '/history')
+    const menu = await openMenu()
+
+    fireEvent.click(within(menu).getByText(title))
+
+    await expectClosed()
+    expect(screen.getByTestId('where').textContent).toBe(path)
+  })
+
+  it.each([
+    ['the open page', 'Activity', '/history'],
+    ['another page', 'Tests', '/tests'],
+  ])('stays open while a list is unfolded, and closes on a group of %s', async (_name, title, path) => {
+    const setGroupFilter = vi.fn()
+    renderSidebar(PLAIN, { groups: [FOLDER], setGroupFilter }, '/history')
+    const menu = await openMenu()
+
+    fireEvent.click(within(within(menu).getByText(title).closest('li')!).getByTitle('Show groups'))
+    expect(within(menu).getByText('Checkout')).toBeInTheDocument()
+
+    fireEvent.click(within(menu).getByText('Checkout'))
+
+    await expectClosed()
+    expect(setGroupFilter).toHaveBeenCalledWith('g-1')
+    expect(screen.getByTestId('where').textContent).toBe(path)
+  })
+})
+
 describe('AppSidebar — the logo', () => {
   beforeEach(() => {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({

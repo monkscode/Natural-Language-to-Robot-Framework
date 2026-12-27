@@ -16,7 +16,6 @@ from .workflow_metrics_models import (
     # Main models
     WorkflowMetrics,
     WorkflowMetricsResponse,
-    RecordMetricsRequest,
     AggregateMetricsResponse,
 )
 
@@ -36,6 +35,5 @@ __all__ = [
     # Main models
     'WorkflowMetrics',
     'WorkflowMetricsResponse',
-    'RecordMetricsRequest',
     'AggregateMetricsResponse',
 ]

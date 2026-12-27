@@ -232,8 +232,8 @@ class Settings(BaseSettings):
         default="development",
         description="Deployment environment: 'development' or 'production'",
     )
-    # Per-IP rate limit for the unauthenticated auth endpoints (login, register,
-    # forgot-password) — blunts brute-force / credential stuffing. slowapi syntax.
+    # Per-IP rate limit for the unauthenticated auth endpoints (login, register)
+    # — blunts brute-force / credential stuffing. slowapi syntax.
     AUTH_RATE_LIMIT: str = Field(
         default="10/minute",
         description="Per-IP rate limit on the auth endpoints (slowapi syntax, e.g. '10/minute')",

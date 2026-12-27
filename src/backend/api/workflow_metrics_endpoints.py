@@ -14,9 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from ..auth.jwt_utils import require_user
 from .dashboard_scope import authorize_dashboard_read
 from ..core.models import (
-    WorkflowMetrics,
     WorkflowMetricsResponse,
-    RecordMetricsRequest,
     AggregateMetricsResponse,
 )
 from ..core.workflow_metrics import get_workflow_metrics_collector
@@ -118,34 +116,6 @@ async def get_aggregate_metrics(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get aggregate metrics: {str(e)}")
-
-
-@router.post("/record")
-async def record_workflow_metrics(request: RecordMetricsRequest):
-    """
-    Record metrics for a completed workflow.
-    
-    This endpoint is typically called by the browser-use service after
-    completing a workflow execution.
-    """
-    try:
-        collector = get_workflow_metrics_collector()
-        
-        # Convert request to WorkflowMetrics model
-        # Use model_dump() to get all fields, then add timestamp
-        request_data = request.model_dump()
-        request_data['timestamp'] = datetime.now()
-        
-        metrics = WorkflowMetrics(**request_data)
-        collector.record_workflow(metrics)
-        
-        return {
-            "message": "Workflow metrics recorded successfully",
-            "workflow_id": request.workflow_id
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to record workflow metrics: {str(e)}")
 
 
 @router.get("/summary")

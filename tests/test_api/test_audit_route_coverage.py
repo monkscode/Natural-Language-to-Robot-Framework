@@ -6,22 +6,17 @@ from fastapi import Depends, FastAPI
 from fastapi.routing import APIRoute
 
 from src.backend.auth.jwt_utils import require_user, require_admin
-from src.backend.core import audit_log
 
 _MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 
-# (1) Authentication / session endpoints — public by necessity, out of audit
+# Authentication / session endpoints — public by necessity, out of audit
 # scope per spec §4 (login has no token yet; logout/-all are session events).
-_AUTH_ALLOWLIST = {
+_ALLOWLIST = {
     "/auth/register",
     "/auth/login",
     "/auth/logout",
     "/auth/logout-all",
-    "/auth/forgot-password",
 }
-# (2) Machine endpoints — called service-to-service, attributed 'system'.
-_MACHINE_ALLOWLIST = set(audit_log.MACHINE_SOURCES)
-_ALLOWLIST = _AUTH_ALLOWLIST | _MACHINE_ALLOWLIST
 
 _AUTH_DEPS = {require_user, require_admin}
 
