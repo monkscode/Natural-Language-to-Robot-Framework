@@ -96,22 +96,6 @@ def test_register_invalid_email_returns_422(client_and_emails):
         assert resp.status_code == 422, f"{bad!r} should be rejected"
 
 
-def test_forgot_password_never_reveals_registration(client_and_emails):
-    """Registered and unknown emails must get the identical response."""
-    client, created = client_and_emails
-    email = _unique_email()
-    created.append(email)
-    client.post("/auth/register", json={"email": email, "password": "S3cretpw!"})
-    known = client.post("/auth/forgot-password", json={"email": email})
-    unknown = client.post("/auth/forgot-password", json={"email": _unique_email()})
-    assert known.status_code == unknown.status_code == 200
-    assert known.json() == unknown.json()
-    # Malformed email still 422s (validator shared with register).
-    assert client.post(
-        "/auth/forgot-password", json={"email": "nope"}
-    ).status_code == 422
-
-
 def test_logout_clears_report_cookie(client_and_emails):
     client, _ = client_and_emails
     resp = client.post("/auth/logout")

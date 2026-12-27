@@ -1171,7 +1171,45 @@ describe('HistoryPage — which test and version a result ran', () => {
   })
 })
 
-describe('HistoryPage — the table’s run id column (never truncated, click-to-copy)', () => {
+describe('HistoryPage — the run id line under the description (never truncated, click-to-copy)', () => {
+  it('has no ID column: the id sits in the description’s own cell', async () => {
+    setupList([RUN_A])
+    renderPage()
+    const description = await screen.findByText('search flipkart for shoes')
+
+    expect(screen.queryByRole('columnheader', { name: 'ID' })).toBeNull()
+    expect(screen.getByText('run-A').closest('td')).toBe(description.closest('td'))
+  })
+
+  it.each([
+    ['own runs', [RUN_A], false],
+    ['a team’s runs', [RUN_A, RUN_B], false],
+    ['own runs in select mode', [RUN_A], true],
+    ['a team’s runs in select mode', [RUN_A, RUN_B], true],
+  ])('gives every row as many cells as the header has: %s', async (_name, runs, select) => {
+    setupList(runs)
+    renderPage()
+    const row = (await screen.findByText('search flipkart for shoes')).closest('tr')!
+    if (select) fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+
+    expect(row.cells).toHaveLength(screen.getAllByRole('row')[0].children.length)
+  })
+
+  it('names the group beside the id, whole in its title, and only while no group is picked', async () => {
+    const name = 'Checkout and payment regression for the northern region'
+    setupList([{ ...RUN_A, group_id: 'g-1', group_name: name }])
+    const { unmount } = renderPage()
+
+    const chip = await screen.findByTitle(`In group ${name}`)
+    expect(chip.closest('td')).toBe(screen.getByText('run-A').closest('td'))
+    unmount()
+
+    setupList([{ ...RUN_A, group_id: 'g-1', group_name: name }], { groupFilter: 'g-1' })
+    renderPage()
+    await screen.findByText('run-A')
+    expect(screen.queryByTitle(`In group ${name}`)).toBeNull()
+  })
+
   it('shows each row’s FULL id and copies the CLICKED row’s id, without opening its drawer', async () => {
     const writeText = stubClipboard()
     setupList([RUN_A, RUN_B])

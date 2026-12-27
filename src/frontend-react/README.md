@@ -69,7 +69,7 @@ src/frontend-react/
 │       └── auth/
 │           ├── LoginPage.tsx      shadcn login-03 pattern
 │           ├── SignupPage.tsx     Registration with password strength
-│           └── ForgotPasswordPage.tsx  Email reset + check-email state
+│           └── ForgotPasswordPage.tsx  Sends the visitor to an administrator
 ```
 
 ---

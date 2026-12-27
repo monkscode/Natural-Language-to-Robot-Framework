@@ -2,7 +2,7 @@
 
 bcrypt's cost slows a single login attempt, but without a request cap an
 attacker can still parallelize brute-force / credential-stuffing. slowapi adds a
-per-client-IP cap on /auth/login, /auth/register, and /auth/forgot-password.
+per-client-IP cap on /auth/login and /auth/register.
 
 Storage is in-memory (per process) — correct for the single-container
 deployment. A horizontally scaled deployment should point slowapi at Redis so

@@ -1,5 +1,5 @@
 """
-Authentication endpoints: register, login, me, logout, Google OAuth, forgot (stub).
+Authentication endpoints: register, login, me, logout, Google OAuth.
 
 Mints HS256 JWTs the SPA stores and sends as a Bearer token. Google SSO uses a
 server-side flow with an httpOnly state cookie for CSRF; on success the backend
@@ -89,15 +89,6 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
-
-
-class ForgotPasswordRequest(BaseModel):
-    email: str
-
-    @field_validator("email")
-    @classmethod
-    def _email_ok(cls, v: str) -> str:
-        return _normalize_email(v)
 
 
 # --------------------------------------------------------------------------
@@ -330,18 +321,6 @@ async def logout_all(response: Response, user: dict = Depends(get_current_user))
     _repo.bump_token_version(user["user_id"])
     response.delete_cookie(REPORT_TOKEN_COOKIE, path="/reports")
     return {"status": "ok"}
-
-
-@auth_router.post("/forgot-password")
-@auth_rate_limit()
-async def forgot_password(request: Request, req: ForgotPasswordRequest):
-    """Stub (no email service yet). Always returns the same message so it never
-    reveals whether an email is registered."""
-    # The address is deliberately NOT logged: even validated, it is the one
-    # user-controlled value flowing straight to a log sink here (Sonar S5145),
-    # and a stub that sends no email has no operational need for it.
-    logger.info("[AUTH] Password reset requested (stub — no email sent)")
-    return {"status": "ok", "message": "If that email exists, a reset link has been sent."}
 
 
 # --------------------------------------------------------------------------

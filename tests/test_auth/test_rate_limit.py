@@ -2,7 +2,7 @@
 
 Covers the client-IP key function (proxy-header precedence), the limiter
 mechanism (429 after threshold, per-IP isolation), and that the real
-/auth/forgot-password endpoint (a no-DB stub) is actually limited.
+/auth/login endpoint is actually limited.
 """
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -62,20 +62,24 @@ def test_rate_limit_blocks_after_threshold():
     assert c.get("/ping", headers={"X-Real-IP": "203.0.113.8"}).status_code == 200
 
 
-def test_forgot_password_endpoint_is_rate_limited(monkeypatch):
-    # The forgot-password endpoint is a no-DB stub, so we can exercise the REAL
-    # decorated route without Postgres. TestClient without `with` does not run
-    # startup events, so no DB / posture check fires.
-    from src.backend.auth import rate_limit
+def test_login_endpoint_is_rate_limited(monkeypatch):
+    # The credential check is the login route's only DB read before its 401, so
+    # with that answered here the REAL decorated route runs without Postgres.
+    # TestClient without `with` does not run startup events, so no DB / posture
+    # check fires; the audit floor's row is not this test's subject.
+    from src.backend.auth import endpoints, rate_limit
+    from src.backend.core import audit_log
     from src.backend.core.config import settings
     from src.backend.main import app
 
+    monkeypatch.setattr(endpoints._repo, "verify_credentials", lambda email, password: None)
+    monkeypatch.setattr(audit_log, "write_audit_log", lambda **kw: None)
     monkeypatch.setattr(settings, "AUTH_RATE_LIMIT", "3/minute")
     rate_limit.limiter.enabled = True  # the global test fixture disables it
 
     c = TestClient(app)
     h = {"X-Real-IP": "198.51.100.42"}  # unique IP, no cross-test collision
-    body = {"email": "ratelimit@example.com"}
+    body = {"email": "ratelimit@example.com", "password": "wrong-password"}
     for _ in range(3):
-        assert c.post("/auth/forgot-password", json=body, headers=h).status_code == 200
-    assert c.post("/auth/forgot-password", json=body, headers=h).status_code == 429
+        assert c.post("/auth/login", json=body, headers=h).status_code == 401
+    assert c.post("/auth/login", json=body, headers=h).status_code == 429

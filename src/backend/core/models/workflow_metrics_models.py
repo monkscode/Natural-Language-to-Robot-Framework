@@ -382,11 +382,6 @@ class WorkflowMetricsResponse(WorkflowMetricsBase):
         )
 
 
-class RecordMetricsRequest(WorkflowMetricsBase):
-    """API request model for recording workflow metrics."""
-    # All fields inherited from WorkflowMetricsBase with defaults
-
-
 class AggregateMetricsResponse(BaseModel):
     """Response model for aggregated metrics."""
     total_workflows: int
@@ -423,6 +418,5 @@ __all__ = [
     # Main models
     'WorkflowMetrics',
     'WorkflowMetricsResponse',
-    'RecordMetricsRequest',
     'AggregateMetricsResponse',
 ]

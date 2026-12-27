@@ -11,8 +11,7 @@ This module owns:
 - record_request:     the async floor logic the middleware awaits.
 
 Audit identity comes from the verified token ONLY, never client input.
-'unknown' = an unidentified human (auth disabled / token-less local dev);
-'system'  = a machine actor (service-to-service call, e.g. browser-service).
+'unknown' = an unidentified human (auth disabled / token-less local dev).
 
 Referenced by: main.py (request_id_middleware floor + startup init).
 Depends on: auth/db.py (shared pool), auth/jwt_utils.py (decode_token).
@@ -39,20 +38,11 @@ _LOG_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f]")
 def _safe_for_log(value: str) -> str:
     return _LOG_UNSAFE_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", value)
 
-# Known service-to-service (machine) endpoints that arrive without a user token.
-# Single source of truth shared with the route-coverage CI test's machine
-# allow-list. A token-less request to one of these is attributed to 'system'
-# with the source recorded here (see record_request).
-MACHINE_SOURCES: dict[str, str] = {
-    "/api/workflow-metrics/record": "browser-service",
-}
-
 
 def resolve_actor_email(user: dict | None) -> str:
     """Audit identity from the verified token only, never client input.
-    'unknown' = an unidentified human (auth disabled / token-less local dev),
-    deliberately not a machine actor like 'system'. This is the ONLY place the
-    'unknown' fallback rule lives."""
+    'unknown' = an unidentified human (auth disabled / token-less local dev).
+    This is the ONLY place the 'unknown' fallback rule lives."""
     return (user or {}).get("email") or "unknown"
 
 
@@ -136,41 +126,29 @@ def write_audit_log(
 
 async def record_request(request, response, request_id: str | None) -> None:
     """Audit floor: for a mutating request, write ONE audit_log row attributing
-    it to the verified token's email (or 'unknown'/'system'). Offloads the
+    it to the verified token's email (or 'unknown'). Offloads the
     blocking INSERT to a worker thread so it never blocks the event loop. Fails
     open: any error is logged at error level and never raises, so the floor can
     never break a user action. Never reads the request body."""
     if request.method not in MUTATING_METHODS:
         return
     try:
-        path = request.url.path
         user = actor_from_bearer(request.headers.get("Authorization"))
-        if user is None and path in MACHINE_SOURCES:
-            # Service-to-service call with no user token (e.g. browser-service).
-            actor_email = "system"
-            actor_user_id = None
-            org_id = None
-            source = MACHINE_SOURCES[path]
-        else:
-            # resolve_actor_email owns the 'unknown' fallback.
-            actor_email = resolve_actor_email(user)
-            actor_user_id = (user or {}).get("user_id")
-            org_id = (user or {}).get("org_id")
-            source = "backend"
 
         detail = getattr(request.state, "audit_detail", None)
         detail_json = json.dumps(detail) if detail is not None else None
 
         await asyncio.to_thread(
             write_audit_log,
-            actor_email=actor_email,
-            actor_user_id=actor_user_id,
-            org_id=org_id,
+            # resolve_actor_email owns the 'unknown' fallback.
+            actor_email=resolve_actor_email(user),
+            actor_user_id=(user or {}).get("user_id"),
+            org_id=(user or {}).get("org_id"),
             method=request.method,
-            path=path,
+            path=request.url.path,
             status_code=response.status_code,
             request_id=request_id,
-            source=source,
+            source="backend",
             detail=detail_json,
         )
     except Exception:  # noqa: BLE001 — the floor must never break a user action

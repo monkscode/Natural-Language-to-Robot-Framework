@@ -15,6 +15,7 @@ import {
   SidebarMenuSubButton,
   SidebarMenuSubItem,
   SidebarRail,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import {
   DropdownMenu,
@@ -223,6 +224,7 @@ function GroupsNavItem({ item, countField, pathname }: {
   const {
     groups, error: groupsError, loaded: groupsLoaded, groupFilter, setGroupFilter,
   } = useRunGroups()
+  const { setOpenMobile } = useSidebar()
   const [open, setOpen] = useState(false)
 
   // Reveal the active group the way a file tree opens to the selected file:
@@ -241,6 +243,7 @@ function GroupsNavItem({ item, countField, pathname }: {
     // Already on the page? Only the filter changes — no navigation, so the
     // page keeps its scroll position and open drawer.
     if (pathname !== item.url) navigate(item.url)
+    else setOpenMobile(false)
   }
 
   return (
@@ -360,9 +363,14 @@ function NavGroup({ label, items, flags, pathname }: {
 
 /* ── Main sidebar component ── */
 export function AppSidebar() {
-  const { pathname } = useLocation()
+  const { pathname, key } = useLocation()
+  const { setOpenMobile } = useSidebar()
   const { isAdmin, isOrgAdmin, canViewLearning } = useAuth()
   const flags: GateFlags = { isAdmin, isOrgAdmin, canViewLearning }
+
+  // On a phone the menu lies over the page. `key` is new on every navigation,
+  // also on one to the page already open.
+  useEffect(() => { setOpenMobile(false) }, [key, setOpenMobile])
 
   return (
     <Sidebar collapsible="icon">

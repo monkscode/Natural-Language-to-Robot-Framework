@@ -1,6 +1,6 @@
 """Admin utility: reset a user's password directly in the database.
 
-No SMTP/email flow is wired up (the /auth/forgot-password endpoint is a stub).
+No SMTP/email flow is wired up (the sign-in page says to ask an administrator).
 When a user asks for a reset, run this to set a new password — it is bcrypt-hashed
 with the exact same function the app uses at registration, so the user can log in
 immediately. Works for password accounts and for Google-SSO-only accounts (it just

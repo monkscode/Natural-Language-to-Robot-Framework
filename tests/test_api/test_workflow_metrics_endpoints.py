@@ -41,9 +41,14 @@ class TestWorkflowMetricsEndpoints:
             with TestClient(app) as client:
                 yield client, mock_collector
 
-    def test_record_metric(self, metrics_client):
-        """POST /record accepts metrics data."""
+    def test_nobody_can_write_a_metric_over_http(self, metrics_client):
+        """Without a sign-in POST /record finds no route, and no row is written.
+
+        It once took made-up costs from anybody who reached the page. NLRF
+        writes its own metrics in services/workflow_service.py.
+        """
         client, mock_collector = metrics_client
+        client.app.dependency_overrides.clear()  # no sign-in
         resp = client.post("/api/workflow-metrics/record", json={
             "workflow_id": "wf-001",
             "url": "https://example.com",
@@ -51,8 +56,8 @@ class TestWorkflowMetricsEndpoints:
             "total_cost": 0.0,
             "execution_time": 1.5
         })
-        assert resp.status_code == 200
-        assert mock_collector.record_workflow.called
+        assert resp.status_code in (404, 405)
+        mock_collector.record_workflow.assert_not_called()
 
     def test_get_workflow_metrics(self, metrics_client):
         """GET / returns list of metrics."""
