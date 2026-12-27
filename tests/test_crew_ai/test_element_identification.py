@@ -872,7 +872,7 @@ class TestBuildElements:
         "first product name in the search results",  # a plural after the head words
         "first rows in the table", "the last results on the page", "third links in the menu", "the tenth cards",
         "2nd items in the cart", "3 items in the cart",  # one of many, or a text that starts with a number
-        "Edit icon in the row for customer 55516",
+        "Edit icon in the row for customer 1000000001",
         "order status", "delivery address", "text of the analysis", "search button", "the list of products",
         "'Settings' link",
         "Terms and Conditions heading", "News and updates link",  # "and" stands inside a name

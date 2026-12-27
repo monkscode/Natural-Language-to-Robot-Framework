@@ -450,6 +450,16 @@ approve others, and can make more admins,
 under **Access** in the sidebar; there is no email notification, so check that page after
 a teammate signs up.
 
+**A forgotten password.** The app sends no email, so the sign-in page tells people to ask an administrator. Set a new
+password for them on the host:
+
+```bash
+docker exec -it nlrf-fastapi python -m tools.reset_user_password person@company.com
+```
+
+It asks for the new password twice and signs that account out everywhere. Tell the person the password yourself. (On Git
+Bash for Windows, prefix the command with `winpty`.)
+
 ### JWT_SECRET_KEY
 
 Secret used to sign access tokens.
