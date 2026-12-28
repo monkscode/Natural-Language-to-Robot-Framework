@@ -494,6 +494,7 @@ def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset:
     own_keywords = {_squash(line.text) for line in lines if line.section.startswith("keyword")}
     lost = [step for step in dropped_steps(before, steps) if _kind(_step_keyword(step)) != "get_text"]
     lost_tabs = [step["line"] for step in lost_tab_lines(before, steps)]
+    scripts = list(lost)  # each lost tab line and each lost step allows one added line
     may_act = (not steps or bool(lost)
                or sum(line.text[:1].isspace() and _takes_an_action(line.call) for line in lines) <= sum(_acts(_step_keyword(step)) for step in steps))
 
@@ -507,7 +508,10 @@ def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset:
                 section == "settings" and re.fullmatch(r"library {4}(string|collections|datetime)", text.lower()) is not None)
         inside = [lines[block].call.keyword for block in blocks if block not in old]
         if keyword == "switch page":  # before the names: going there, back and there again sets `${tab_1}` twice
-            return section == "testcases" and text.strip() in lost_tabs and not inside
+            if section != "testcases" or inside or text.strip() not in lost_tabs:
+                return False
+            lost_tabs.remove(text.strip())
+            return True
         if section != "testcases" or sets & old_names or _squash(keyword) in own_keywords:
             return False
         if keyword in ("else", "else if", "end"):
@@ -515,7 +519,11 @@ def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset:
         if keyword in _LOOP_ENDS:
             return "for" in inside
         if keyword == "evaluate javascript":  # the prompt's way to pick or to type where no keyword can
-            return any(_holds(call, locator, {}) for step in lost for locator in (step["locator"], f"id={step.get('select_id')}"))
+            meant = next((step for step in scripts if any(
+                _holds(call, locator, {}) for locator in (step["locator"], f"id={step.get('select_id')}"))), None)
+            if meant:
+                scripts.remove(meant)
+            return meant is not None
         if _acts(keyword):
             return may_act and "for" not in inside
         return (keyword in _HARMLESS or keyword.startswith(("get ", "convert to ")) or _SHOULD.search(keyword) is not None

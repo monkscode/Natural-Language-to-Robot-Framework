@@ -644,6 +644,7 @@ def test_a_script_is_taken_only_for_the_step_that_was_left_out():
     script = "Evaluate JavaScript    id=zone    (el) => el.tomselect.setValue('1')"
     plan = [*_WANTS, _step("Select Options By", "label=Red", "id=zone-ts", select_id="zone")]
     assert _repaired(script, plan=plan)
+    assert not _repaired(script, script, plan=plan)  # one step, one script
     assert not _repaired(script, plan=_WANTS)
     assert not _repaired(script, plan=plan, before=[*_ACTIVE, "Select Options By    id=zone    label    Red"])
 

@@ -79,6 +79,12 @@ def test_the_last_line_of_a_file_and_windows_line_ends():
     assert check_unread_texts(crlf, ["id=flash"]) == (_HEAD + _WAIT + _READ + _CHECK).replace("\n", "\r\n")[:-2]
 
 
+def test_a_timeout_in_any_test_of_the_file_leaves_it_alone():
+    code = _HEAD + _READ + _AFTER + "Second\n    [Timeout]    500ms\n    New Page    https://example.com\n" + _READ
+    assert check_unread_texts(code, ["id=flash"]) == code
+    assert check_unread_texts(code.replace("    [Timeout]    500ms\n", ""), ["id=flash"]).count(_WAIT) == 2
+
+
 @pytest.mark.parametrize("said", ["Check the success message", "Verify the thank you message after sending the form",
                                   "Get the message and make sure it is shown"])
 def test_a_check_that_names_no_words(said):

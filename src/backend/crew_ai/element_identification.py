@@ -984,7 +984,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`.
 
     `dialog` is the answer the test gives to the browser's own dialogs from the plan's dialog step on. The element right
-    before that step carries it too: a plan may name the answer after the click that opens the dialog.
+    before that step carries it too: a plan may name the answer after the click that opens the dialog. A `Wait For Alert`
+    right after a click answers that click's own alert, whatever `Handle Future Dialogs` said; that one holds again after it.
 
     Returns (elements, step_element_ids) where step_element_ids maps a step's
     index in `steps` to the element id it resolved to. Locator-needing steps
@@ -1024,6 +1025,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     following = _Following()
     told_loop_end = -1
     dialog: dict[str, str] | None = None
+    lasting = False  # `dialog` came from a step that answers every later dialog
 
     def is_final(element: dict[str, Any]) -> bool:
         """False when a later step gives the element another action: browser-service performs that one at its first turn."""
@@ -1051,7 +1053,13 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
             continue
 
         if keyword in _DIALOG_KEYWORDS and (answer := _dialog_answer(step)):
-            dialog = answer
+            one_alert = keyword == "wait for alert"
+            if (one_alert and following.last is not None
+                    and _normalize_keyword(dict_steps[index - 1].get("keyword")).startswith("click")):
+                following.last["dialog"] = answer
+                if lasting:
+                    continue
+            dialog, lasting = answer, lasting or not one_alert
             if following.last is not None:
                 following.last.setdefault("dialog", dialog)
             continue

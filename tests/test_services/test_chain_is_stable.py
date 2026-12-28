@@ -47,6 +47,8 @@ _BODIES = {
         "    ${v}=    Get Attribute    id=q    value\n    Should Be Equal    ${v}    Two\n",
     "several answers to dialogs": _READ + "".join(f"    Handle Future Dialogs    action={a}\n    Click    id=a\n"
                                                   for a in ("accept", "dismiss")),
+    "one click with an answer of its own": _READ + "    Handle Future Dialogs    action=accept\n    Click    id=a\n"
+        "    Wait For Alert    action=dismiss\n    Click    id=b\n",
 }
 
 

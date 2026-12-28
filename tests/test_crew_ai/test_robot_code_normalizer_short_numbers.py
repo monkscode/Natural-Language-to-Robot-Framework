@@ -69,6 +69,28 @@ def test_it_is_refused_when_the_limit_is_too_near(text, limit, clear):
             _read(text, f"Should Be True    ${{price_numeric}} > {limit}")
 
 
+def test_a_plus_sign_of_another_word_is_none():
+    assert _read("12k C++ repos", "Should Be True    ${price_numeric} < 20000") == 12000
+
+
+@pytest.mark.parametrize("text", ["10k+", "10k+ downloads (10k+)", "10k (10k+)", "10k+10k+", "10 thousand+", "0.01M +"])
+@pytest.mark.parametrize("check, proved", [
+    ("> 5001", True), ("> 9999", True), (">= 10000", True), ("> 10000", False), (">= 10001", False),
+    ("< 20000", False), ("<= 99999999", False), ("< 5000", False)])
+def test_an_open_ended_number_is_read_only_where_its_lower_bound_is_enough(text, check, proved):
+    """"10k+" may be 25,000: "fewer than 20000" passed on it."""
+    if proved:
+        assert _read(text, f"Should Be True    ${{price_numeric}} {check}") == 10000
+    else:
+        with pytest.raises(KeyError, match="not one clear number"):
+            _read(text, f"Should Be True    ${{price_numeric}} {check}")
+
+
+@pytest.mark.parametrize("text, number", [("+10k", 10000), ("10,000+", 10000)])
+def test_a_plus_in_front_or_behind_a_written_out_number_changes_nothing(text, number):
+    assert _read(text, "Should Be True    ${price_numeric} < 20000") == number
+
+
 @pytest.mark.parametrize("text", [
     "12 k", "40 M", "1,200k", "12.345k", ".5k", "-12k", "12k of 15k", "12k (12,034)", "5 items 12k", "3 billion", "2bn", "12k - 15k", "1 200k"])
 def test_what_is_not_plain_is_never_guessed(text):

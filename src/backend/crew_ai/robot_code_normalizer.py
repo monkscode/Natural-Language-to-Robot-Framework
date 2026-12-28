@@ -2987,7 +2987,7 @@ _NO_SHORT_NUMBER = (f"(?![^0-9A-Za-z]?(?:[kKM](?![{_LETTERS}])|(?i:thousand|tsd|
 # The whole text holds one shortened number, once or several times the same: `Star12k\n(12k)`, `3,4 Mio. Aufrufe`.
 _SHORT_NUMBER = ("^[^0-9−-]*(?<![.,])(?P<n>[0-9]{1,3}(?:[.,][0-9]{1,2})?)(?P<s>[kKM]|[^0-9A-Za-z]?(?i:thousand|tsd|million|mio)[.]?)"
                  f"(?![{_LETTERS}])(?:[^0-9−-]+(?P=n)(?P=s)(?![{_LETTERS}]))*[^0-9−-]*(?!(?s:.))")
-_LIMIT_CHECK_RE = re.compile(r"\$\{?(\w+)\}?\s*(?:<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
+_LIMIT_CHECK_RE = re.compile(r"\$\{?(\w+)\}?\s*(<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
 
 
 def _short_number_rewrites(suite: _Suite) -> dict[int, str]:
@@ -3004,9 +3004,11 @@ def _short_number_rewrites(suite: _Suite) -> dict[int, str]:
             limit = _LIMIT_CHECK_RE.fullmatch(checks[0].args[0].strip()) if len(others) == len(checks) == 1 and checks[0].args else None
             read = f"${text}"
             if limit and _canon_variable(limit[1]) == number:
-                # Rounded or cut, the page's number is less than one step of its last digit away.
-                read = (f"re.sub('{_SHORT_NUMBER}', lambda m: (lambda n, s: str(round(n * s)) if abs(n * s - {limit[2]}) >= "
-                        "s / 10 ** len(m['n'].replace(',', '.').partition('.')[2]) else m[0])(float(m['n'].replace(',', '.')), "
+                # Rounded or cut, the page's number is less than one step of its last digit away. `10k+` may be any larger one.
+                proved = f"round(n * s) {limit[2]} {limit[3]}" if limit[2].startswith(">") else "False"
+                read = (f"re.sub('{_SHORT_NUMBER}', lambda m: (lambda n, s: str(round(n * s)) if ({proved} if any(m['n'] + m['s'] + p in m[0] for p in ('+', ' +')) "
+                        f"else abs(n * s - {limit[3]}) >= s / 10 ** len(m['n'].replace(',', '.').partition('.')[2])) "
+                        "else m[0])(float(m['n'].replace(',', '.')), "
                         f"1000000 if 'm' in m['s'].lower() else 1000), {read})")
             parts = list(step.parts)
             parts[step.arg_idx[0]] = step.args[0].replace("[^0-9]*', ", f"{_NO_SHORT_NUMBER}[^0-9]*', ").replace(f"${text})", f"{read})", 1)
@@ -3020,7 +3022,8 @@ def read_short_numbers(robot_code: str) -> str:
     The line read "12k" as 12: `Should Be True    ${n} < 5000` passed on a page that shows twelve thousand. Now it stops
     there with its own error ("not one clear number: 12k"), and reads the number only when its one use in the test is
     `<`, `<=`, `>` or `>=` with a number it is clearly on one side of: 12k is somewhere around 12,000, so it is more than
-    5000 and is refused for more than 12,000, for `==`, `!=`, and for another value read from the page.
+    5000 and is refused for more than 12,000, for `==`, `!=`, and for another value read from the page. `10k+` is 10,000 or
+    any number above it: read for `>` and `>=` where 10,000 is enough, refused for `<` and `<=`.
     Not shortened numbers: a unit (`5 km`, `3 kB`, `12MB`, `4 m`). Refused as unclear: a letter with a space before it
     (`12 k`, `40 M`), `1,200k`, two different numbers, billions.
     Left alone: a number line that is not the prompt's, letter for letter. Idempotent.
@@ -3116,15 +3119,27 @@ def _count_condition(step: _Step, name: str, is_list: bool) -> str | None:
     return f"value {operator} {other}" if _SCALAR_CELL_RE.fullmatch(other) else None
 
 
+def _changes_nothing(function: ast.expr) -> bool:
+    """An allowlist: `len(…)`, `int(…)`, `re.search(…)`, and a method every text has (`.strip()`, `.replace()`)."""
+    if isinstance(function, ast.Attribute):
+        return function.attr == "group" or hasattr(str, function.attr) or (isinstance(function.value, ast.Name) and function.value.id == "re")
+    return isinstance(function, ast.Name) and function.id in {
+        "len", "int", "float", "str", "bool", "abs", "round", "min", "max", "sum", "any", "all", "sorted", "set", "list"}
+
+
 def _is_about_value(condition: str) -> tuple[bool, bool]:
     """(a Python condition on `value`?, is the first moment it holds good enough?). It is for "at least so many are there":
     more elements cannot undo it. Every other one (`== 0`, `== 2`, `< 5`, one more than before) also holds for a moment on
-    a page that is still empty or still filling. `== 1` counts as the first kind: a message that goes away again."""
+    a page that is still empty or still filling. `== 1` counts as the first kind: a message that goes away again.
+    A condition that calls anything but a plain function or a text's method is none: the wait asks it many times, and
+    `$expected.pop()` would empty the list before the test's own check reads it."""
     try:
         tree = ast.parse(_VARIABLE_USE_RE.sub("other", condition).strip(), mode="eval").body
     except (SyntaxError, ValueError):
         return False, False
     if not any(isinstance(node, ast.Name) and node.id == "value" for node in ast.walk(tree)):
+        return False, False
+    if not all(_changes_nothing(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)):
         return False, False
     match = _PLAIN_COMPARISON_RE.fullmatch(condition)
     operator, number = (match[1], int(match[2])) if match else ("", 0)
@@ -3210,11 +3225,26 @@ def _rows_wait_cells(suite: _Suite, test: _Test, i: int, resolved: list[list[str
     return (_IGNORE_ERROR, _WAIT_KEYWORD, _WAIT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD, lacking, "==", "0")
 
 
+# The spaces _whole_word_pattern writes, in front of a character that is none: the run of spaces can end in one place only.
+_OWN_SPACE_RE = re.compile(re.escape(_ANY_SPACE.replace("\\\\", "\\")) + r"(?=[^\s\\\[\](){}.*+?|^$]|\[[^\\^\s]\])")
+
+
+def _is_quick_pattern(pattern: str) -> bool:
+    """True for a pattern that cannot run long by its form: single characters, escapes and classes with at most one
+    `*`, `+` or `?`, no group, no `|`, no `{…}`; beside them only what _whole_word_pattern writes."""
+    pattern = _OWN_SPACE_RE.sub(" ", pattern)
+    for ours in ("(?i)", f"(?<!{_WORD_CLASS})", f"(?!{_WORD_CLASS})"):
+        pattern = pattern.replace(ours, " ")
+    bare = re.sub(r"\\\D|\[\^?(?:\\.|[^\\\]])++\]", "x", pattern)
+    return not re.search(r"[()|{}\[\\]", bare) and len(re.findall(r"[*+?]", bare)) <= 1
+
+
 def _holds_for(operator: str, expected: str, value: str) -> bool:
-    """Would the test's own text check accept the plan's value?"""
+    """Would the test's own text check accept the plan's value? False too for a pattern that may run for ever here."""
     if operator == "matches":
+        pattern = expected.replace("\\\\", "\\")
         try:
-            return re.search(expected.replace("\\\\", "\\"), value) is not None
+            return _is_quick_pattern(pattern) and re.search(pattern, value) is not None
         except re.error:
             return False
     return value in expected if operator == "==" else expected.casefold() in value.casefold()
@@ -3409,13 +3439,50 @@ _SAME_PAGE = re.compile(
     r"|(?:continue|exit) for loop(?: if)?|break|continue")
 
 
+def _waits_for_alert(step: _Step) -> bool:
+    """A `Wait For Alert`, also as a promise."""
+    return step.keyword == "wait for alert" or (
+        step.keyword == "promise to" and bool(step.args) and _canon_keyword(step.args[0]) == "wait for alert")
+
+
+def _own_answer_rewrites(suite: _Suite, steps: list[_Step], paths: list[tuple[int, ...]], at: int) -> dict[int, str | None] | None:
+    """The `Handle Future Dialogs` line at `at` goes below the clicks that have a `Wait For Alert` of their own, which
+    becomes a promise: with that line above them it answers first. None when another step in between may open a dialog."""
+    rewrites: dict[int, str | None] = {}
+    i, last = at + 1, None
+    while i < len(steps) and not paths[i] and not steps[i].continued:
+        step, after = steps[i], steps[i + 1:i + 3]
+        if (step.keyword in _DIALOG_CLICKS and not step.assigns and after and after[0].keyword == "wait for alert"
+                and not after[0].continued):
+            wait = after[0]
+            rewrites[step.line_no] = (
+                step.parts[1] + "    ".join([f"{_DIALOG_PROMISE}=", "Promise To", "Wait For Alert", *wait.args])
+                + f"{step.eol}\n{suite.lines[step.line_no]}")
+            rewrites[wait.line_no] = "".join(wait.parts[:wait.keyword_idx]) + f"Wait For    {_DIALOG_PROMISE}{wait.eol}"
+            i, last = i + 2, wait
+        elif (_waits_for_alert(step) and len(after) == 2 and after[0].keyword in _DIALOG_CLICKS
+                and after[1].keyword == "wait for" and not any(s.continued for s in after)):
+            i, last = i + 3, after[1]
+        elif _READS_OR_TYPES.fullmatch(step.keyword):
+            i += 1
+        else:
+            break
+    if last is None or any(_waits_for_alert(step) for step in steps[i:]):
+        return None
+    line = rewrites.get(last.line_no, suite.lines[last.line_no]).removesuffix("\r")
+    rewrites[last.line_no] = f"{line}{steps[at].eol}\n{suite.lines[steps[at].line_no].removesuffix(chr(13))}{last.eol}"
+    rewrites[steps[at].line_no] = None
+    return rewrites
+
+
 def _dialog_rewrites(suite: _Suite, test: _Test) -> dict[int, str | None] | None:
     """What becomes of the test's dialog lines: line number -> its new text, None to drop it. {} for one line (also in a
     loop, where a promise would fail each turn that asks nothing), None when they are more and this rule cannot say it
     in another way."""
     steps, paths = test.steps, _block_paths(test.steps)
     handlers = [i for i, step in enumerate(steps) if step.keyword == _HANDLE_DIALOGS]
-    if len(handlers) < 2:
+    own_answers = len(handlers) == 1 and any(_waits_for_alert(step) for step in steps[handlers[0]:])
+    if len(handlers) < 2 and not own_answers:
         return {}
     read = {step.line_no for step in steps}
     if (paths is None or _is_templated(test) or any(step.continued or step.assigns or step.prefix not in _BROWSER_PREFIXES
@@ -3423,6 +3490,8 @@ def _dialog_rewrites(suite: _Suite, test: _Test) -> dict[int, str | None] | None
             or any(n not in read and not suite.lines[n].lstrip().startswith("...") for n in test.line_nos)):
         return None
     first = handlers[0]
+    if own_answers:
+        return None if paths[first] else _own_answer_rewrites(suite, steps, paths, first)
 
     def next_in_block(i: int) -> _Step | None:
         return steps[i + 1] if i + 1 < len(steps) and paths[i + 1] == paths[i] else None
@@ -3460,6 +3529,8 @@ def rewrite_dialog_lines(robot_code: str) -> str:
         Wait For    ${nlrf_dialog}
 
     which answers one dialog and then lets go. It fails when the click opens none, as the request expects one.
+    One line, and a click with a `Wait For Alert` of its own below it: the line would answer first. That click gets the
+    same three lines, with its own answer, and the `Handle Future Dialogs` line goes below them, for the later clicks.
     Left alone, with one INFO line (`signal: dialog-lines-left`): anything between the lines that may open another page,
     and for different answers a line without its click right below it or a second click with no line of its own (the
     earlier answer would have held for it). Also templated tests, user keywords, and files that catch errors, define one of
@@ -3472,7 +3543,7 @@ def rewrite_dialog_lines(robot_code: str) -> str:
         return robot_code
     found = [_dialog_rewrites(suite, test) for test in suite.tests]
     if None in found:
-        logger.info("Dialog lines: left a test with several of them unchanged: its next dialog ends the run "
+        logger.info("Dialog lines: left a test with several of them unchanged: its next dialog may end the run "
                     "(signal: dialog-lines-left)")
     rewrites = {n: text for each in found if each for n, text in each.items()}
     # A dropped line is marked, then taken out with its line end.
@@ -3578,10 +3649,10 @@ def _change_wait_file_problem(suite: _Suite) -> str | None:
 
 
 def _sets_a_robot_timeout(suite: _Suite) -> bool:
-    """True when the one test holds a `[Timeout]` setting or the Settings section holds a `Test
+    """True when a test holds a `[Timeout]` setting or the Settings section holds a `Test
     Timeout` / `Task Timeout` line (case, spaces and underscores ignored, the way Robot compares)."""
     if any(
-        step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[timeout]" for step in suite.tests[0].steps
+        step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[timeout]" for test in suite.tests for step in test.steps
     ):
         return True
     return any(

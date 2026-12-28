@@ -51,6 +51,28 @@ def test_different_answers_become_one_promise_each():
         _promised("action=accept") + _READ + _promised("action=dismiss") + _READ + _promised("accept    prompt_input=Ann Lee"))
 
 
+_ALERT = "    Wait For Alert    action=dismiss\n"
+
+
+def test_a_click_with_an_answer_of_its_own_gets_it_and_the_line_holds_for_the_later_ones():
+    """As written, the page got OK, and the wait stood there until it failed (Browser 19.14.2, a local page)."""
+    own = _promised("action=dismiss")
+    assert _changed(_ACCEPT + _CLICK + _ALERT + _READ + _CLICK) == own + _ACCEPT + _READ + _CLICK
+    assert _changed(_ACCEPT + _READ + _CLICK + _ALERT + _READ + _CLICK + _ALERT) == _READ + own + _READ + own + _ACCEPT
+    text = _ALERT.replace("    Wait", "    ${said}=    Wait", 1)
+    assert _changed(_ACCEPT + _CLICK + text) == own.replace("    Wait For    $", "    ${said}=    Wait For    $") + _ACCEPT
+
+
+def test_a_promise_the_writer_made_is_kept_and_stands_above_the_line():
+    promise = "    ${p}=    Promise To    Wait For Alert    action=dismiss\n" + _CLICK + "    Wait For    ${p}\n"
+    assert _changed(_ACCEPT + promise + _READ + _CLICK) == promise + _ACCEPT + _READ + _CLICK
+
+
+def test_an_own_answer_with_crlf_on_the_last_line():
+    crlf = (_HEAD + _ACCEPT + _CLICK + _ALERT).replace("\n", "\r\n")
+    assert rewrite_dialog_lines(crlf[:-2]) == (_HEAD + _promised("action=dismiss") + _ACCEPT).replace("\n", "\r\n")[:-2]
+
+
 @pytest.mark.parametrize("body", [
     _ACCEPT + _CLICK + _READ + _CLICK,  # one line holds for every later dialog
     _ACCEPT + "    FOR    ${i}    IN RANGE    3\n        Click    ${a}\n    END\n",
@@ -73,6 +95,10 @@ def test_a_test_with_one_answer_stays(body, caplog):
     _ACCEPT + _CLICK + _DISMISS + "    ...    prompt_input=\n" + _CLICK,
     _ACCEPT + _CLICK + "    IF    1 > 0\n    " + _DISMISS + "    END\n" + _CLICK,
     _ACCEPT + "    ${x: str}=    Get Text    id=out\n" + _ACCEPT + _CLICK,  # a line the reader cannot read
+    _ACCEPT + "    Click    id=b\n" + _CLICK + _ALERT,  # the click before it may need "accept"
+    _ACCEPT + _CLICK + _READ + _ALERT,
+    _ACCEPT + _CLICK + _ALERT + _CLICK + _CLICK + _ALERT,
+    _ACCEPT + "    FOR    ${i}    IN RANGE    3\n    " + _CLICK + "    " + _ALERT + "    END\n",
 ])
 def test_what_it_cannot_say_in_another_way_stays_and_is_logged(body, caplog):
     caplog.set_level(logging.INFO)

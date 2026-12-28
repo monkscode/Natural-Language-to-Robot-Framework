@@ -9,8 +9,10 @@ type.googleapis.com/google.rpc.ErrorInfo` and no hint about which setting was
 wrong or which file to edit.
 
 Every pattern here was matched against a real captured litellm exception, not a
-guess. Anything unrecognised returns None so the caller keeps its existing
-message — a wrong diagnosis is worse than a raw one. An OpenRouter answer is read by
+guess. Any other answer of Google's is shown in Google's own words, without the
+names of the project and the account (owner, 2026-12-28). Anything else returns
+None so the caller keeps its existing message — a wrong diagnosis is worse than a
+raw one. An OpenRouter answer is read by
 its HTTP status, never by its text: the text can quote the host behind OpenRouter
 (a Google host's "API key not valid" is not about the user's key).
 
@@ -109,16 +111,6 @@ def _rate_limited(provider: str | None = None) -> str:
     )
 
 
-def _vertex_permission() -> str:
-    return (
-        "The Vertex AI service account is missing permission. Grant it the Vertex "
-        "AI User role:\n"
-        "  gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \\\n"
-        "    --member=serviceAccount:vertex-ai-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \\\n"
-        "    --role=roles/aiplatform.user"
-    )
-
-
 def _cut_answer() -> str:
     return (
         "The AI model stopped in the middle of its answer, and an unfinished answer is never "
@@ -186,26 +178,8 @@ _RATE_LIMITED = re.compile(
     re.IGNORECASE,
 )
 
-_GOOGLE_API_MARKERS = ("aiplatform", "vertex", "googleapis")
-
-
-def _is_vertex_permission(text: str) -> bool:
-    """Permission failure that is actually Google's, not the filesystem's.
-
-    "permission denied" alone is far more often a Linux bind-mount or Docker-socket
-    problem, and sending someone to edit IAM roles over a file-ownership bug wastes
-    real time — so a Google API marker must appear too. Plain substring tests, not
-    a pair of `(?=.*x)` lookaheads: those rescan the whole string from every start
-    position, which is quadratic on a multi-kilobyte traceback.
-    """
-    low = text.lower()
-    denied = ("permission_denied" in low
-              or "permission denied" in low
-              or ("permission" in low and "denied" in low))
-    return denied and any(marker in low for marker in _GOOGLE_API_MARKERS)
-
-# Ordered: the first match wins, so the more specific causes come before the
-# generic permission catch. Each entry is (predicate, message builder).
+# Ordered: the first match wins, so the more specific causes come first.
+# Each entry is (predicate, message builder).
 _RULES = (
     (lambda t: "API_KEY_INVALID" in t or "api key not valid" in t.lower(), _ai_studio_key),
     (lambda t: "unable to load vertex credentials" in t.lower(), _vertex_credentials),
@@ -219,7 +193,6 @@ _RULES = (
     # per-day 429 matches that pattern too, and "wait a moment" is wrong here.
     (names_per_day_quota, _daily_quota),
     (lambda t: bool(_RATE_LIMITED.search(t)), _rate_limited),
-    (_is_vertex_permission, _vertex_permission),
     (lambda t: CUT_ANSWER in t, _cut_answer),
 )
 
@@ -247,6 +220,33 @@ def friendly_setup_error(exc: BaseException, provider: str | None = None) -> str
     return None
 
 
+# The error body Google answers with; its text comes with a code and a status.
+_GOOGLE_ERROR = re.compile(
+    r'"code":\s*(\d{3}),\s*"message":\s*"((?:[^"\\]|\\.)+)",\s*"status":\s*"[A-Z_]+"')
+# Whose project, account or call it was: for the server log, not for the page.
+_HIDDEN = "[hidden]"
+_IDENTITIES = (
+    (re.compile(r"(https?://[^\s?#]+)[?#]\S*"), r"\1"),
+    (re.compile(r"\bprojects/[\w.:-]*\w"), _HIDDEN),
+    (re.compile(r"(\bproject\s*[:=#]\s*#?)(?!\[)[\w-]+", re.IGNORECASE), rf"\1{_HIDDEN}"),
+    (re.compile(r"(\bproject\s+['\"]?)(?=[\w:.-]*[-\d])[\w:.-]*\w", re.IGNORECASE), rf"\1{_HIDDEN}"),
+    (re.compile(r"[\w.+-]+@[\w.-]*\w"), _HIDDEN),
+    (re.compile(r"[\w-]*\d{6}[\w-]*"), _HIDDEN),
+)
+
+
+def _provider_words(exc: BaseException) -> str | None:
+    """Google's own sentence about a request it refused, without the project and the account; None for any other error."""
+    text = str(exc)
+    body = None if "openrouter" in f"{getattr(exc, 'llm_provider', '')} {text}".lower() else _GOOGLE_ERROR.search(text)
+    if body is None:
+        return None
+    words = " ".join(redact_secrets(re.sub(r"\\(.)", lambda m: " " if m[1] in "nrt" else m[1], body[2][:2000])).split())
+    for identity, shown in _IDENTITIES:
+        words = identity.sub(shown, words)
+    return f"The model provider refused this request (HTTP {body[1]}): {words[:600]}"
+
+
 def _duration(seconds: float) -> str:
     whole = int(round(seconds))
     return f"{whole // 60} min {whole % 60} s" if whole >= 60 else f"{whole} s"
@@ -258,7 +258,7 @@ def _join_seconds(values: tuple[float, ...]) -> str:
 
 
 def friendly_provider_error(exc: BaseException) -> str | None:
-    """Say plainly that the model provider did not answer, else None.
+    """Say plainly that the model provider did not answer, or why it refused, else None.
 
     Covers the failures a call ends on after its retries (W5): a timeout, a
     503 or a 500, and any 5xx of OpenRouter (LiteLLM's APIError). Rate limits
@@ -268,7 +268,8 @@ def friendly_provider_error(exc: BaseException) -> str | None:
     raw one (see the module docstring). A local Ollama model (llm_provider
     starting with "ollama") gets its own sentence for any of the three,
     because the server is the user's own machine, not a cloud provider;
-    every other provider gets the "did not answer" sentence.
+    every other provider gets the "did not answer" sentence. Any other answer
+    of Google's is shown in its own words (_provider_words).
     """
     if isinstance(exc, litellm.Timeout):
         what = "gave no reply"
@@ -279,7 +280,7 @@ def friendly_provider_error(exc: BaseException) -> str | None:
     elif (_openrouter_status(exc) or 0) >= 500:
         what = f"failed with a server error (HTTP {exc.status_code})"
     else:
-        return None
+        return _provider_words(exc)
     report = report_of(exc)
     if report is None:
         model = "/".join(p for p in (getattr(exc, "llm_provider", ""), getattr(exc, "model", "")) if p)

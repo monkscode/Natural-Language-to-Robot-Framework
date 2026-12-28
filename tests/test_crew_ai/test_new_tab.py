@@ -213,6 +213,17 @@ def test_a_line_lost_from_there_back_and_there_again_may_be_added():
         assert not only_adds(before, _file(*whole).replace(lost, lost.replace("${tab_", "${other_", 1)), steps)
 
 
+def test_a_lost_line_is_added_once():
+    before = _file(*(line for line in WHOLE if line != NEW))
+    whole = _file(*WHOLE)
+    assert only_adds(before, whole, plan())
+    assert not only_adds(before, whole.replace(NEW, f"{NEW}\n    {NEW}"), plan())
+    # two lost lines of the same words may both come back
+    twice = [*plan(), next(step for step in plan() if step.get("line") == NEW)]
+    assert only_adds(before, whole.replace(NEW, f"{NEW}\n    {NEW}"), twice)
+    assert not only_adds(before, whole.replace(NEW, f"{NEW}\n    {NEW}\n    {NEW}"), twice)
+
+
 def test_a_repair_adds_no_other_switch():
     whole = _file(*WHOLE)
     assert not only_adds(whole, whole.replace(LAST, f"{BACK}\n    {LAST}"), plan())

@@ -3994,6 +3994,21 @@ class TestTheAnswerToADialog:
         step = {"keyword": "Wait For Alert", "value": "dismiss"}
         assert self.dialogs(self.ASK, step, self.READ) == [{"action": "dismiss"}] * 2
 
+    @pytest.mark.parametrize("first, own", [("accept", "dismiss"), ("dismiss", "accept    prompt_input=Ann")])
+    def test_the_answer_named_right_after_a_click_beats_the_one_for_all_and_only_there(self, first, own):
+        every = {"keyword": "Handle Future Dialogs", "value": first}
+        one = {"keyword": "Wait For Alert", "value": own}
+        other = {"keyword": "Click", "element_description": "delete button"}
+        lasts, once = {"action": first}, self.dialogs(self.ASK, one)[0]
+        assert once["action"] != first
+        assert self.dialogs(every, self.ASK, one, other, self.READ) == [once, lasts, lasts]
+        assert self.dialogs(every, other, self.READ, one, self.ASK)[0] == lasts  # not right after a click
+
+    def test_each_click_with_an_answer_of_its_own_gives_that_one(self):
+        no, yes = ({"keyword": "Wait For Alert", "value": v} for v in ("dismiss", "accept"))
+        other = {"keyword": "Click", "element_description": "delete button"}
+        assert self.dialogs(self.ASK, no, other, yes) == [{"action": "dismiss"}, {"action": "accept"}]
+
     def test_a_dialog_is_no_element(self):
         step = {"keyword": "Handle Future Dialogs", "value": "accept", "element_description": "confirm box"}
         elements, ids = build_elements([OPEN, step, self.ASK])

@@ -11,7 +11,13 @@ import pytest
 from src.backend.core.pass_quality import check_pass_quality, is_value_wait
 from src.backend.crew_ai.element_identification import awaited_values
 from src.backend.crew_ai.plan_check import plan_misses
-from src.backend.crew_ai.robot_code_normalizer import add_value_waits, insert_change_waits, remove_row_click_guard
+from src.backend.crew_ai.robot_code_normalizer import (
+    _holds_for,
+    _whole_word_pattern,
+    add_value_waits,
+    insert_change_waits,
+    remove_row_click_guard,
+)
 
 _HEAD = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Variables ***\n${items}    css=.item\n${wanted}    2\n"
          "${bar}    id=bar\n${word}    Rice\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n    Click    id=go\n")
@@ -122,6 +128,18 @@ def test_a_count_before_and_after():
         _held("Get Element Count    ${items}    validate    value == $before + 1")]
 
 
+@pytest.mark.parametrize("condition", ["$n == $wanted.pop()", "$n == next($wanted)", "$n == $wanted.setdefault('a', 1)", "$n == random.randint(1, 9)"])
+def test_a_condition_that_may_change_something_is_not_asked_again_and_again(condition):
+    """Robot does run `$wanted.pop()` in the wait: the test's own check then read an empty list."""
+    assert _added("    ${wanted}=    Create List    ${2}", _COUNT, f"    Should Be True    {condition}") == []
+
+
+@pytest.mark.parametrize("condition", ["$n == int($wanted.strip())", "$n == len($wanted)", "$n == int(re.search('[0-9]+', $wanted).group())"])
+def test_a_condition_that_only_reads_is_waited_for(condition):
+    got = _added(_COUNT, f"    Should Be True    {condition}")
+    assert len(got) == 1 and condition.replace("$n", "value") in got[0]
+
+
 @pytest.mark.parametrize("body", [
     [_COUNT, "    Log    ${n}"],
     [_COUNT, "    IF    $n == 0", "        Click    id=a", "    END"],
@@ -139,6 +157,8 @@ def test_a_count_before_and_after():
     [_COUNT, "    Should Be True", "    ...    $n == 2"],
     [_COUNT, "    Should Contain    ${text}    ${n}"],
     ["    [Timeout]    1 minute", _COUNT, "    Should Be True    $n == 2"],
+    [_COUNT, "    Should Be True    $n == 2", "Second", "    [Timeout]    500ms", "    Log    x"],
+    ["    Log    x", "Second", "    [Timeout]    500ms", _COUNT, "    Should Be True    $n == 2"],
     ["    [Template]    Log", _COUNT, "    Should Be True    $n == 2"],
     [_COUNT, "    TRY", "        Should Be True    $n == 2", "    EXCEPT", "        Log    x", "    END"],
     [_ROWS, "    Should Not Be Empty    ${rows}"],
@@ -247,6 +267,26 @@ def test_of_two_reads_the_awaited_one_waits():
     code = add_value_waits(_test(*body), awaited_values([_step("Wait until it reaches 100%")]))
     assert code.split("\n")[-2].endswith("Get Text    ${bar}    ==    100%")
     assert is_value_wait(tuple(code.split("\n")[-2].split("    ")[1:]))
+
+
+@pytest.mark.parametrize("pattern, value, holds", [
+    ("(a+)+$", "a" * 40 + "b", False), ("(a|a)*$", "a" * 40 + "b", False), ("a?" * 40 + "a" * 40, "a" * 40, False),
+    ("a*a*a*a*a*a*a*b", "a" * 300, False), (r"[^\\S\\r\\n]+" * 12 + "b", " " * 300, False), ("(100%", "100%", False),
+    (r"(\\d+)%", "100%", False),  # safe, and still not judged: a group
+    (r"^\\d+%$", "100%", True), ("1.*%", "100%", True), (r"[\\]\\d]+%", "100%", True), (r"^\\d\\d\\d%$", "50%", False),
+    (_whole_word_pattern("Your order is done. Total: $5 (paid)"), "your order  is done. Total: $5 (paid)", True),
+    (_whole_word_pattern("order done"), "reorder done", False),
+])
+def test_a_pattern_is_run_here_only_when_its_form_is_safe(pattern, value, holds):
+    """The model wrote it: "(a+)+$" on such a text runs for years, and nothing in the server stops it."""
+    assert _holds_for("matches", pattern, value) is holds
+
+
+def test_a_pattern_nobody_ran_picks_no_read_of_several():
+    checks = ["    ${t}=    Get Text    ${bar}", "    Should Match Regexp    ${t}    (a+)+$"]
+    waits = awaited_values([_step("Wait until the bar shows it", "a" * 40 + "b")])
+    assert len(_added(*checks, awaited=waits)) == 1  # the only read: waited for by the test itself
+    assert _added(*checks, "    Click    id=start", *checks, awaited=waits) == []
 
 
 def test_a_named_limit_counts_for_a_number_of_rows_too():
