@@ -3575,14 +3575,23 @@ def check_unread_texts(robot_code: str, checked=(), words=()) -> str:
 
 
 def demanded_words(robot_code: str, words) -> list[dict[str, str]]:
-    """Those of `words` (words_to_demand) the finished test really checks, as {"description", "words"} for the user."""
+    """Those of `words` (words_to_demand) the finished test really checks, as {"description", "words"} for the user.
+
+    A file the reader refuses (a `VAR` line of a repair) may still hold our check: there its pattern alone tells."""
     suite = _parse_suite(robot_code) if robot_code and words else None
+    if suite is None:
+        lines = [re.split(r" {2,}|\t", line.strip()) for line in (robot_code or "").splitlines()]
+        there = {cells[2] for cells in lines if len(cells) > 2 and _canon_keyword(cells[0]) == _SHOULD_MATCH_REGEXP.lower()}
+        return [{"description": description, "words": said} for _, said, description in words if _whole_word_pattern(said) in there]
     held = set()  # (element, pattern): two messages may say the same words, and only one of them be checked
-    for test in suite.tests if suite else ():
+    for test in suite.tests:
         read: dict[str, str | None] = {}
         for step, known in zip(test.steps, _follow(test, suite.variables)):
             if step.keyword == "get text" and step.scalar_assign and known:
                 read[step.assigns[0]] = _change_wait_key(known[0])
+            elif step.keyword == "set variable" and step.scalar_assign and len(step.args) == 1:
+                copied = _SCALAR_CELL_RE.fullmatch(step.args[0])
+                read[step.assigns[0]] = read.get(_canon_variable(copied[1])) if copied else None
             elif step.keyword == _SHOULD_MATCH_REGEXP.lower() and len(step.args) > 1 and (name := _SCALAR_CELL_RE.fullmatch(step.args[0])):
                 held.add((read.get(_canon_variable(name[1])), step.args[1]))
     return [{"description": description, "words": said} for locator, said, description in words

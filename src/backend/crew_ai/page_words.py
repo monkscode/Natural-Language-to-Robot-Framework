@@ -49,8 +49,8 @@ _PASSING_RE = re.compile(
     r"|\b(?:january|february|march|april|june|july|august|september|october|november|december)\b|\b(?:in|on|until|by|before|of) may\b"
     r"|\b(?:today|tonight|tomorrow|yesterday|ago|just now)\b|\bgood (?:morning|afternoon|evening|night)\b"
     r"|\b(?:please wait|one moment)\b"
-    r"|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|(?:thir|for|fif|six|seven|eigh|nine)ty|dozens?|hundreds?|thousands?|millions?|several)\b"
-    r"|\b(?:christmas|new year|easter|diwali|holidays?|season|spring|summer|autumn|winter)\b|\bcookies?\b"
+    r"|\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|(?:thir|for|fif|six|seven|eigh|nine)ty|dozens?|hundreds?|thousands?|millions?|several)\b"
+    r"|\b(?:christmas|new year|easter|diwali|holidays?|season|spring|summer|autumn|fall|winter)\b|\bcookies?\b"
     r"|^(?:saving|loading|sending|processing|submitting|uploading|updating|checking|verifying|signing|logging|creating|working)\b"
     r"|(?:\.\.|…)$", re.IGNORECASE)
 _GOOD_RE = re.compile(r"\b(?:success\w*|thank\w*|confirm\w*|welcome|completion)\b", re.IGNORECASE)
@@ -94,7 +94,8 @@ def steady_words(text: str, typed: Iterable[str], said: str, request: str = "") 
     if len(lines) != 1 or re.search(r"\d", text):
         return None
     parts = lines[0].split(_TYPED)
-    words = _trimmed(max(parts, key=len))
+    part = max(parts, key=len)
+    words = _trimmed(part) if "_" not in part else ""  # the whole-word form does not match beside a `_`
     own = {word for value in typed if len(value.split()) <= 4 for word in re.findall(r"[^\W_]{3,}", value.casefold())}
     if (len(words) > _LONGEST or not all(c.isalpha() or c in _MARKS for c in words) or not words or _PASSING_RE.search(words)
             or (len(parts) > 1 and len(re.findall(r"[^\W\d_]{2,}", words)) < 3)

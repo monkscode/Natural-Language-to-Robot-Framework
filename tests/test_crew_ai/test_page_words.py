@@ -88,7 +88,8 @@ def test_words_that_are_not_or_that_robot_would_read(text):
 @pytest.mark.parametrize("text", [
     "Welcome back, John Smith!", "Hello, John Smith", "Welcome, Anna Berg!", "Welcome John!", "Your item Sauce Backpack was added to the cart", "Added to cart. Only three left in stock",
     "You have two new notifications", "You have thirteen new messages",
-    "Forty people joined", "Your spring discount is active", "Merry Christmas! Your message was sent", "We use cookies to improve your experience. Accept"])
+    "Forty people joined", "Your spring discount is active", "Merry Christmas! Your message was sent", "We use cookies to improve your experience. Accept",
+    "One item added", "Zero items in your cart", "Fall sale has started", "_Saved_", "Saved_"])
 def test_a_name_a_number_a_season_and_a_cookie_note_are_not_the_message(text):
     assert steady_words(text, (), "Check the success message") is None
 
@@ -326,6 +327,18 @@ def test_the_user_is_told_only_what_the_finished_test_checks():
     assert demanded_words(chain(READ + END), words) == [{"description": BOX, "words": SAID}]
     assert demanded_words(chain(READ + END, plan(words=None)), words) == []
     assert demanded_words(chain(READ + END), ()) == []
+
+
+def test_the_user_is_told_when_the_check_reads_a_copy_or_the_file_cannot_be_read():
+    words, told = words_to_demand(plan()), [{"description": BOX, "words": SAID}]
+    code = chain(READ + END)
+    copy = "    ${copy}=    Set Variable    ${message}\n"
+    copied = code.replace(check(), copy + check("copy"))
+    assert demanded_words(copied, words) == told
+    assert demanded_words(copied.replace(copy, copy.replace("${message}", "Saved")), words) == []
+    unread = code.replace(HEAD, HEAD + "    VAR    ${n}    1\n")
+    assert demanded_words(unread, words) == told
+    assert demanded_words(unread.replace(check(), "    # " + check().strip() + "\n"), words) == []
 
 
 def test_the_line_and_the_subtitle():
