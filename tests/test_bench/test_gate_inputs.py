@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import litellm
 import pytest
 
@@ -107,7 +108,10 @@ SETUP_SENTENCES = {
         "litellm.APIConnectionError: Unable to load vertex credentials from environment.")),
     "billing": lambda: friendly_setup_error(Exception("This API method requires billing to be enabled.")),
     "API disabled": lambda: friendly_setup_error(Exception('{"details": [{"reason": "SERVICE_DISABLED"}]}')),
-    "IAM permission": lambda: friendly_setup_error(Exception("Permission 'aiplatform.endpoints.predict' denied")),
+    "Google's own words": lambda: friendly_provider_error(litellm.PermissionDeniedError(
+        message='VertexAIException - {"error": {"code": 403, "message": "Permission denied on resource", '
+                '"status": "PERMISSION_DENIED"}}',
+        llm_provider="vertex_ai", model="gemini-3.8-flash", response=httpx.Response(403, request=httpx.Request("POST", "https://x")))),
     "cut answer": lambda: friendly_setup_error(cut_answer_error("vertex_ai/gemini-3.8-flash")),
     "OpenRouter 401": lambda: friendly_setup_error(_openrouter(401)),
     "OpenRouter 402": lambda: friendly_setup_error(_openrouter(402)),

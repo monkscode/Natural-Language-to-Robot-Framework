@@ -133,6 +133,12 @@ class TestGooglesOwnWords:
         ("The project my-shop-12 is closed. If this project was closed recently, wait.",
          "The project [hidden] is closed. If this project was closed recently, wait."),
         (r"The value \"high\" is\nnot allowed", 'The value "high" is not allowed'),
+        (r"The value \u201chigh\u201d is not allowed", "The value \u201chigh\u201d is not allowed"),
+        (r"The model\'s value is\nnot allowed", "The model's value is not allowed"),  # no JSON escape
+        ("Permission denied on resource project otherproject.", "Permission denied on resource project [hidden]."),
+        ("Permission denied on resource project example.com:my-shop.", "Permission denied on resource project [hidden]."),
+        (r"Permission denied on resource project \u0027otherproject\u0027.", "Permission denied on resource project '[hidden]'."),
+        ("The resource project is not found.", "The resource project is not found."),
     ])
     def test_the_words_without_the_names(self, message, shown):
         exc = _google(403, message, "PERMISSION_DENIED")

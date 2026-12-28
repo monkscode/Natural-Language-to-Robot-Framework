@@ -1084,7 +1084,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
             one_alert = keyword == "wait for alert"
             if (one_alert and following.last is not None
                     and _normalize_keyword(dict_steps[index - 1].get("keyword")).startswith("click")):
-                following.last["dialog"] = answer
+                if not following.last.get("then"):  # else this click is one of `then`; the answer is the first click's
+                    following.last["dialog"] = answer
                 if lasting:
                     continue
             dialog, lasting = answer, lasting or not one_alert

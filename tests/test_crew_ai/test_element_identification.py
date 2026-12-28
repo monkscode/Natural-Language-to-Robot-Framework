@@ -4004,6 +4004,12 @@ class TestTheAnswerToADialog:
         assert self.dialogs(every, self.ASK, one, other, self.READ) == [once, lasts, lasts]
         assert self.dialogs(every, other, self.READ, one, self.ASK)[0] == lasts  # not right after a click
 
+    def test_a_second_click_on_the_element_does_not_change_the_first_ones_answer(self):
+        every = {"keyword": "Handle Future Dialogs", "value": "accept"}
+        no, yes = ({"keyword": "Wait For Alert", "value": v} for v in ("dismiss", "accept"))
+        assert self.dialogs(every, self.ASK, self.ASK, no) == [{"action": "accept"}]
+        assert self.dialogs(self.ASK, yes, self.ASK, no) == [{"action": "accept"}]
+
     def test_each_click_with_an_answer_of_its_own_gives_that_one(self):
         no, yes = ({"keyword": "Wait For Alert", "value": v} for v in ("dismiss", "accept"))
         other = {"keyword": "Click", "element_description": "delete button"}

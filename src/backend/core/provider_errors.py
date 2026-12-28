@@ -20,6 +20,7 @@ Referenced by: services/workflow_service.py, services/dryrun_service.py.
 Depends on: core/config.py, core/secret_redaction.py, crew_ai/provider_retry.py (the retry
 report, the per-day quota test, the cut-answer words), litellm (exception classes), re.
 """
+import json
 import re
 
 import litellm
@@ -229,7 +230,7 @@ _HIDDEN = "[hidden]"
 _IDENTITIES = (
     (re.compile(r"(https?://[^\s?#]+)[?#]\S*"), r"\1"),
     (re.compile(r"\bprojects/[\w.:-]*\w"), _HIDDEN),
-    (re.compile(r"(\bproject\s*[:=#]\s*#?)(?!\[)[\w-]+", re.IGNORECASE), rf"\1{_HIDDEN}"),
+    (re.compile(r"(\bproject\s*[:=#]\s*#?|\bresource project\s+['\"]?)(?!\[|is\b)[\w:.-]*\w", re.IGNORECASE), rf"\1{_HIDDEN}"),
     (re.compile(r"(\bproject\s+['\"]?)(?=[\w:.-]*[-\d])[\w:.-]*\w", re.IGNORECASE), rf"\1{_HIDDEN}"),
     (re.compile(r"[\w.+-]+@[\w.-]*\w"), _HIDDEN),
     (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){3,7}", re.IGNORECASE), _HIDDEN),
@@ -244,7 +245,11 @@ def _provider_words(exc: BaseException) -> str | None:
     body = None if "openrouter" in f"{getattr(exc, 'llm_provider', '')} {text}".lower() else _GOOGLE_ERROR.search(text)
     if body is None:
         return None
-    words = " ".join(redact_secrets(re.sub(r"\\(.)", lambda m: " " if m[1] in "nrt" else m[1], body[2][:2000])).split())
+    try:
+        words = json.loads(f'"{body[2]}"', strict=False)
+    except ValueError:  # quoted once more on its way here
+        words = re.sub(r"\\(.)", lambda m: " " if m[1] in "nrt" else m[1], body[2])
+    words = " ".join(redact_secrets(words[:2000]).split())
     if settings.VERTEXAI_PROJECT:
         words = re.sub(rf"(?<![\w-]){re.escape(settings.VERTEXAI_PROJECT)}(?![\w-])", _HIDDEN, words)
     for identity, shown in _IDENTITIES:
