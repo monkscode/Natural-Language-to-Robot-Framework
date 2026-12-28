@@ -41,6 +41,13 @@ def test_the_test_holds_its_own_file(eol):
     assert check_pass_quality(out, "Upload a file") == check_pass_quality(code, "Upload a file")
 
 
+def test_the_ending_the_writer_chose_itself():
+    """Demo run u01, 28 Dec 2026: the writer took test_data.txt for a text file."""
+    code = _HEAD + _ROWS.replace(".csv", ".txt") + _TEST + "\n    ${t}=    Get Text    id=name\n    Should Contain    ${t}    test_data.txt"
+    assert _MADE in _made(code=code) and "TODO" not in _made(code=code)
+    assert _made("Upload a CSV file", code=code).endswith("Should Contain    ${t}    test_data.csv")
+
+
 @pytest.mark.parametrize("sentence, cells", [
     ("Upload a file", "name=test_data.txt    mimeType=text/plain    buffer=Example text"),
     ("Upload a CSV file", r"name=test_data.csv    mimeType=text/csv    buffer=id,name\n1,Example"),

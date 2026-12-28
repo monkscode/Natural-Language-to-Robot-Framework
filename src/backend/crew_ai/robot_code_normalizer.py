@@ -4421,9 +4421,9 @@ def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list
         "Fill/Type Text with the plan's text (signal: planned-text)")
 
 
-# The row FILE_UPLOAD_HANDLING lets the writer declare for a file the request does not name. A test pins it to the prompt.
-_UPLOAD_PLACEHOLDER = "test_data.csv"
-_UPLOAD_ROW_RE = re.compile(r"(?:#[^\n]*TODO[^\n]*\n)?\$(\{\w+\}) {2,}\$\{CURDIR\}\$\{/\}" + re.escape(_UPLOAD_PLACEHOLDER) + r"[ \t]*(?=\r?\n)")
+# The row FILE_UPLOAD_HANDLING lets the writer declare for a file the request does not name; for a text file it writes
+# test_data.txt by itself. A test pins it to the prompt.
+_UPLOAD_ROW_RE = re.compile(r"(?:#[^\n]*TODO[^\n]*\n)?\$(\{\w+\}) {2,}\$\{CURDIR\}\$\{/\}(test_data\.\w+)[ \t]*(?=\r?\n)")
 
 
 def make_upload_file(robot_code: str, example: tuple[str, str, str] | None) -> str:
@@ -4446,12 +4446,12 @@ def make_upload_file(robot_code: str, example: tuple[str, str, str] | None) -> s
                if step.keyword == "upload file by selector" and step.args[1:] == [f"${match[1]}"]]
     if not uploads or rest.count(match[1]) != len(uploads):
         return robot_code
-    name = _UPLOAD_PLACEHOLDER.replace("csv", ending)
+    name = f"test_data.{ending}"
     eol = "\r\n" if "\r\n" in robot_code else "\n"
     row = (f"# A small example file that the test makes itself. For a file of your own: ${match[1]}    ${{CURDIR}}${{/}}your_file.{ending}{eol}"
            f"&{match[1]}    name={name}    mimeType={mime}    buffer={content}")
     logger.info("Upload file: the test makes its own example file (signal: upload-example)")
-    return (robot_code[:match.start()] + row + robot_code[match.end():]).replace(_UPLOAD_PLACEHOLDER, name)
+    return (robot_code[:match.start()] + row + robot_code[match.end():]).replace(match[2], name)
 
 
 def typed_secret_names(robot_code: str) -> set[str]:
