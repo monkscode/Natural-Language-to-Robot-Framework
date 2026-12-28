@@ -373,6 +373,18 @@ describe('the edit form (saveEdit)', () => {
     return { reload, onChanged }
   }
 
+  it.each([
+    ['domain', 'Domain'],
+    ['url', 'URL'],
+  ])('names every field when the scope is %s', (scope, extra) => {
+    renderForEdit({ scope })
+
+    for (const name of ['Scope', 'Category', 'Original failure category']) {
+      expect(screen.getByRole('combobox', { name })).toBeInTheDocument()
+    }
+    expect(screen.getByRole('textbox', { name: extra })).toBeInTheDocument()
+  })
+
   it('saves scope=domain with the typed domain, the RIGHT hint id, and refetches both the drawer and the caller', async () => {
     const { reload, onChanged } = renderForEdit({}, { id: 55 })
     mockApi.mockResolvedValueOnce({})

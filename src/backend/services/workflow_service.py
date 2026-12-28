@@ -19,6 +19,7 @@ from src.backend.crew_ai.robot_code_normalizer import (
     note_page_counts,
     remove_change_waits,
     remove_row_click_guard,
+    remove_tab_switches,
     typed_secret_names,
     warn_missing_option_locators,
 )
@@ -38,7 +39,7 @@ from src.backend.core.artifact_store import get_artifact_store
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
 from src.backend.core.failure_sentences import failure_sentence, first_failure_message
 from src.backend.core.secret_redaction import redact_secrets
-from src.backend.core.secret_scrub import mask_values
+from src.backend.core.secret_scrub import is_planted, mask_values
 from src.backend.auth.secrets import (
     SecretsUnavailable, get_values, org_of, secret_names_in_code, secret_names_in_query,
 )
@@ -795,6 +796,12 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             option_cells = getattr(run_result, "option_cells", ()) or ()
             # Counted elements whose number the page does not hold: a comment in the test, a line for the user.
             page_counts = getattr(run_result, "page_counts", ()) or ()
+            # 404, 410 or 5xx from the test's first page: a line for the user, the test stays as it is.
+            page_error = getattr(run_result, "page_error", None)
+            # Fields in which Enter changed nothing on the page: a line for the user, the test stays as it is.
+            idle_enters = getattr(run_result, "idle_enters", ()) or ()
+            # Questions of the page (confirm, prompt) the plan does not answer: lines for the user, the test stays as it is.
+            dialogs = getattr(run_result, "dialogs", ()) or ()
             # The plan the test was written from; the gate asks one repair for what the test left out.
             plan_steps = getattr(run_result, "plan_steps", ()) or ()
 
@@ -1045,8 +1052,9 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # Show finalizing step before completion
         yield {"status": "running", "message": f"{EMOJI['success']} Finalizing test code..."}
 
-        # Confirm the line count; "Success!" is claimed only when every element was found, in the number asked for
-        if not_found or page_counts:
+        # Confirm the line count; "Success!" is claimed only when every element was found, in the number asked for,
+        # the first page answered no error, Enter did something and the test answers every question of the page
+        if not_found or page_counts or page_error or idle_enters or dialogs:
             yield {"status": "running", "message": f"Generated {lines} lines of test code."}
         else:
             yield {"status": "running", "message": f"{EMOJI['success']} Success! Generated {lines} lines of test code."}
@@ -1062,13 +1070,17 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # gate did not pass, attach dryrun_status + dryrun_errors so the frontend can
         # surface a warning without a new status.
         complete_event = {"status": "complete", "robot_code": robot_code, "workflow_id": workflow_id, "message": f"{EMOJI['success']} Test generation complete."}
-        if not_found or page_counts:
-            complete_event["not_found_lines"] = not_found_lines(list(not_found), [
-                {**count, "description": redact_secrets(count["description"])} for count in page_counts])
-            complete_event["not_found_notice"] = not_found_notice(len(not_found), bool(page_counts))
+        if not_found or page_counts or page_error or idle_enters or dialogs:
+            counts, asked = ([{**entry, "description": redact_secrets(entry["description"])} for entry in entries]
+                             for entries in (page_counts, dialogs))
+            complete_event["not_found_lines"] = not_found_lines(
+                list(not_found), counts, page_error, [redact_secrets(field) for field in idle_enters], asked)
+            complete_event["not_found_notice"] = not_found_notice(
+                len(not_found), bool(page_counts), page_error, bool(idle_enters), bool(dialogs))
         if gate["dryrun_status"] != "passed":
             complete_event["dryrun_status"] = gate["dryrun_status"]
-            complete_event["dryrun_errors"] = gate.get("dryrun_errors", "")
+            # Masked here, not in the gate: the repair needs the raw text.
+            complete_event["dryrun_errors"] = redact_secrets(gate.get("dryrun_errors", ""))
             # The gate's own reason for degrading. 'unverified' has several
             # causes (executor hop down, runner image missing, container
             # produced no output.xml) and only the gate knows which; it records
@@ -1624,6 +1636,9 @@ async def _stream_docker_execution(
     test_filepath = str(get_artifact_store().run_dir(run_id, create=True) / test_filename)
 
     def _write_test_file():
+        # Run clicks reuse the run id: a link the last run left here would be written through.
+        if is_planted(test_filepath):
+            os.unlink(test_filepath)
         with open(test_filepath, "w", encoding="utf-8") as f:
             f.write(robot_code)
 
@@ -1752,9 +1767,10 @@ async def _stream_docker_execution(
         # still worth having for API callers that poll rather than gate on the
         # stream — every step this write sits behind is a step it can lose a
         # race by, for those callers.
-        # The two change-wait lines and the three row-click guard lines (#222) are the framework's, not the
-        # assembler's: learning must not score them or show them back to the LLM. The test that ran keeps them.
-        learning_code = remove_row_click_guard(remove_change_waits(robot_code))
+        # The two change-wait lines, the three row-click guard lines (#222), the value waits and the moves to another tab are
+        # the framework's, not the assembler's: learning must not score them or show them back to the LLM. The test that ran
+        # keeps them.
+        learning_code = remove_tab_switches(remove_row_click_guard(remove_change_waits(robot_code)))
         learning_ctx = await asyncio.to_thread(
             _process_learning_record, run_id, user_query, learning_code, result)
 

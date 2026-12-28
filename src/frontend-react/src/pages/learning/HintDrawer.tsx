@@ -4,7 +4,7 @@
  * GET /api/learning/hints/{id}, PATCH /api/learning/hints/{id}
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -155,6 +155,7 @@ export default function HintDrawer({ id, onChanged, onClose }: {
   onClose: () => void
 }) {
   const { user } = useAuth()
+  const uid = useId()
   const { data, loading, error, reload } = useFetch<HintDetailResp>(`/api/learning/hints/${id}`)
   const [actErr, setActErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -282,34 +283,34 @@ export default function HintDrawer({ id, onChanged, onClose }: {
               <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Edit</h3>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-xs text-muted-foreground">Scope</label>
-                  <select className={selectCls} value={scope} onChange={e => setScope(e.target.value)}>
+                  <label htmlFor={`${uid}-scope`} className="mb-1 block text-xs text-muted-foreground">Scope</label>
+                  <select id={`${uid}-scope`} className={selectCls} value={scope} onChange={e => setScope(e.target.value)}>
                     <option value="url">url</option>
                     <option value="domain">domain</option>
                     <option value="global">global</option>
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-muted-foreground">Category</label>
-                  <select className={selectCls} value={category} onChange={e => setCategory(e.target.value)}>
+                  <label htmlFor={`${uid}-category`} className="mb-1 block text-xs text-muted-foreground">Category</label>
+                  <select id={`${uid}-category`} className={selectCls} value={category} onChange={e => setCategory(e.target.value)}>
                     {HINT_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
                   </select>
                 </div>
                 {scope === 'domain' && (
                   <div className="col-span-2">
-                    <label className="mb-1 block text-xs text-muted-foreground">Domain</label>
-                    <Input className="h-8 text-sm" value={domain} onChange={e => setDomain(e.target.value)} placeholder="example.com" />
+                    <label htmlFor={`${uid}-domain`} className="mb-1 block text-xs text-muted-foreground">Domain</label>
+                    <Input id={`${uid}-domain`} className="h-8 text-sm" value={domain} onChange={e => setDomain(e.target.value)} placeholder="example.com" />
                   </div>
                 )}
                 {scope === 'url' && (
                   <div className="col-span-2">
-                    <label className="mb-1 block text-xs text-muted-foreground">URL</label>
-                    <Input className="h-8 text-sm" value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/page" />
+                    <label htmlFor={`${uid}-url`} className="mb-1 block text-xs text-muted-foreground">URL</label>
+                    <Input id={`${uid}-url`} className="h-8 text-sm" value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/page" />
                   </div>
                 )}
                 <div>
-                  <label className="mb-1 block text-xs text-muted-foreground">Original failure category</label>
-                  <select className={selectCls} value={failureCat} onChange={e => setFailureCat(e.target.value)}>
+                  <label htmlFor={`${uid}-failure`} className="mb-1 block text-xs text-muted-foreground">Original failure category</label>
+                  <select id={`${uid}-failure`} className={selectCls} value={failureCat} onChange={e => setFailureCat(e.target.value)}>
                     <option value="">— none —</option>
                     {FAILURE_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
                   </select>

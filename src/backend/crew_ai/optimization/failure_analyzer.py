@@ -36,7 +36,8 @@ Caught failures: OutputXmlParser reports the first FAIL keyword that is not
                   and core/failure_sentences.py imports them, so there is one
                   copy of that rule.
 Depends on: execution_memory.py (DAY_01) for CodeStructureExtractor;
-            core/secret_redaction.py (OutputXmlParser masks typed values).
+            core/secret_redaction.py (OutputXmlParser masks typed values);
+            core/secret_scrub.py (is_planted: a linked output.xml is not read).
 """
 
 import os
@@ -47,6 +48,7 @@ from typing import List, Optional
 from xml.etree import ElementTree
 
 from src.backend.core.secret_redaction import redact_secrets
+from src.backend.core.secret_scrub import is_planted
 from src.backend.crew_ai.optimization.execution_memory import CodeStructureExtractor
 
 logger = logging.getLogger(__name__)
@@ -160,6 +162,9 @@ class OutputXmlParser:
         - test_elapsed_ms: int
         """
         try:
+            if is_planted(output_xml_path):
+                logger.warning("[LEARNING] output.xml is not a plain file — not parsed")
+                return {"test_status": "error", "error_message": "output.xml is not a plain file, so it was not parsed"}
             size = os.path.getsize(output_xml_path)
             if size > _MAX_OUTPUT_XML_BYTES:
                 logger.warning("[LEARNING] output.xml is %d bytes, over the %d-byte limit — not parsed",

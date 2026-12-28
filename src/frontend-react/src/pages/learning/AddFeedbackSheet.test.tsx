@@ -16,7 +16,7 @@
  * The sheet is a drawer, not a route: rendering it needs no Router, and
  * nothing here renders LearningPage either.
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
@@ -130,6 +130,39 @@ describe('a platform admin', () => {
     render(<AddFeedbackSheet onCreated={() => {}} onClose={() => {}} />)
     fillTheRest()
     expect(submitButton()).toBeDisabled()
+  })
+})
+
+describe('the field names', () => {
+  it('name every field, and only a field', async () => {
+    asCaller(true)
+    mockApi.mockResolvedValue([{ id: ORG, name: 'Org A', kind: 'team' }])
+    render(<AddFeedbackSheet onCreated={() => {}} onClose={() => {}} />)
+    await screen.findByText('Org A')
+
+    for (const name of ['Owning org *', 'Category', 'Original failure category']) {
+      expect(screen.getByRole('combobox', { name })).toBeInTheDocument()
+    }
+    for (const name of ['Feedback text *', 'Example user request this hint applies to *']) {
+      expect(screen.getByRole('textbox', { name })).toBeInTheDocument()
+    }
+    expect(within(screen.getByRole('group', { name: 'Scope *' })).getAllByRole('radio')).toHaveLength(3)
+  })
+
+  it('leave no label behind where an org admin has no org to choose', () => {
+    asCaller(false)
+    render(<AddFeedbackSheet onCreated={() => {}} onClose={() => {}} />)
+
+    expect(screen.getByText('Owning org *').tagName).not.toBe('LABEL')
+  })
+
+  it('stay with their own sheet when two are open', () => {
+    asCaller(false)
+    render(<><AddFeedbackSheet onCreated={() => {}} onClose={() => {}} /><AddFeedbackSheet onCreated={() => {}} onClose={() => {}} /></>)
+
+    const boxes = screen.getAllByLabelText('Feedback text *')
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0].id).not.toBe(boxes[1].id)
   })
 })
 

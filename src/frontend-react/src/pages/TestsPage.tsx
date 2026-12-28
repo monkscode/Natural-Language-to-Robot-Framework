@@ -966,7 +966,8 @@ function TestDrawer({ testId, row, refreshTick, onUpdate, onClose }: Readonly<{
     } catch (e) {
       if (seq !== readSeq.current) return
       setError(e instanceof Error ? e.message : 'Failed to load this test')
-      if (mode !== 'append') {
+      // A failed refresh keeps what is shown, unless the caller lost the test.
+      if (mode === 'replace' || isAccessLoss(e)) {
         setDetail(null)
         setResults([])
         setTotal(0)

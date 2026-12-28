@@ -12,7 +12,9 @@ touched; the page's markup and script are never edited, so a value like ``status
 break the page. The same holds for XML: only parsed text and attribute values change.
 A changed file is replaced (temp file in the same folder, then ``os.replace``), never opened for writing.
 
-Referenced by: the run-finish and error-reporting paths of the secrets feature (#131).
+Referenced by: the run-finish and error-reporting paths of the secrets feature (#131); is_planted: every
+reader and writer of a fixed-name file in a run folder (services/docker_service.py, services/dryrun_service.py,
+services/workflow_service.py, core/failure_sentences.py, crew_ai/optimization/failure_analyzer.py).
 Depends on: the standard library only.
 """
 
@@ -71,6 +73,13 @@ def is_inside(path: Path, root_real: str) -> bool:
     """True when ``path`` resolves under ``root_real`` (same test as artifact_store._safe_subpath)."""
     real = os.path.realpath(path)
     return real == root_real or real.startswith(root_real + os.sep)
+
+
+def is_planted(path: str | Path) -> bool:
+    """True when something other than a plain file is at ``path``. A test writes into its own run folder, so
+    it can leave a link (or a pipe) under the name of a file we read or write there. Not ``is_inside``:
+    Robot Framework never makes a link, so one is refused wherever it points."""
+    return os.path.lexists(path) and (os.path.islink(path) or not os.path.isfile(path))
 
 
 def _forms(value: str) -> set[str]:

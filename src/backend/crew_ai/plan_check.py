@@ -1,10 +1,11 @@
 """Does the written test hold what the plan asked for? Pure text checks beside the dryrun gate.
 
 `robot --dryrun` cannot see a dropped step, a dropped check or a misspelt variable: the first two pass on any page, the
-last one shows only when the test runs. Three questions, each answered from the test and the plan alone:
+last one shows only when the test runs. Four questions, each answered from the test and the plan alone:
   - unset_names: does every variable the test reads get a value somewhere?
   - dropped_steps: does the test use the locator of every element that was found?
   - missing_checks: does every value the plan wants checked stand in a check line, its variables resolved?
+  - lost_tab_lines: does the test hold every line that moves it to another browser tab?
 Silence means "nothing to say", never "the test is right": what this module cannot read is no finding, because a finding
 costs a model call, and a check nobody asked for breaks a right test. `only_adds` judges the repair a finding led to.
 
@@ -40,7 +41,7 @@ from src.backend.core.pass_quality import (
     _var_key,
     norm_locator,
 )
-from src.backend.crew_ai.element_identification import _NO_TEXT_RE, action_for_keyword, step_needs_locator
+from src.backend.crew_ai.element_identification import _NO_TEXT_RE, _STATE_WORDS, action_for_keyword, step_needs_locator
 from src.backend.crew_ai.robot_code_normalizer import _EXPRESSION_KEYWORDS, _bare_variable_names
 
 logger = logging.getLogger(__name__)
@@ -220,10 +221,16 @@ def dropped_steps(robot_code: str, steps: list[dict]) -> list[dict]:
 # attribute's name, or a state word the writer replaces with the class it saw.
 _TEXT_STEPS = ("get text", "get texts", "get element count", "get selected options", "get title", "get url")
 _STATE_STEPS = ("wait for elements state", "get element states", "get state")
+# A state, a loose word for one ("gone", "not visible"), whatever holds a state's name ("ENABLED", "visible (30s)") or a time
+# ("10s"): only another value with a capital, a number or a sign is a text.
+_STATE_VALUE_RE = re.compile(rf"[a-z ,|]*|(?i:(?:(?:{'|'.join(sorted(_STATE_WORDS))}|not|and|or|state|timeout|true"
+                             r"|[\d.]+ *(?:ms|[smh]|sec\w*|min\w*|hours?))\b[ ,|=:()]*)+)",
+                             re.ASCII)
 _SELECT_PREFIX_RE = re.compile(r"(?:label|value|text|index)(?:\s+|\s*[=:]\s*)")
 # They hide a failed check instead of failing the test.
 _CATCHERS = ("run keyword and ignore error", "run keyword and return status", "run keyword and warn on failure")
-_NOT_A_WORD_RE = re.compile(r"[$@&]\{[^{}]*\}|\$[A-Za-z_]\w*|\\+[a-zA-Z]")
+# A run of backslashes is tried from its first one only: from each, 30,000 of them took 2 seconds.
+_NOT_A_WORD_RE = re.compile(r"[$@&]\{[^{}]*\}|\$[A-Za-z_]\w*|(?<!\\)\\+[a-zA-Z]")
 _WORD_RE = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+")
 _QUOTED_IN_RE = re.compile(r"(['\"])([^'\"]+)\1\s+(?:not\s+)?in\b")
 
@@ -253,6 +260,8 @@ def _compared_words(expression: str) -> set[str]:
 def _wanted_words(step: dict) -> set[str]:
     """The words a check of this plan step must hold; empty when it checks no text this module can name."""
     keyword = _step_keyword(step)
+    if keyword == "wait for elements state" and not _STATE_VALUE_RE.fullmatch(str(step.get("value") or "").strip()):
+        return _words(str(step["value"]))  # "wait until it reaches 100%": the keyword cannot say it, a text check must
     if keyword not in _TEXT_STEPS and not keyword.startswith("should "):
         return set()
     if step.get("condition_expression"):
@@ -331,7 +340,7 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     states = [check for check in checks if check.keyword in _STATE_STEPS]
     texts = [check for check in checks if check not in states and check.keyword != "should not be empty"]
     held = _checked_words(checks, statements, variables)
-    planned = [(step, words, _step_keyword(step) in _STATE_STEPS) for step in steps if step.get("found") is not False
+    planned = [(step, words, _step_keyword(step) in _STATE_STEPS and not words) for step in steps if step.get("found") is not False
                for words in [_wanted_words(step)]]
     missing = []
     for step, words, state in planned:
@@ -350,7 +359,30 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# All three, in words for the repair call
+# 4. Every line that moves the test to another browser tab is there
+# ---------------------------------------------------------------------------
+
+def lost_tab_lines(robot_code: str, steps: list[dict]) -> list[dict]:
+    """The plan's `Switch Page` steps with a `line` (element_identification._switch_tabs) the test does not hold. Where
+    a line stands is not judged."""
+    written = [line.call.args for line in _lines(robot_code) if line.call.keyword == "switch page"]
+    lost = []
+    for step in steps:
+        if step.get("line"):
+            args = _tab_line_args(step)
+            if args in written:
+                written.remove(args)
+            else:
+                lost.append(step)
+    return lost
+
+
+def _tab_line_args(step: dict) -> tuple[str, ...]:
+    return _lines(f"    {step['line']}")[0].call.args
+
+
+# ---------------------------------------------------------------------------
+# All four, in words for the repair call
 # ---------------------------------------------------------------------------
 
 # A stored secret in a plan value, as the chain writes it into a test.
@@ -379,6 +411,8 @@ def plan_misses(robot_code: str, steps) -> list[PlanMiss]:
             *(PlanMiss("missing check", f"The test does not make the check of the step {shown(step)}. What it must check: "
                        f"{step.get('condition_expression') or step.get('value') or 'the element is visible'}. Add the check "
                        "right after the element is read.") for step in missing_checks(robot_code, steps)),
+            *(PlanMiss("lost tab line", f"The test leaves out the step {shown(step)}. Its whole line is `{step['line']}`. "
+                       "Add this line in that place, as it is.") for step in lost_tab_lines(robot_code, steps)),
         ]
         return [miss._replace(text=_SECRET_RE.sub(r"{{\1}}", miss.text)) for miss in misses]
     except Exception:
@@ -459,6 +493,8 @@ def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset:
     old_names = set().union(*(lines[at].names for at in old)) - unset
     own_keywords = {_squash(line.text) for line in lines if line.section.startswith("keyword")}
     lost = [step for step in dropped_steps(before, steps) if _kind(_step_keyword(step)) != "get_text"]
+    lost_tabs = [step["line"] for step in lost_tab_lines(before, steps)]
+    scripts = list(lost)  # each lost tab line and each lost step allows one added line
     may_act = (not steps or bool(lost)
                or sum(line.text[:1].isspace() and _takes_an_action(line.call) for line in lines) <= sum(_acts(_step_keyword(step)) for step in steps))
 
@@ -470,15 +506,24 @@ def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset:
             return text.startswith("***") and section in ("variables", "settings") or (
                 section == "variables" and bool(call.targets) and not sets & (old_names | _BUILT_IN_NAMES)) or (
                 section == "settings" and re.fullmatch(r"library {4}(string|collections|datetime)", text.lower()) is not None)
+        inside = [lines[block].call.keyword for block in blocks if block not in old]
+        if keyword == "switch page":  # before the names: going there, back and there again sets `${tab_1}` twice
+            if section != "testcases" or inside or text.strip() not in lost_tabs:
+                return False
+            lost_tabs.remove(text.strip())
+            return True
         if section != "testcases" or sets & old_names or _squash(keyword) in own_keywords:
             return False
-        inside = [lines[block].call.keyword for block in blocks if block not in old]
         if keyword in ("else", "else if", "end"):
             return blocks[-1:] != () and blocks[-1] not in old
         if keyword in _LOOP_ENDS:
             return "for" in inside
         if keyword == "evaluate javascript":  # the prompt's way to pick or to type where no keyword can
-            return any(_holds(call, locator, {}) for step in lost for locator in (step["locator"], f"id={step.get('select_id')}"))
+            meant = next((step for step in scripts if any(
+                _holds(call, locator, {}) for locator in (step["locator"], f"id={step.get('select_id')}"))), None)
+            if meant:
+                scripts.remove(meant)
+            return meant is not None
         if _acts(keyword):
             return may_act and "for" not in inside
         return (keyword in _HARMLESS or keyword.startswith(("get ", "convert to ")) or _SHOULD.search(keyword) is not None

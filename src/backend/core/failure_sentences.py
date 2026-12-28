@@ -26,13 +26,14 @@ Referenced by: services/workflow_service.py (_failure_reason),
 api/tests_endpoints.py (test_detail, Task 7).
 Depends on: crew_ai/optimization/failure_analyzer.py (FailureClassifier and
 the caught-failure helpers _status, _first_uncaught_failure),
-xml.etree.ElementTree.
+core/secret_scrub.py (is_planted), xml.etree.ElementTree.
 """
 import logging
 import os
 from collections.abc import Iterator
 from xml.etree import ElementTree
 
+from src.backend.core.secret_scrub import is_planted
 from src.backend.crew_ai.optimization.failure_analyzer import (
     _MAX_OUTPUT_XML_BYTES,
     FailureClassifier,
@@ -345,11 +346,14 @@ def first_failure_message(output_xml_path: str | None) -> str | None:
     onto no test in the raw file (every test stays PASS), so the first failed
     suite-level teardown keyword's text is the reason (Ruling R14).
 
-    None when there is no path, the file cannot be read or parsed, is larger
-    than _MAX_OUTPUT_XML_BYTES, or nothing failed. Never a parser error string:
+    None when there is no path, the file cannot be read or parsed, is a link,
+    is larger than _MAX_OUTPUT_XML_BYTES, or nothing failed. Never a parser error string:
     that would be stored as the reason.
     """
     if not output_xml_path:
+        return None
+    if is_planted(output_xml_path):
+        logger.warning("output.xml is not a plain file — no failure reason read")
         return None
     try:
         size = os.path.getsize(output_xml_path)

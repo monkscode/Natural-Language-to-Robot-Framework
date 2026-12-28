@@ -250,6 +250,19 @@ class TestOutputXmlParser:
         assert result["test_status"] == "error"
         assert "limit" in result["error_message"]
 
+    def test_a_linked_output_xml_is_not_parsed(self, tmp_dir, plant_link):
+        """A test can leave output.xml as a link to a file outside its run folder (TODO row 108)."""
+        from unittest.mock import patch
+        import src.backend.crew_ai.optimization.failure_analyzer as fa
+        target = _write_xml(tmp_dir, PASSING_XML, "target.xml")
+        link = os.path.join(tmp_dir, "output.xml")
+        plant_link(link, target)
+        with patch.object(fa.ElementTree, "parse") as parse:
+            result = OutputXmlParser().parse(link)
+        parse.assert_not_called()
+        assert result["test_status"] == "error"
+        assert "not a plain file" in result["error_message"]
+
     def test_output_xml_at_the_size_limit_is_parsed(self, tmp_dir):
         from unittest.mock import patch
         import src.backend.crew_ai.optimization.failure_analyzer as fa

@@ -65,7 +65,7 @@ and EMPTY_TEST.
 Referenced by: bench/gate_hollow.py (the bench gate's hollow registry),
 api/history_endpoints.py (the History detail's suggestions, via pass_suggestions),
 crew_ai/robot_code_normalizer.py (the text-check rewrite, via check_pass_quality and norm_locator; the row-click
-rewrite, via the ROW_CLICK_* lines it writes),
+rewrite, via the ROW_CLICK_* lines it writes; the value waits, via held_check and is_value_wait),
 crew_ai/optimization/feedback_loop.py and services/workflow_service.py (the learning gate and
 the hint-attribution gate, via hollow_shapes).
 Depends on: bisect, re, dataclasses. Standard library only: importing this module must
@@ -262,6 +262,36 @@ ROW_CLICK_FLAG_OFF = (f"${{{ROW_CLICK_FLAG}}}=", "Set Variable", "${False}")
 ROW_CLICK_FLAG_ON = (f"${{{ROW_CLICK_FLAG}}}=", "Set Variable", "${True}")
 ROW_CLICK_CHECK = ("Should Be True", f"${ROW_CLICK_FLAG}", "msg=No row matched, so the requested click never ran")
 ROW_CLICK_LINES = frozenset({ROW_CLICK_FLAG_OFF, ROW_CLICK_FLAG_ON, ROW_CLICK_CHECK})
+# The lines robot_code_normalizer.add_value_waits writes above a count or a text: wait until the test's own comparison
+# holds, never fail. The checker never reads them either: the test's own check stands below.
+_VALUE_WAIT_HEAD = ("Run Keyword And Ignore Error", "Wait Until Keyword Succeeds")
+_SECONDS = re.compile(r"\d+(?:\.\d+)?s")
+
+
+def held_check(check: tuple[str, ...]) -> tuple[str, ...]:
+    """The cells of a check that must hold twice, one second apart and on a page that has loaded or is 5 s old: one
+    picture that never comes must not hold a right test for a minute."""
+    return ("Run Keywords", *check, "AND", "Sleep", "1s", "AND", "Wait For Function",
+            "document.readyState == 'complete' || performance.now() > 5000", "AND", *check)
+
+
+def is_value_wait(cells: tuple[str, ...]) -> bool:
+    """True for exactly the waits `add_value_waits` and `check_unread_texts` write. Not for the change-wait pair's
+    (`!=    ${x_before}[1]`)."""
+    if len(cells) < 8 or cells[:2] != _VALUE_WAIT_HEAD or not _SECONDS.fullmatch(cells[2]) or cells[3] != "250ms":
+        return False
+    check = cells[4:8]
+    if check[0] == "Run Keywords":
+        check = cells[5:9]
+        return check[0] == "Get Element Count" and cells[4:] == held_check(check)
+    return len(cells) == 8 and (check[0] == "Get Element Count" or (
+        check[0] == "Get Text" and not (check[2] == "!=" and check[3].endswith("}[1]"))))
+
+
+# The last cell of the line robot_code_normalizer.check_unread_texts writes. No check of the test's own: the text may be a
+# whole section, which is never empty.
+UNREAD_TEXT_MESSAGE = "msg=The element shows no text, so there was nothing to check"
+
 # The comment robot_code_normalizer.note_page_counts writes above a count check whose number is the page's, not the
 # request's. A run of such a test is no pass of its request: the bench gate, the sweep and learning look for it.
 PAGE_COUNT_NOTE = "# Your request says {said}, the page showed {shows}"
@@ -380,7 +410,7 @@ def _unfollowable_line(section: str, raw: str, cells: list[str], after_name: boo
 
 def _parse(code: str, unread: list[str] | None = None) -> tuple[dict[str, str], list[_Statement]]:
     """(variables, statements of every test case and user keyword body, in order), without the three row-click
-    guard lines (`ROW_CLICK_LINES`), matched on all their cells after any `...` continuation.
+    guard lines (`ROW_CLICK_LINES`) and the value waits (`is_value_wait`), matched on all their cells after any `...` continuation.
 
     `unread`, when given, receives the class of each line the select rule cannot follow (`_unfollowable_line`, and a
     `Test Template` / `Task Template` setting).
@@ -432,8 +462,8 @@ def _parse(code: str, unread: list[str] | None = None) -> tuple[dict[str, str], 
         statements.append((body, last))
     parsed = []
     for body, cells in statements:
-        if tuple(cells) in ROW_CLICK_LINES:
-            continue  # the framework's own row-click guard: never the test's step
+        if tuple(cells) in ROW_CLICK_LINES or is_value_wait(tuple(cells)) or cells[-1] == UNREAD_TEXT_MESSAGE:
+            continue  # the framework's own lines: never the test's step
         assigned: list[str] = []
         i = 0
         while i < len(cells) - 1 and _ASSIGN.match(cells[i]):

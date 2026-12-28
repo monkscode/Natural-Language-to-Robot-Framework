@@ -5,6 +5,7 @@ as much as the broken ones. Measured 2026-12-23 on 2,428 stored bench runs: no r
 """
 
 import logging
+import time
 from unittest.mock import patch
 
 import pytest
@@ -276,6 +277,16 @@ def test_a_read_checks_its_value_only_when_the_plan_says_so(keyword, value):
 def test_a_should_step_is_a_check_by_its_keyword():
     named, one_word = (_step("Should Contain", value, step_description="The message") for value in ("Order placed", "message"))
     assert missing_checks(_file(_READ), [named, one_word]) == [named]
+
+
+def test_a_long_run_of_backslashes_takes_no_time():
+    """A model that repeats itself writes them, in the plan or in the test: 30,000 took 2 seconds, with the server waiting."""
+    run = "\\" * 40_000
+    plan = [_step("Get Text", f"Order {run}1 placed", "id=a")]
+    start = time.perf_counter()
+    assert missing_checks(_file(_READ), plan) == plan
+    assert missing_checks(_file(_READ, f"Should Contain    ${{t}}    Order {run}1 placed"), plan) == []
+    assert time.perf_counter() - start < 1
 
 
 def test_a_condition_step_names_what_it_compares():
@@ -633,6 +644,7 @@ def test_a_script_is_taken_only_for_the_step_that_was_left_out():
     script = "Evaluate JavaScript    id=zone    (el) => el.tomselect.setValue('1')"
     plan = [*_WANTS, _step("Select Options By", "label=Red", "id=zone-ts", select_id="zone")]
     assert _repaired(script, plan=plan)
+    assert not _repaired(script, script, plan=plan)  # one step, one script
     assert not _repaired(script, plan=_WANTS)
     assert not _repaired(script, plan=plan, before=[*_ACTIVE, "Select Options By    id=zone    label    Red"])
 

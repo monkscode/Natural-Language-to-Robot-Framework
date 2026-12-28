@@ -71,6 +71,7 @@ def _atomic_rewrite(path: Path, content: str, count: int) -> int:
     """
     tmp_path = path.with_name(path.name + ".inlining.tmp")
     try:
+        tmp_path.unlink(missing_ok=True)  # the test may have left a link under this name
         tmp_path.write_text(content, encoding="utf-8")
         os.replace(tmp_path, path)
         return count
@@ -91,7 +92,8 @@ def inline_report_screenshots(run_dir: str | Path) -> int:
     total = 0
     for name in _REPORT_HTML_FILES:
         html_path = run_dir / name
-        if not html_path.is_file():
+        # A link would copy the file it points to into this run's own report.
+        if os.path.islink(html_path) or not html_path.is_file():
             continue
         try:
             html = html_path.read_text(encoding="utf-8")
@@ -147,7 +149,7 @@ def _warn_on_uninlined(run_dir: Path) -> None:
     combined = ""
     for name in _REPORT_HTML_FILES:
         p = run_dir / name
-        if p.is_file():
+        if p.is_file() and not os.path.islink(p):
             try:
                 combined += p.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):

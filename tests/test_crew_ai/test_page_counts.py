@@ -3,6 +3,8 @@
 browser-service is a stand-in here (its answer is given); its own side is tests/test_agent/test_page_count_live.py there.
 """
 
+import time
+
 import pytest
 
 from src.backend.crew_ai.element_identification import (
@@ -73,6 +75,15 @@ def test_any_other_comparison_sends_nothing(text):
 @pytest.mark.parametrize("expression", ["$n == $m", "$a == 5 and $b == 20", "int($price) == 20", "$n == '20'", "20 == 20"])
 def test_an_expression_that_is_more_than_one_name_and_a_number_sends_nothing(expression):
     assert sent(count(None), is_true(expression)) == [None]
+
+
+@pytest.mark.parametrize("expression", ["$" * 2_500 + "x" + "}" * 2_500, "$count" + " " * 40_000 + "<= 5", "$count" + "}" * 60_000],
+                         ids=["nested", "blanks", "brackets"])
+def test_a_long_expression_takes_no_time(expression):
+    """The plan's text has no length limit, and the whole server waits while one is matched (3,000 signs: 2 seconds)."""
+    start = time.perf_counter()
+    assert sent(count(None), is_true(expression)) == [None]
+    assert time.perf_counter() - start < 1
 
 
 @pytest.mark.parametrize("more", [{"loop_type": "FOR"}, {"loop_type": "REPEAT"}, {"condition_type": "IF"},

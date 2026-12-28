@@ -196,6 +196,30 @@ class TestRunDryrunInContainer:
 
         stale.remove.assert_called_once_with(force=True)
 
+    def test_a_linked_output_xml_is_refused_and_a_linked_test_file_is_not_written_through(self, tmp_path, plant_link):
+        client, container = self._client()
+        run_id = "44444444-4444-4444-4444-444444444444"
+        outside = tmp_path / "outside.xml"
+        outside.write_text(_UNKNOWN_KW_XML, encoding="utf-8")
+        dryrun_dir = tmp_path / run_id / "dryrun"
+        dryrun_dir.mkdir(parents=True)
+        plant_link(dryrun_dir / "dryrun.robot", outside)
+
+        def _fake_run(**cfg):
+            plant_link(dryrun_dir / "output.xml", outside)
+            return container
+        client.containers.run.side_effect = _fake_run
+
+        from src.backend.core.artifact_store import LocalArtifactStore
+        with patch.object(ds, "get_artifact_store", return_value=LocalArtifactStore(tmp_path)), \
+             patch.object(ds, "resolve_host_robot_tests_dir", return_value=str(tmp_path)), \
+             patch.object(ds, "normalize_docker_mount_source", side_effect=lambda p: p):
+            with pytest.raises(RuntimeError, match="not a plain file") as err:
+                ds.run_dryrun_in_container(client, run_id, "code")
+        assert "Cilck" not in str(err.value)
+        assert outside.read_text(encoding="utf-8") == _UNKNOWN_KW_XML
+        assert (dryrun_dir / "dryrun.robot").read_text(encoding="utf-8") == "code"
+
     def test_missing_output_xml_raises_infra_failure(self, tmp_path):
         client, container = self._client()
         run_id = "33333333-3333-3333-3333-333333333333"
@@ -868,9 +892,21 @@ class TestExtractAndNormalize:
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("rewrite_secret_fills", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("add_value_waits", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("read_short_numbers", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("make_upload_file", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("rewrite_dialog_lines", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("check_unread_texts", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
     ], ids=["select read rewrite raises", "typed value rewrite raises", "text check rewrite raises",
             "empty loop rewrite raises", "should-be-true message rewrite raises", "row click rewrite raises",
-            "keyword name rewrite raises", "check expression rewrite raises", "opening rewrite raises", "secret fill rewrite raises"])
+            "keyword name rewrite raises", "check expression rewrite raises", "opening rewrite raises", "secret fill rewrite raises",
+            "value wait raises", "short number reader raises", "upload file raises", "dialog line rewrite raises",
+            "unread text check raises"])
     def test_a_read_rewrite_that_raises_leaves_the_code_to_the_rest_of_cleanup(
             self, caplog, failing, raw, still_rewritten):
         with (patch.object(ds, failing, side_effect=RuntimeError("unexpected")),
@@ -939,15 +975,25 @@ class TestExtractAndNormalize:
         # a repair round passes the same cleanup again and must change nothing
         assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out)) == out
 
+    def test_a_message_the_plan_checks_without_words_must_not_be_empty_on_every_round(self):
+        raw = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n"
+               "    Click    id=go\n    ${message}=    Get Text    id=flash\n    Click    id=out")
+        plan = ({"keyword": "Get Text", "step_description": "Check the success message", "found": True, "locator": "id=flash"},)
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw=raw), (), plan)
+        assert "    Get Text    id=flash    !=    ${EMPTY}\n    ${message}=    Get Text    id=flash\n    Should Not Be Empty    ${message}" in out
+        assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out), (), plan) == out
+        assert "Should Not Be Empty" not in ds.extract_and_normalize_robot_code(self._task_output(raw=raw))
+
     def test_the_secret_rewrite_runs_last_in_the_chain(self):
         calls = []
 
         def spy(name):
-            return lambda code: calls.append(name) or code
+            return lambda code, *plan: calls.append(name) or code
 
-        names = ("rewrite_keyword_names", "rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
-                 "rewrite_check_expressions", "rewrite_empty_loop_checks", "rewrite_should_be_true_messages",
-                 "rewrite_row_click_loops", "rewrite_opening", "rewrite_secret_fills")
+        names = ("rewrite_keyword_names", "make_upload_file", "rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
+                 "rewrite_check_expressions", "read_short_numbers", "rewrite_empty_loop_checks", "rewrite_should_be_true_messages",
+                 "rewrite_row_click_loops", "rewrite_opening", "rewrite_dialog_lines", "check_unread_texts",
+                 "add_value_waits", "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
             ds.extract_and_normalize_robot_code(self._task_output(raw=self._SECRET_RAW))
         assert calls == list(names)
@@ -1325,6 +1371,26 @@ class TestRepairLlmIsHandedTheTestWithoutTheRowClickGuard:
         assert out["code"].count("Should Be True    $nlrf_row_clicked") == 1
         assert mock_rc.dryrun.call_args_list[1].args[1] == out["code"]
         assert out["dryrun_status"] == "passed"
+
+
+    def test_the_repair_gets_the_code_without_the_value_waits_too(self):
+        """A wait is the framework's line (add_value_waits): the repair LLM would copy or "fix" it."""
+        from src.backend.crew_ai.robot_code_normalizer import add_value_waits
+
+        bare = self._BARE.split("    @{rows}=")[0] + (
+            "    ${n}=    Get Element Count    css=tr\n    Should Be True    $n == 2    msg=two rows\n    Close Browser")
+        waiting = add_value_waits(bare)
+        assert waiting != bare
+        settings = MagicMock(DRYRUN_ENABLED=True, MAX_DRYRUN_FIXES=1, DRYRUN_TIMEOUT=120)
+        task_output = MagicMock(pydantic=None, json_dict=None, raw=bare.replace("css=tr", "css=li"))
+        with patch.object(ds, "settings", settings), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code", return_value=(task_output, {}, {})) as mock_repair:
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = [self._FAIL, self._PASS]
+            out = ds.validate_and_repair("rid", waiting, "gemini", "m", None)
+        assert mock_repair.call_args.args[1] == bare
+        assert out["code"] == add_value_waits(bare.replace("css=tr", "css=li"))
 
 
 class TestWhatThePlanAskedForIsAskedOnce:

@@ -13,6 +13,7 @@ import litellm
 import pytest
 from crewai.utilities.agent_utils import is_context_length_exceeded
 
+from src.backend.core import provider_errors
 from src.backend.core.provider_errors import friendly_setup_error, friendly_provider_error
 from src.backend.crew_ai.provider_retry import RetryReport, attach_report, cut_answer_error
 from src.backend.crew_ai.tasks import assembly_output_guardrail
@@ -105,19 +106,78 @@ class TestDoesNotMisdiagnose:
         # with roles/aiplatform.user.
         assert friendly_setup_error(Exception(raw)) is None
 
-    def test_a_real_vertex_permission_error_is_still_caught(self):
-        raw = ('VertexAIException - {"error": {"code": 403, "message": "Permission '
-               '\'aiplatform.endpoints.predict\' denied", "status": "PERMISSION_DENIED"}}')
-        msg = friendly_setup_error(Exception(raw))
-        assert msg is not None
-        assert "aiplatform.user" in msg
-
     def test_a_real_rate_limit_is_still_caught(self):
         for raw in ("litellm.RateLimitError: 429 Resource exhausted",
                     'VertexAIException - {"code": 429, "status": "RESOURCE_EXHAUSTED"}'):
             msg = friendly_setup_error(Exception(raw))
             assert msg is not None, raw
             assert "rate" in msg.lower() or "quota" in msg.lower()
+
+
+def _google(code, message, status, exc=litellm.BadRequestError):
+    body = f'{{\n  "error": {{\n    "code": {code},\n    "message": "{message}",\n    "status": "{status}"\n  }}\n}}\n'
+    return exc(message=f"Vertex_aiException BadRequestError - {body}", model="gemini-3.8-flash", llm_provider="vertex_ai")
+
+
+class TestGooglesOwnWords:
+    """An answer without a sentence of ours is shown as Google wrote it, without the project and the account."""
+
+    # the first is the answer of 2026-12-28, with another project number
+    @pytest.mark.parametrize(("message", "shown"), [
+        ("Spend cap breached for project: projects/1000000000001 for service: aiplatform.googleapis.com. Correlation id: -292692078987162845",
+         "Spend cap breached for project: [hidden] for service: aiplatform.googleapis.com. Correlation id: [hidden]"),
+        ("Permission 'aiplatform.endpoints.predict' denied on resource '//aiplatform.googleapis.com/projects/my-shop/locations/global/x' (or it may not exist).",
+         "Permission 'aiplatform.endpoints.predict' denied on resource '//aiplatform.googleapis.com/[hidden]/locations/global/x' (or it may not exist)."),
+        ("Account robot@my-shop.iam.gserviceaccount.com of project #my-shop-12 is off, see https://console.cloud.google.com/iam?project=my-shop-12 now",
+         "Account [hidden] of project #[hidden] is off, see https://console.cloud.google.com/iam now"),
+        ("The project my-shop-12 is closed. If this project was closed recently, wait.",
+         "The project [hidden] is closed. If this project was closed recently, wait."),
+        (r"The value \"high\" is\nnot allowed", 'The value "high" is not allowed'),
+        (r"The value \u201chigh\u201d is not allowed", "The value \u201chigh\u201d is not allowed"),
+        (r"The model\'s value is\nnot allowed", "The model's value is not allowed"),  # no JSON escape
+        ("Permission denied on resource project otherproject.", "Permission denied on resource project [hidden]."),
+        ("Permission denied on resource project example.com:my-shop.", "Permission denied on resource project [hidden]."),
+        (r"Permission denied on resource project \u0027otherproject\u0027.", "Permission denied on resource project '[hidden]'."),
+        ("The resource project is not found.", "The resource project is not found."),
+    ])
+    def test_the_words_without_the_names(self, message, shown):
+        exc = _google(403, message, "PERMISSION_DENIED")
+        assert friendly_setup_error(exc, "vertex") is None
+        assert friendly_provider_error(exc) == f"The model provider refused this request (HTTP 403): {shown}"
+
+    @pytest.mark.parametrize(("message", "shown"), [
+        ("The originating IP address of the call (203.0.113.57) violates this restriction.", "The originating IP address of the call ([hidden]) violates this restriction."),
+        ("The call from 2401:4900:1c2a:77f1::1 is refused.", "The call from [hidden] is refused."),
+        ("The call from 2600::1234 is refused.", "The call from [hidden] is refused."),
+        ("The billing account 01A2B3-4C5D6E-F7A8B9 is not open.", "The billing account [hidden] is not open."),
+        ("Permission denied on resource project myshop.", "Permission denied on resource project [hidden]."),
+        ("Access to `myshop` was denied.", "Access to `[hidden]` was denied."),
+        # what helps the user stays
+        ("The input token count (1250000) exceeds the maximum number of tokens allowed (1048576).", None),
+        ("models/gemini-3.8-flash is not found for API version v1beta at 10:18:49.", None),
+        ("Your project has been denied access. Please contact support.", None),
+    ])
+    def test_addresses_and_our_own_project_are_hidden_and_limits_are_not(self, message, shown, monkeypatch):
+        monkeypatch.setattr(provider_errors.settings, "VERTEXAI_PROJECT", "myshop")
+        said = friendly_provider_error(_google(400, message, "INVALID_ARGUMENT"))
+        assert said == f"The model provider refused this request (HTTP 400): {shown or message}"
+
+    def test_a_key_in_the_words_is_masked(self):
+        assert "AIzaSy" not in friendly_provider_error(_google(400, "bad call ?key=AIzaSy" + "C" * 33, "INVALID_ARGUMENT"))
+
+    def test_a_long_key_block_is_masked_whole(self):
+        block = "-----BEGIN PRIVATE KEY-----" + "Qk1F" * 600 + "-----END PRIVATE KEY-----"
+        assert "Qk1F" not in friendly_provider_error(_google(400, f"bad value {block}", "INVALID_ARGUMENT"))
+
+    def test_known_answers_keep_their_sentence(self):
+        assert friendly_setup_error(Exception(VERTEX_BILLING_DISABLED)).startswith("This Google Cloud project needs billing")
+        gone = _google(503, "The service is currently unavailable.", "UNAVAILABLE", litellm.ServiceUnavailableError)
+        assert friendly_provider_error(gone).startswith("The model provider did not answer.")
+
+    def test_a_host_behind_openrouter_is_not_quoted(self):
+        exc = _google(403, "Spend cap breached for project: projects/other-company", "PERMISSION_DENIED")
+        exc.llm_provider = "openrouter"
+        assert friendly_provider_error(exc) is None
 
 
 class TestPassthrough:

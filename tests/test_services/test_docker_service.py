@@ -404,6 +404,28 @@ def test_an_output_xml_the_scrub_grows_past_the_limit_is_never_parsed(tmp_path):
     assert not parse.called
 
 
+@pytest.mark.parametrize("env", [None, {"NLRF_SECRET_PW": _MARK}], ids=["plain", "secrets"])
+@pytest.mark.parametrize("name", ["output.xml", "log.html", "report.html"])
+def test_a_linked_report_file_is_refused_before_any_read(tmp_path, plant_link, name, env):
+    # TODO row 108: the test container writes its own run folder, so it can leave output.xml as a link. The
+    # target here is valid XML that says PASS: read, it would turn the run green and reach the user's log.
+    outside = tmp_path / "outside.xml"
+    outside.write_text('<robot><suite name="TARGET_TEXT"><test name="T"><status status="PASS"/></test></suite>'
+                       '<statistics><total><stat pass="1" fail="0">All</stat></total></statistics></robot>')
+    before = outside.read_bytes()
+    (tmp_path / "r1").mkdir()
+    plant_link(tmp_path / "r1" / name, outside)
+    with patch.object(docker_service.ET, "parse", wraps=docker_service.ET.parse) as parse:
+        out, _ = _secret_run(tmp_path, env=env, scrub=MagicMock(return_value=[]),
+                             wait=lambda *a, **k: {"StatusCode": 0}, write_xml=name != "output.xml")
+    assert isinstance(out, RuntimeError)
+    assert f"After the test, {name} was not a plain file" in str(out)
+    assert "TARGET_TEXT" not in str(out)
+    assert not parse.called
+    assert not os.path.lexists(tmp_path / "r1" / name)  # the next run of this id starts clean
+    assert outside.read_bytes() == before
+
+
 def test_system_error_text_masks_the_startup_logs(tmp_path, caplog):
     out, _ = _secret_run(
         tmp_path, env={"NLRF_SECRET_PW": _MARK}, scrub=MagicMock(return_value=[]),

@@ -1557,13 +1557,22 @@ class RunRegistry:
         qualified and on a storage failure (logged, never raised), like
         set_status. A run closed by
         mistake and finished later is corrected by its own set_status, which
-        writes status and message exactly."""
+        writes status and message exactly.
+
+        SKIP LOCKED: a row another transaction holds (a move into a folder
+        writes several) is left for the next sweep. The sweep holds rows in
+        its own scan order, so waiting for one could deadlock with that move;
+        a move never touches status or updated_at, so the row qualifies again.
+        Locking `tests` first, as the movers do, would not cover a run that
+        died while generating: it has no test."""
         try:
             with self._pool.connection() as conn:
                 cur = conn.execute(
                     "UPDATE test_runs SET status = 'error', updated_at = now(), "
-                    "error_message = %s WHERE status = 'running' "
+                    "error_message = %s WHERE run_id IN "
+                    "(SELECT run_id FROM test_runs WHERE status = 'running' "
                     "AND updated_at < now() - make_interval(secs => %s) "
+                    "FOR NO KEY UPDATE SKIP LOCKED) "
                     "RETURNING run_id",
                     (ABANDONED_RUN_MESSAGE, older_than_s),
                 )

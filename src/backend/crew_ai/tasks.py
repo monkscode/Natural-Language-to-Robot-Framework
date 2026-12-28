@@ -555,12 +555,15 @@ class RobotTasks:
         """
         included_blocks = list(_ALL_CONDITIONAL_BLOCKS)
         steps_json_for_prompt = identified_steps_json
+        tab_rules = ""
         try:
             payload = json.loads(identified_steps_json)
             steps = payload.get("steps") if isinstance(payload, dict) else None
             if isinstance(steps, list) and all(isinstance(s, dict) for s in steps):
                 included_blocks = select_conditional_blocks(steps)
                 steps_json_for_prompt = json.dumps({"steps": slim_steps_view(steps)})
+                if any(step.get("line") for step in steps):
+                    tab_rules = self.library_context.new_tab_rules
             else:
                 logger.warning(
                     "PROMPT COMPOSER: unexpected steps JSON shape — failing "
@@ -597,6 +600,7 @@ class RobotTasks:
             f"{self._get_task_hints('assembler')}"
             f"{PromptComponents.ASSEMBLY_OUTPUT_RULES}\n"
             f"{rule_sections}\n"
+            f"{tab_rules}"
             f"{libraries_section}"
             "--- TEST STEPS WITH LOCATORS (deterministic element identification) ---\n"
             "Extract the steps array from the 'steps' key to generate Robot Framework code.\n"

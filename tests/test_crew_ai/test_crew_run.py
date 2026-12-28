@@ -145,17 +145,20 @@ class TestRunCrewReturnShape:
     assertion below still holds.
     """
 
-    def test_returns_fourteen_member_tuple(self):
-        """Success path: a 14-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps
-        the 13th, page_counts the 14th)."""
+    def test_returns_seventeen_member_tuple(self):
+        """Success path: a 17-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps
+        the 13th, page_counts the 14th, page_error the 15th, idle_enters the 16th, dialogs the 17th)."""
         result, _ = _run_crew_with_mocks()
         assert isinstance(result, tuple)
-        assert len(result) == 14
+        assert len(result) == 17
         assert result.secret_fields is result[10]
         assert result.option_cells is result[11]
         assert result.plan_steps is result[12]
         assert result.plan_steps == tuple(_IDENTIFICATION_RESULT["steps"])  # what the assembler was given
         assert result.page_counts is result[13] and result.page_counts == ()
+        assert result.page_error is result[14] is None
+        assert result.idle_enters is result[15] and result.idle_enters == ()
+        assert result.dialogs is result[16] and result.dialogs == ()
 
     def test_named_access_matches_positional(self):
         """It is a NamedTuple: names and indices address the same members."""
@@ -345,6 +348,27 @@ class TestRunCrewElementStage:
         assert result.page_counts == tuple(entries)
         call = mocks["tasks"].assemble_code_task.call_args
         assert "page_counts" not in (call.kwargs.get("identified_steps_json") or call.args[1])
+
+    def test_the_first_pages_error_travels_beside_the_steps(self):
+        result, mocks = _run_crew_with_mocks(
+            identification_result={**_IDENTIFICATION_RESULT, "page_error": 404})
+        assert result.page_error == 404
+        call = mocks["tasks"].assemble_code_task.call_args
+        assert "page_error" not in (call.kwargs.get("identified_steps_json") or call.args[1])
+
+    def test_an_enter_that_changed_nothing_travels_beside_the_steps(self):
+        result, mocks = _run_crew_with_mocks(
+            identification_result={**_IDENTIFICATION_RESULT, "idle_enters": ["search field"]})
+        assert result.idle_enters == ("search field",)
+        call = mocks["tasks"].assemble_code_task.call_args
+        assert "idle_enters" not in (call.kwargs.get("identified_steps_json") or call.args[1])
+
+    def test_the_unanswered_dialogs_travel_beside_the_steps(self):
+        asked = [{"kind": "confirm", "description": "Delete button"}]
+        result, mocks = _run_crew_with_mocks(identification_result={**_IDENTIFICATION_RESULT, "dialogs": asked})
+        assert result.dialogs == tuple(asked)
+        call = mocks["tasks"].assemble_code_task.call_args
+        assert "dialogs" not in (call.kwargs.get("identified_steps_json") or call.args[1])
 
     def test_identify_elements_failure_propagates(self):
         """identify_elements itself never raises on tool errors (contract),

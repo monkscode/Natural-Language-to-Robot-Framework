@@ -1232,6 +1232,20 @@ class TestOtherVerdictsAtTheResultSite:
         assert calls == [call(_RUN_ID, "error", None)]
 
 
+def test_the_test_file_is_never_written_through_a_link_the_last_run_left(tmp_path, plant_link):
+    """Run clicks reuse the run id, and the last run could write this folder (TODO row 108)."""
+    outside = tmp_path / "outside.py"
+    outside.write_text("keep", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    plant_link(run_dir / "test.robot", outside)
+
+    _drive_execution(run_dir, body=_runner_body("passed", None), code="*** Test Cases ***")
+
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert (run_dir / "test.robot").read_text(encoding="utf-8") == "*** Test Cases ***"
+
+
 class TestSaveFailureRecordsTheReason:
     """The :1354 site: the text is built once, before the write, and reused."""
 

@@ -750,7 +750,7 @@ class TestBuildElements:
     def test_the_writer_still_gets_the_whole_path(self):
         upload = _step("Upload File By Selector", description="choose file input", value="/a/b/cv.pdf")
         sent = []
-        result = identify_elements([OPEN, upload], "q", run_tool=lambda elements, *_: sent.extend(elements) or {
+        result = identify_elements([OPEN, upload], "Upload /a/b/cv.pdf", run_tool=lambda elements, *_: sent.extend(elements) or {
             "status": "success", "locator_mapping": {"elem_1": _mapping_entry()}})
         assert (sent[0]["value"], result["steps"][1]["value"]) == ("cv.pdf", "/a/b/cv.pdf")
 
@@ -3012,7 +3012,7 @@ def _run(elements, response, store=None, org="org-1"):
 
     with patch(f"{_SECRETS}.org_of", return_value=org) as org_of, \
             patch(f"{_SECRETS}.get_values", return_value=store or {}) as get_values:
-        out = _fetch_locator_mapping(elements, "https://x.test", "q", runner)
+        out, _ = _fetch_locator_mapping(elements, "https://x.test", "q", runner)
     return out, sent, org_of, get_values, kwargs
 
 
@@ -3414,7 +3414,7 @@ def test_runner_exception_with_a_value_logs_type_and_masked_text_without_traceba
 def test_runner_exception_without_secrets_keeps_the_traceback_log(caplog):
     structlog.contextvars.clear_contextvars()
     with caplog.at_level(logging.ERROR, logger="src.backend.crew_ai.element_identification"):
-        out = _fetch_locator_mapping(
+        out, _ = _fetch_locator_mapping(
             [{"id": "e", "value": "shoes"}], "u", "q",
             lambda e, u, q: (_ for _ in ()).throw(RuntimeError("boom")))
     assert out == {}
@@ -3955,3 +3955,70 @@ class TestTheRequestsAddressIsOpened:
     ])
     def test_every_other_plan_keeps_its_address(self, request_text, plan):
         assert self._opened(request_text, *(_step("Go To", value=value) for value in plan))[1] == plan
+
+
+class TestTheAnswerToADialog:
+    """The plan's dialog step reaches browser-service, so its browser answers as the test will (demo run w02)."""
+
+    ASK = {"keyword": "Click", "element_description": "ask button"}
+    READ = {"keyword": "Get Text", "element_description": "result text"}
+
+    @staticmethod
+    def dialogs(*steps):
+        return [e.get("dialog") for e in build_elements([OPEN, *steps])[0]]
+
+    @pytest.mark.parametrize("value, sent", [
+        ("accept", {"action": "accept"}),
+        ("Dismiss", {"action": "dismiss"}),
+        ("action=accept", {"action": "accept"}),
+        ("accept    prompt_input=Ann Lee", {"action": "accept", "text": "Ann Lee"}),
+        ("action=accept prompt_input=Ann", {"action": "accept", "text": "Ann"}),
+        ("accept, Ann", {"action": "accept", "text": "Ann"}),
+        ("accept the dialog", None),
+        ("accept    prompt_input={{NAME}}", None),
+        ("accept    prompt_input=${name}", None),
+        ("", None),
+        (None, None),
+    ])
+    def test_the_words_of_the_step(self, value, sent):
+        step = {"keyword": "Handle Future Dialogs", "value": value}
+        assert self.dialogs(step, self.ASK, self.READ) == [sent, sent]
+
+    def test_it_holds_until_the_next_one(self):
+        yes, no = ({"keyword": "Handle Future Dialogs", "value": v} for v in ("accept", "dismiss"))
+        other = {"keyword": "Click", "element_description": "delete button"}
+        assert self.dialogs(self.READ, yes, self.ASK, no, other) == [
+            {"action": "accept"}, {"action": "accept"}, {"action": "dismiss"}]
+
+    def test_named_after_the_click(self):
+        step = {"keyword": "Wait For Alert", "value": "dismiss"}
+        assert self.dialogs(self.ASK, step, self.READ) == [{"action": "dismiss"}] * 2
+
+    @pytest.mark.parametrize("first, own", [("accept", "dismiss"), ("dismiss", "accept    prompt_input=Ann")])
+    def test_the_answer_named_right_after_a_click_beats_the_one_for_all_and_only_there(self, first, own):
+        every = {"keyword": "Handle Future Dialogs", "value": first}
+        one = {"keyword": "Wait For Alert", "value": own}
+        other = {"keyword": "Click", "element_description": "delete button"}
+        lasts, once = {"action": first}, self.dialogs(self.ASK, one)[0]
+        assert once["action"] != first
+        assert self.dialogs(every, self.ASK, one, other, self.READ) == [once, lasts, lasts]
+        assert self.dialogs(every, other, self.READ, one, self.ASK)[0] == lasts  # not right after a click
+
+    def test_a_second_click_on_the_element_does_not_change_the_first_ones_answer(self):
+        every = {"keyword": "Handle Future Dialogs", "value": "accept"}
+        no, yes = ({"keyword": "Wait For Alert", "value": v} for v in ("dismiss", "accept"))
+        assert self.dialogs(every, self.ASK, self.ASK, no) == [{"action": "accept"}]
+        assert self.dialogs(self.ASK, yes, self.ASK, no) == [{"action": "accept"}]
+
+    def test_each_click_with_an_answer_of_its_own_gives_that_one(self):
+        no, yes = ({"keyword": "Wait For Alert", "value": v} for v in ("dismiss", "accept"))
+        other = {"keyword": "Click", "element_description": "delete button"}
+        assert self.dialogs(self.ASK, no, other, yes) == [{"action": "dismiss"}, {"action": "accept"}]
+
+    def test_a_dialog_is_no_element(self):
+        step = {"keyword": "Handle Future Dialogs", "value": "accept", "element_description": "confirm box"}
+        elements, ids = build_elements([OPEN, step, self.ASK])
+        assert [e["description"] for e in elements] == ["ask button"] and list(ids) == [2]
+
+    def test_a_plan_without_one_sends_nothing(self):
+        assert all("dialog" not in e for e in build_elements([OPEN, self.ASK, self.READ])[0])

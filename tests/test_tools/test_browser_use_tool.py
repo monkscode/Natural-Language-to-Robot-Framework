@@ -80,14 +80,35 @@ def tool(mock_settings):
     return BatchBrowserUseTool()
 
 
-def _run_mapping(tool, element_results):
-    """Drive _run() with mocked HTTP and return only the locator_mapping."""
+def _run_tool(tool, element_results, **results):
+    """Drive _run() with mocked HTTP; `results` are more fields of browser-service's answer."""
     elements = [{"id": r["element_id"], "description": "test element"} for r in element_results]
+    completed = _completed_response(element_results)
+    completed["data"]["results"].update(results)
     with patch.object(BatchBrowserUseTool, "_health_check_with_retry", return_value=True), \
          patch("tools.browser_use_tool.requests.post", return_value=_mock_post_202()), \
-         patch.object(BrowserUseAPI, "query_task_status", return_value=_completed_response(element_results)):
-        response = tool._run(elements=elements, url="https://example.com")
-    return response["locator_mapping"]
+         patch.object(BrowserUseAPI, "query_task_status", return_value=completed):
+        return tool._run(elements=elements, url="https://example.com")
+
+
+def _run_mapping(tool, element_results):
+    """Drive _run() with mocked HTTP and return only the locator_mapping."""
+    return _run_tool(tool, element_results)["locator_mapping"]
+
+
+def test_the_status_of_the_opened_page_is_passed_on(tool):
+    """An older browser-service sends none."""
+    found = [_found("elem_1", "id=go")]
+    assert _run_tool(tool, found, page_status=404)["page_status"] == 404
+    assert _run_tool(tool, found)["page_status"] is None
+
+
+def test_the_dialogs_nobody_answered_are_passed_on(tool):
+    """For an element not found too; an older browser-service sends none."""
+    mapping = _run_mapping(tool, [_found("elem_1", "id=go", dialogs=["confirm"]),
+                                  {"element_id": "elem_2", "found": False, "dialogs": ["prompt"]}, _found("elem_3", "id=a")])
+    assert mapping["elem_1"]["dialogs"] == ["confirm"] and mapping["elem_2"]["dialogs"] == ["prompt"]
+    assert "dialogs" not in mapping["elem_3"]
 
 
 # ─── locator_mapping: found entries ──────────────────────────────────────────
@@ -244,6 +265,13 @@ class TestLocatorMappingFoundEntries:
         ])
         got = [{k: v for k, v in mapping[e].items() if k.startswith("page_")} for e in ("elem_1", "elem_2", "elem_3")]
         assert got == [{"page_count": 55, "page_count_sure": True}, {"page_count": 1, "page_count_sure": False}, {}]
+
+    def test_the_browser_ais_own_step_is_carried_only_when_sent(self, tool):
+        own = {"action": "click", "instead_of": "press Enter", "best_locator": "id=go"}
+        mapping = _run_mapping(tool, [
+            _found("elem_1", "id=q", own_step=own), _found("elem_2", "id=q2", idle_enter=True), _found("elem_3", "id=x")])
+        got = [{k: v for k, v in mapping[e].items() if k in ("own_step", "idle_enter")} for e in ("elem_1", "elem_2", "elem_3")]
+        assert got == [{"own_step": own}, {"idle_enter": True}, {}]
 
     def test_came_back_never_carried_on_a_not_found_entry(self, tool):
         result = _not_found("elem_1")
@@ -429,6 +457,14 @@ class TestLocatorMappingMixedBatch:
         mapping = _run_mapping(tool, results)
         assert mapping["elem_3"]["found"] is False
         assert "dropdown_framework" not in mapping["elem_3"]
+
+    def test_the_tab_marks_pass_through_only_when_sent(self, tool):
+        results = [_found("elem_1", "id=a", tab=1), _found("elem_2", "id=b", tab=2, tab_opened_by="elem_1"),
+                   _found("elem_3", "id=c")]
+        mapping = _run_mapping(tool, results)
+        assert mapping["elem_1"]["tab"] == 1 and "tab_opened_by" not in mapping["elem_1"]
+        assert (mapping["elem_2"]["tab"], mapping["elem_2"]["tab_opened_by"]) == (2, "elem_1")
+        assert "tab" not in mapping["elem_3"]
 
 
 # ─── identify_s phase instrumentation (2026-07-26 efficiency check) ──────────

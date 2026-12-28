@@ -35,12 +35,12 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies fourteen smaller deterministic rules defined
+The same cleanup step also applies nineteen smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
 `rewrite_visibility_checks_to_wait`, `rewrite_keyword_names`, `rewrite_select_text_reads`,
-`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `rewrite_empty_loop_checks`,
-`rewrite_should_be_true_messages`, `rewrite_row_click_loops`, `rewrite_opening`, and with the plan
-`type_planned_texts` and `read_box_states`.
+`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `read_short_numbers`, `rewrite_empty_loop_checks`,
+`rewrite_should_be_true_messages`, `rewrite_row_click_loops`, `rewrite_opening`, `rewrite_dialog_lines`, and with the plan
+`type_planned_texts`, `make_upload_file`, `read_box_states`, `check_unread_texts` and `add_value_waits`.
 The org-secret rules have their own section: `link_secret_fields` (right after the keyword names, #166),
 `rewrite_secret_fills` (last, #131), `restore_secret_placeholders` (for the repair LLM) and
 `typed_secret_names` (the workflow's secret-not-typed signal).
@@ -51,7 +51,8 @@ browser-service marked as changed by an earlier action, and
 `remove_change_waits` is its exact inverse. `insert_change_waits` runs after
 generation and after every dryrun repair; `remove_change_waits` hands the repair
 LLM and the learning system the test without the pair. `remove_row_click_guard`
-does the same for the three lines `rewrite_row_click_loops` writes.
+does the same for the three lines `rewrite_row_click_loops` writes and for the waits of `add_value_waits` and `check_unread_texts`.
+`remove_tab_switches` hands learning the test without the lines that move it to another tab.
 `note_page_counts` runs last of all, on the finished test: a comment above each
 count check whose number is the page's and not the request's.
 
@@ -62,11 +63,11 @@ Referenced by:
     src.backend.services.workflow_service.run_agentic_workflow
         (insert_change_waits after generation, typed_secret_names and note_page_counts after the gate)
     src.backend.services.workflow_service._stream_docker_execution
-        (remove_change_waits and remove_row_click_guard for the learning hand-off)
+        (remove_change_waits, remove_row_click_guard and remove_tab_switches for the learning hand-off)
 
 Depends on:
     src.backend.core.pass_quality
-        (check_pass_quality, norm_locator, the ROW_CLICK_* guard lines, PAGE_COUNT_NOTE — standard library only)
+        (check_pass_quality, norm_locator, the ROW_CLICK_* guard lines, the value-wait lines, PAGE_COUNT_NOTE — standard library only)
 """
 
 import ast
@@ -89,8 +90,11 @@ from src.backend.core.pass_quality import (
     ROW_CLICK_FLAG_OFF,
     ROW_CLICK_FLAG_ON,
     ROW_CLICK_LINES,
+    UNREAD_TEXT_MESSAGE,
     _whole_numbers,
     check_pass_quality,
+    held_check,
+    is_value_wait,
     norm_locator,
 )
 
@@ -2965,6 +2969,591 @@ def rewrite_row_click_loops(robot_code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Shortened numbers: a page that shows "12k" means about 12,000. The number line
+# of the prompt (VALIDATION_RULES) read it as 12, and "12k (12k)" not at all.
+# Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+# That line, whatever the variable. A test keeps the two texts the same.
+_NUMBER_LINE = ("float(''.join((re.fullmatch('[^0-9−-]*([−-]?)[^0-9 −-]{0,3}(?<![^A-Za-z][.])(?<!^[.])([0-9]+(?:(?:,[0-9]{2,3})*"
+                ",[0-9]{3})?(?:[.][0-9]+)?)(?<![0-9][.][0-9]{3})[^0-9]*', $NAME) or {}['not one clear number: ' + $NAME])"
+                ".groups()).replace(',', ''))")
+_NUMBER_LINE_RE = re.compile(re.escape(_NUMBER_LINE).replace(r"\$NAME", r"\$(\w+)", 1).replace(r"\$NAME", r"\$\1"))
+# The letters that may follow a k or an M inside one word (`499 Kč`, `12 Käufer`, `5 kΩ`): Latin with its accents, Greek,
+# Cyrillic. Not all of Python's: Chinese or Korean puts its word right behind the number (`12k人` is 12,000 people).
+_LETTERS = "A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u052f\u1e00-\u1ffc"
+# Right behind the number: a sign that it is a shortened one. `5 km`, `3 kB`, `12MB`, `4 m` are none.
+_NO_SHORT_NUMBER = (f"(?![^0-9A-Za-z]?(?:[kKM](?![{_LETTERS}])|(?i:thousand|tsd|million|mio|billion|bn|mrd)))")
+# The whole text holds one shortened number, once or several times the same: `Star12k\n(12k)`, `3,4 Mio. Aufrufe`.
+_SHORT_NUMBER = ("^[^0-9−-]*(?<![.,])(?P<n>[0-9]{1,3}(?:[.,][0-9]{1,2})?)(?P<s>[kKM]|[^0-9A-Za-z]?(?i:thousand|tsd|million|mio)[.]?)"
+                 f"(?![{_LETTERS}])(?:[^0-9−-]+(?P=n)(?P=s)(?![{_LETTERS}]))*[^0-9−-]*(?!(?s:.))")
+_LIMIT_CHECK_RE = re.compile(r"\$\{?(\w+)\}?\s*(<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
+
+
+def _short_number_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number of each number line -> that line, refusing a shortened number or reading it for its one comparison."""
+    rewrites = {}
+    for test in suite.tests:
+        for step in test.steps:
+            match = _NUMBER_LINE_RE.fullmatch(step.args[0]) if step.keyword == "evaluate" and len(step.args) == 1 else None
+            if match is None or step.continued or not step.scalar_assign:
+                continue
+            text, (number,) = match[1], step.assigns
+            others = [n for n in test.line_nos if n != step.line_no and _mentions_variable(suite.lines[n], number)]
+            checks = [other for other in test.steps if other.line_no in others and other.keyword == "should be true"]
+            limit = _LIMIT_CHECK_RE.fullmatch(checks[0].args[0].strip()) if len(others) == len(checks) == 1 and checks[0].args else None
+            read = f"${text}"
+            if limit and _canon_variable(limit[1]) == number:
+                # Rounded or cut, the page's number is less than one step of its last digit away. `10k+` may be any larger one.
+                proved = f"round(n * s) {limit[2]} {limit[3]}" if limit[2].startswith(">") else "False"
+                read = (f"re.sub('{_SHORT_NUMBER}', lambda m: (lambda n, s: str(round(n * s)) if ({proved} if any(m['n'] + m['s'] + p in m[0] for p in ('+', ' +')) "
+                        f"else abs(n * s - {limit[3]}) >= s / 10 ** len(m['n'].replace(',', '.').partition('.')[2])) "
+                        "else m[0])(float(m['n'].replace(',', '.')), "
+                        f"1000000 if 'm' in m['s'].lower() else 1000), {read})")
+            parts = list(step.parts)
+            parts[step.arg_idx[0]] = step.args[0].replace("[^0-9]*', ", f"{_NO_SHORT_NUMBER}[^0-9]*', ").replace(f"${text})", f"{read})", 1)
+            rewrites[step.line_no] = "".join(parts) + step.eol
+    return rewrites
+
+
+def read_short_numbers(robot_code: str) -> str:
+    """Let the prompt's number line read `12k`, `1.2M`, `3,4 Mio.`, `12 thousand` where that is plain, and refuse them elsewhere.
+
+    The line read "12k" as 12: `Should Be True    ${n} < 5000` passed on a page that shows twelve thousand. Now it stops
+    there with its own error ("not one clear number: 12k"), and reads the number only when its one use in the test is
+    `<`, `<=`, `>` or `>=` with a number it is clearly on one side of: 12k is somewhere around 12,000, so it is more than
+    5000 and is refused for more than 12,000, for `==`, `!=`, and for another value read from the page. `10k+` is 10,000 or
+    any number above it: read for `>` and `>=` where 10,000 is enough, refused for `<` and `<=`.
+    Not shortened numbers: a unit (`5 km`, `3 kB`, `12MB`, `4 m`). Refused as unclear: a letter with a space before it
+    (`12 k`, `40 M`), `1,200k`, two different numbers, billions.
+    Left alone: a number line that is not the prompt's, letter for letter. Idempotent.
+    """
+    if "not one clear number" not in (robot_code or ""):
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(robot_code, suite, _short_number_rewrites(suite), ("Evaluate", "Should Be True"),
+                           "Short number reader", "number line(s)", "know 12k and 1.2M (signal: short-number)")
+
+
+# ---------------------------------------------------------------------------
+# Value waits: `Get Element Count` answers at once, `Get Elements` as soon as
+# one element is there, `Get Text` as soon as its element is there. A line that
+# waits and can never fail goes above the read, with the test's own comparison.
+# Runs on the shared suite reader above; pass_quality.is_value_wait knows the lines.
+# ---------------------------------------------------------------------------
+
+_COUNT_KEYWORD = "Get Element Count"
+# What it writes and every keyword whose meaning the rule reads: a file defining one of them is left alone.
+_VALUE_WAIT_GUARD = (
+    _COUNT_KEYWORD, "Get Elements", "Get Length", "Get Text", "Sleep", "Wait For Function", "Run Keywords",
+    "Run Keyword And Ignore Error", "Wait Until Keyword Succeeds", "Should Be True", "Should Be Equal",
+    "Should Be Equal As Integers", "Should Be Equal As Numbers", "Should Be Equal As Strings", "Should Not Be Equal",
+    "Should Not Be Equal As Integers", "Should Not Be Equal As Numbers", "Should Not Be Equal As Strings",
+    "Length Should Be", "Should Be Empty", "Should Contain", "Should Not Contain", "Should Match Regexp",
+)
+_KEPT_COUNT_TIMEOUT = "5s"  # a count kept for later may truly be 0: that costs these seconds, never the test
+_COMPARISONS = {
+    "==": "==", "equal": "==", "equals": "==", "should be": "==", "!=": "!=", "inequal": "!=", "should not be": "!=",
+    "<": "<", "less than": "<", ">": ">", "greater than": ">", "<=": "<=", ">=": ">=",
+}
+_EQUAL_CHECKS = {f"should{no} be equal{kind}": "!=" if no else "==" for no in ("", " not")
+                 for kind in ("", " as integers", " as numbers", " as strings")}
+_TEXT_CHECKS = {"should match regexp": "matches", "should contain": "contains", "should not contain": "not contains",
+                "should be equal": "==", "should be equal as strings": "=="}
+_VARIABLE_USE_RE = re.compile(r"\$\{([^{}]*)\}|\$([A-Za-z_]\w*)")
+_PLAIN_COMPARISON_RE = re.compile(r"value (==|!=|<=|>=|<|>) (\d+)")
+
+
+def _block_paths(steps: list[_Step]) -> list[tuple[int, ...]] | None:
+    """For each step the openers of the blocks it stands in (each branch of an IF is a block of its own); None when the
+    ENDs do not fit. An IF with more than its condition is a one-line IF and opens nothing."""
+    path: list[int] = []
+    paths = []
+    for i, step in enumerate(steps):
+        marker = "" if step.keyword_idx is None else step.parts[step.keyword_idx].strip()
+        if marker in ("END", "ELSE", "ELSE IF", "EXCEPT", "FINALLY"):
+            if not path:
+                return None
+            path.pop()
+        paths.append(tuple(path))
+        if marker in ("FOR", "WHILE", "GROUP", "TRY", "ELSE", "ELSE IF", "EXCEPT", "FINALLY") or (
+                marker == "IF" and len(step.args) == 1):
+            path.append(i)
+    return None if path else paths
+
+
+def _count_condition(step: _Step, name: str, is_list: bool) -> str | None:
+    """What a check line asks of the count in variable `name` (or of that list's length), as Python about `value`;
+    None for a check this rule does not read."""
+    def is_name(cell: str) -> bool:
+        ref = re.fullmatch(r"[$@]\{([^{}]+)\}", cell)
+        return ref is not None and _canon_variable(ref.group(1)) == name
+
+    if step.prefix not in _BUILTIN_PREFIXES | {"collections"} or not step.args:
+        return None
+    if step.keyword == "should be true":
+        use = r"\$(?:\{([^{}]*)\}|([A-Za-z_]\w*))"
+        condition = re.sub(rf"\blen\(\s*{use}\s*\)" if is_list else use,
+                           lambda m: "value" if _canon_variable(m[1] or m[2] or "") == name else m[0], step.args[0])
+        return None if _mentions_variable(condition, name) else condition
+    if is_list and step.keyword == "should be empty" and is_name(step.args[0]):
+        return "value == 0"
+    if len(step.args) < 2:
+        return None
+    if is_list:
+        other = step.args[1] if step.keyword == "length should be" and is_name(step.args[0]) else ""
+        operator = "=="
+    else:
+        operator = _EQUAL_CHECKS.get(step.keyword)
+        at = next((n for n in (0, 1) if is_name(step.args[n])), None)
+        if operator is None or at is None:
+            return None
+        other = step.args[1 - at]
+        if other.isdecimal() and not step.keyword.endswith(("integers", "numbers", "strings")):
+            return None  # `Should Be Equal    ${count}    2` compares a number with a text: it can never pass
+    number = re.fullmatch(r"(\d+)|\$\{(\d+)\}", other)
+    if number:
+        return f"value {operator} {int(number[1] or number[2])}"
+    return f"value {operator} {other}" if _SCALAR_CELL_RE.fullmatch(other) else None
+
+
+def _changes_nothing(function: ast.expr) -> bool:
+    """An allowlist: `len(…)`, `int(…)`, `re.search(…)`, and a method every text has (`.strip()`, `.replace()`)."""
+    if isinstance(function, ast.Attribute):
+        return function.attr == "group" or hasattr(str, function.attr) or (isinstance(function.value, ast.Name) and function.value.id == "re")
+    return isinstance(function, ast.Name) and function.id in {
+        "len", "int", "float", "str", "bool", "abs", "round", "min", "max", "sum", "any", "all", "sorted", "set", "list"}
+
+
+def _is_about_value(condition: str) -> tuple[bool, bool]:
+    """(a Python condition on `value`?, is the first moment it holds good enough?). It is for "at least so many are there":
+    more elements cannot undo it. Every other one (`== 0`, `== 2`, `< 5`, one more than before) also holds for a moment on
+    a page that is still empty or still filling. `== 1` counts as the first kind: a message that goes away again.
+    A condition that calls anything but a plain function or a text's method is none: the wait asks it many times, and
+    `$expected.pop()` would empty the list before the test's own check reads it."""
+    try:
+        tree = ast.parse(_VARIABLE_USE_RE.sub("other", condition).strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return False, False
+    if not any(isinstance(node, ast.Name) and node.id == "value" for node in ast.walk(tree)):
+        return False, False
+    if not all(_changes_nothing(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        return False, False
+    match = _PLAIN_COMPARISON_RE.fullmatch(condition)
+    operator, number = (match[1], int(match[2])) if match else ("", 0)
+    return True, operator == ">" or operator == ">=" and number >= 1 or (operator, number) in (("==", 1), ("!=", 0))
+
+
+def _count_wait_cells(cell: str, conditions: list[str], timeout: str) -> tuple[str, ...]:
+    """The cells of the wait above a count: until all its comparisons hold. One that an empty or a filling page meets on
+    the way must still hold a second later, on a loaded page: between two pages the count is 0 for a moment, and rows
+    that come one by one are 2 before they are 3."""
+    condition = conditions[0] if len(conditions) == 1 else " and ".join(f"({c})" for c in conditions)
+    plain = _PLAIN_COMPARISON_RE.fullmatch(condition)
+    check = (_COUNT_KEYWORD, cell, *(plain.groups() if plain else ("validate", condition)))
+    held = not all(_is_about_value(c)[1] for c in conditions)
+    return (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, *(held_check(check) if held else check))
+
+
+def _counts_asked(steps: list[_Step], lines: list[str], paths: list[tuple[int, ...]]) -> tuple[dict[int, list[str]], set[int]]:
+    """(index of a count's step -> what the test asks of it, indices of counts kept for another count's check).
+
+    A count is a `Get Element Count` or a `Get Elements` (its `Get Length`, `len(…)` or `Length Should Be`). Its check
+    must always run when the count did: in the same block, and inside a loop or a branch right below it. Another
+    variable in the check must have its value before the count."""
+    asked: dict[int, list[str]] = {}
+    kept: set[int] = set()
+    counts: dict[str, tuple[int, bool]] = {}  # variable -> (index of the step that counts, is it the list itself)
+    set_at: dict[str, int] = {}
+    for i, step in enumerate(steps):
+        if step.setting or step.continued or _is_continued_below(lines, step.line_no):
+            for name in step.assigns:
+                counts.pop(name, None)
+                set_at[name] = i
+            continue
+        counting = step.keyword in ("get element count", "get elements") and step.prefix in _BROWSER_PREFIXES and step.args
+        if counting and step.keyword == "get element count" and len(step.args) >= 3:
+            operator = _COMPARISONS.get(step.args[1].lower())
+            condition = step.args[2] if step.args[1].lower() == "validate" else operator and f"value {operator} {step.args[2]}"
+            if condition and _is_about_value(condition)[0]:
+                asked.setdefault(i, []).append(condition)
+        elif step.keyword.startswith("should ") or step.keyword == "length should be":
+            used = {name: at for name, at in counts.items() if any(_mentions_variable(arg, name) for arg in step.args[:2])}
+            name = max(used, key=lambda n: used[n][0], default=None)
+            condition = _count_condition(step, name, used[name][1]) if name else None
+            if condition and _is_about_value(condition)[0]:
+                at = used[name][0]
+                others = {_canon_variable(a or b) for a, b in _VARIABLE_USE_RE.findall(condition)}
+                if (paths[at] == paths[i] and (not paths[i] or i - at <= 2)
+                        and all(set_at.get(other, -1) < at for other in others)):
+                    asked.setdefault(at, []).append(condition)
+                    kept |= {n for other, (n, is_list) in used.items() if other in others and not is_list and not paths[n]}
+        source = None
+        if counting and len(step.args) == 1:
+            source = (i, step.keyword == "get elements")
+        elif step.keyword == "get length" and len(step.args) == 1:
+            ref = re.fullmatch(r"[$@]\{([^{}]+)\}", step.args[0])
+            at, is_list = counts.get(_canon_variable(ref.group(1)), (0, False)) if ref else (0, False)
+            source = (at, False) if is_list else None
+        for name in step.assigns:
+            counts.pop(name, None)
+            set_at[name] = i
+            if source and len(step.assigns) == 1:
+                counts[name] = source
+    return asked, kept - set(asked)
+
+
+def _rows_wait_cells(suite: _Suite, test: _Test, i: int, resolved: list[list[str | None]]) -> tuple[str, ...] | None:
+    """The cells of the wait above a `Get Elements` whose loop checks that every row holds a text: until no row on the
+    page lacks it, so that the loop does not read the list from before the search. None for any other step. The loop is
+    the one the empty-loop guard accepts (_empty_loop_line), read without that guard's own line."""
+    steps, lines = test.steps, suite.lines
+    if i + 1 < len(steps) and steps[i + 1].keyword == "should not be empty" and steps[i + 1].args[1:] == [f"msg={_EMPTY_LOOP_MESSAGE}"]:
+        guard = steps[i + 1].line_no
+        suite = replace(suite, lines=[*lines[:guard], "", *lines[guard + 1:]])
+        test = replace(test, steps=steps[:i + 1] + steps[i + 2:], line_nos=[n for n in test.line_nos if n != guard])
+        resolved = resolved[:i + 1] + resolved[i + 2:]
+    if _empty_loop_line(suite, test, i) is None:
+        return None
+    check = next(n for n in range(i, len(test.steps)) if test.steps[n].keyword == "should contain")
+    text = resolved[check][1]
+    if not text or re.search(r'["\\{}]', text):
+        return None
+    lacking = f'{steps[i].args[0]} >> xpath=self::*[normalize-space()] >> css=:scope:not(:has-text("{text}"))'
+    return (_IGNORE_ERROR, _WAIT_KEYWORD, _WAIT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD, lacking, "==", "0")
+
+
+# The spaces _whole_word_pattern writes, in front of a character that is none: the run of spaces can end in one place only.
+_OWN_SPACE_RE = re.compile(re.escape(_ANY_SPACE.replace("\\\\", "\\")) + r"(?=[^\s\\\[\](){}.*+?|^$]|\[[^\\^\s]\])")
+
+
+def _is_quick_pattern(pattern: str) -> bool:
+    """True for a pattern that cannot run long by its form: single characters, escapes and classes with at most one
+    `*`, `+` or `?`, no group, no `|`, no `{…}`; beside them only what _whole_word_pattern writes."""
+    pattern = _OWN_SPACE_RE.sub(" ", pattern)
+    for ours in ("(?i)", f"(?<!{_WORD_CLASS})", f"(?!{_WORD_CLASS})"):
+        pattern = pattern.replace(ours, " ")
+    bare = re.sub(r"\\\D|\[\^?(?:\\.|[^\\\]])++\]", "x", pattern)
+    return not re.search(r"[()|{}\[\\]", bare) and len(re.findall(r"[*+?]", bare)) <= 1
+
+
+def _holds_for(operator: str, expected: str, value: str) -> bool:
+    """Would the test's own text check accept the plan's value? False too for a pattern that may run for ever here."""
+    if operator == "matches":
+        pattern = expected.replace("\\\\", "\\")
+        try:
+            return _is_quick_pattern(pattern) and re.search(pattern, value) is not None
+        except re.error:
+            return False
+    return value in expected if operator == "==" else expected.casefold() in value.casefold()
+
+
+def _awaited_text_waits(test: _Test, resolved: list[list[str | None]], awaited) -> dict[int, tuple[str, ...]]:
+    """index of a `Get Text` step -> the cells of the wait above it, for each text the plan waits for (`awaited`): until
+    the test's own check of that read holds. Of several checks on the element, the one the plan's value would pass."""
+    steps = test.steps
+    in_body = {name for step in steps for name in step.assigns}
+    reads = []  # (index, element, operator, the expected cell, the expected text)
+    for i, step in enumerate(steps):
+        if step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or step.continued or not step.args:
+            continue
+        found = None
+        if len(step.args) >= 3:
+            found = (step.args[1], step.args[2], resolved[i][2])
+        elif len(step.args) == 1 and step.scalar_assign:
+            for j in range(i + 1, len(steps)):
+                check, name = steps[j], step.assigns[0]
+                target = _SCALAR_CELL_RE.fullmatch(check.args[0]) if check.args else None
+                if (target and _canon_variable(target.group(1)) == name and check.keyword in _TEXT_CHECKS
+                        and len(check.args) >= 2 and not check.continued):
+                    found = (_TEXT_CHECKS[check.keyword], check.args[1], resolved[j][1])
+                if found or name in check.assigns:
+                    break
+        if found and found[2] is not None and not any(_mentions_variable(found[1], name) for name in in_body):
+            reads.append((i, _change_wait_key(resolved[i][0]), *found))
+    waits = {}
+    for locator, value, timeout in awaited:
+        same = [read for read in reads if read[1] is not None and read[1] == _change_wait_key(locator)]
+        fit = [read for read in same if _holds_for(read[2], read[4], value)] or (same if len(same) == 1 else [])
+        if fit and value:
+            i, _, operator, cell, _ = fit[0]
+            waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], operator, cell)
+    return waits
+
+
+def _value_wait_rewrites(suite: _Suite, awaited) -> dict[int, str]:
+    """line number of each count, list or text read -> its wait line(s) + "\\n" + that line."""
+    rewrites = {}
+    limits = {_change_wait_key(locator): timeout for locator, _, timeout in awaited}
+    for test in suite.tests:
+        steps = test.steps
+        paths = None if _is_templated(test) else _block_paths(steps)
+        if paths is None:
+            continue
+        resolved = _follow(test, suite.variables)
+        asked, kept = _counts_asked(steps, suite.lines, paths)
+        waits: dict[int, list[tuple[str, ...]]] = {
+            i: [_count_wait_cells(steps[i].args[0], conditions, limits.get(_change_wait_key(resolved[i][0]), _WAIT_TIMEOUT))]
+            for i, conditions in asked.items()}
+        for i in kept:
+            waits[i] = [(_IGNORE_ERROR, _WAIT_KEYWORD, _KEPT_COUNT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD, steps[i].args[0], ">", "0")]
+        for i, step in enumerate(steps):
+            if step.keyword == "get elements" and (cells := _rows_wait_cells(suite, test, i, resolved)):
+                waits.setdefault(i, []).append(cells)
+        for i, cells in _awaited_text_waits(test, resolved, awaited).items():
+            waits.setdefault(i, []).append(cells)
+        for i, wanted in waits.items():
+            above = [(step.parts[step.keyword_idx].strip(), *step.args) for step in steps[max(0, i - 2):i]
+                     if _is_value_wait_step(step)]
+            step = steps[i]
+            new = [step.parts[1] + "    ".join(cells) + step.eol for cells in wanted if cells not in above]
+            # The file's last line has no "\r" of its own: in a CRLF file the line above it takes one.
+            if new and not step.eol and suite.lines[step.line_no - 1].endswith("\r"):
+                new = [line + "\r" for line in new]
+            if new:
+                rewrites[step.line_no] = "\n".join([*new, suite.lines[step.line_no]])
+    return rewrites
+
+
+def add_value_waits(robot_code: str, awaited=()) -> str:
+    """Put a never-failing wait above each count the test compares, each list whose rows are checked in a loop, and each
+    text the plan waits for (`awaited`, plan_check.awaited_values: `(locator, value, time limit)`).
+
+    `Click    ${cart}`, `${n}=    Get Element Count    .item`, `Should Be True    $n == 2` read 0 when the cart was not
+    drawn yet: the same test was green once and red twice (28 Dec 2026). The line above the count is
+
+        Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    Run Keywords    <check>    AND
+        ...    Sleep    1s    AND    Wait For Function    <loaded, or 5 s old>    AND    <check>
+
+    (on one line; <check> is `Get Element Count    .item    ==    2`) and the test's own two lines stay as they are, so a
+    comparison that never holds fails with the same words, later.
+    What is waited for is always the test's own comparison. `>`, `>=` with a number and `== 1` need to hold once; every
+    other one (`== 0`, `== 2`, `<`, `<=`, `!=`, a comparison with another variable, anything longer) twice, one second
+    apart and on a loaded page, so neither the moment between two pages nor rows on their way pass. Several checks of
+    one count are waited for together. A count kept for a later check (`$after == $before + 1`) waits up to 5s for the
+    first element. The rows of a checked list: until no row lacks the text.
+
+    Left alone: a count that is only logged, returned or asked in an IF, a count and check in different blocks (or, in a
+    loop or a branch, not next to each other), a check that reads a variable set after the count, a check through
+    `Evaluate`, a continued line, templated tests, user keywords, and whole files with a Robot timeout (it is not caught
+    inside these keywords), a TRY, their own keyword named like one in `_VALUE_WAIT_GUARD`, or that the reader refuses.
+    The pass checker and the plan check never read the lines (`pass_quality.is_value_wait`); `remove_row_click_guard`
+    drops them for learning and the repair LLM. Idempotent.
+    """
+    squashed = _squash(robot_code or "")
+    if not any(name in squashed for name in ("getelementcount", "getelements")) and not awaited or "language:" in squashed:
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None or _sets_a_robot_timeout(suite):
+        return robot_code
+    return _apply_rewrites(robot_code, suite, _value_wait_rewrites(suite, tuple(awaited)), _VALUE_WAIT_GUARD,
+                           "Value wait", "read(s)", "wait for the compared value first (signal: value-wait)")
+
+
+# ---------------------------------------------------------------------------
+# Unread texts: "check the success message" names no words, so the test reads the
+# text and compares it with nothing. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+_UNREAD_TEXT_GUARD = ("Get Text", "Should Not Be Empty", "Run Keyword And Ignore Error", "Wait Until Keyword Succeeds")
+
+
+def _unread_text_rewrites(suite: _Suite, checked: set[str | None]) -> dict[int, str]:
+    """line number of each text that is read and never used -> its wait line, that line, its check line."""
+    rewrites = {}
+    for test in suite.tests:
+        steps = test.steps
+        paths = None if _is_templated(test) else _block_paths(steps)
+        if paths is None:
+            continue
+        resolved = _follow(test, suite.variables)
+        for i, step in enumerate(steps):
+            if (step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or not step.scalar_assign or paths[i]
+                    or len(step.args) != 1 or _change_wait_key(resolved[i][0]) not in checked
+                    or _is_continued_below(suite.lines, step.line_no)):
+                continue
+            variable = step.parts[2].strip().rstrip("=").rstrip()
+            check = ["Should Not Be Empty", variable, UNREAD_TEXT_MESSAGE]
+            own = i + 1 < len(steps) and _line_cells(suite.lines[steps[i + 1].line_no]) == check
+            after = steps[i + 1].line_no if own else step.line_no
+            if any(n > after and _mentions_variable(suite.lines[n], step.assigns[0]) for n in test.line_nos):
+                continue
+            wait = [*_WAIT_HEAD_CELLS, step.args[0], "!=", "${EMPTY}"]
+            waits = any(_line_cells(suite.lines[above.line_no]) == wait for above in steps[max(0, i - 2):i])
+            # The file's last line has no "\r" of its own: in a CRLF file the lines above it take one.
+            eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+            read = suite.lines[step.line_no]
+            new = ([] if waits else [step.parts[1] + "    ".join(wait) + eol]) + (
+                [read] if own else [read.removesuffix("\r") + eol, step.parts[1] + "    ".join(check) + step.eol])
+            if len(new) > 1:
+                rewrites[step.line_no] = "\n".join(new)
+    return rewrites
+
+
+def check_unread_texts(robot_code: str, checked=()) -> str:
+    """Make a text the plan checks without naming its words fail when it is empty.
+
+    "Check the success message" says no words. The plan has a `Get Text` step without a value, the test reads the text
+    into a variable, and nothing ever looks at it: green with an empty message (4 of 6 demo runs, 28 Dec 2026). One line
+    after the read, and a never-failing wait above it, because a message box may be there before its text is:
+
+        Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    Get Text    ${loc}    !=    ${EMPTY}
+        ${message}=    Get Text    ${loc}
+        Should Not Be Empty    ${message}    msg=…
+
+    `checked` holds the locators of those plan steps (element_identification.checked_without_words). A read the request
+    only asks for ("get the name of …") is not among them: its element may rightly be empty.
+    Left alone: a variable any later line names (a `Log` too), a read in a loop or a branch, one with an assertion of its
+    own, a continued line, templated tests, user keywords, and whole files with a Robot timeout (it is not caught inside
+    the wait), a TRY, their own keyword named like one in `_UNREAD_TEXT_GUARD`, or that the reader refuses. The wait is
+    one of the framework's lines (`pass_quality.is_value_wait`): learning and the repair LLM never see it. Idempotent.
+    """
+    keys = {_change_wait_key(locator) for locator in checked} - {None}
+    if not robot_code or not keys or "language:" in robot_code.casefold():
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None or _sets_a_robot_timeout(suite):
+        return robot_code
+    return _apply_rewrites(robot_code, suite, _unread_text_rewrites(suite, keys), _UNREAD_TEXT_GUARD,
+                           "Unread text", "read(s)", "check that the text is not empty (signal: unread-text)")
+
+
+# ---------------------------------------------------------------------------
+# Dialog lines: Browser's `Handle Future Dialogs` adds a listener for the rest of
+# the page's life. With two of them the next dialog is answered twice, which ends
+# the Playwright process and every later test of the suite. Runs on the shared
+# suite reader above.
+# ---------------------------------------------------------------------------
+
+_HANDLE_DIALOGS = "handle future dialogs"
+_DIALOG_GUARD = ("Handle Future Dialogs", "Promise To", "Wait For Alert", "Wait For", "Click")
+_DIALOG_PROMISE = "${nlrf_dialog}"
+_DIALOG_CLICKS = frozenset({"click", "click with options"})
+# Steps that open no dialog, for between two different answers.
+_READS_OR_TYPES = re.compile(r"get .+|should .+|wait for elements state|log|evaluate|sleep|fill text|type text|take screenshot|for|end")
+# Steps that stay on the page: the first listener still holds after them.
+_SAME_PAGE = re.compile(
+    rf"{_READS_OR_TYPES.pattern}|go to|go back|reload|keyboard key|keyboard input|wait for .+|if|else if|else"
+    r"|(?:continue|exit) for loop(?: if)?|break|continue")
+
+
+def _waits_for_alert(step: _Step) -> bool:
+    """A `Wait For Alert`, also as a promise."""
+    return step.keyword == "wait for alert" or (
+        step.keyword == "promise to" and bool(step.args) and _canon_keyword(step.args[0]) == "wait for alert")
+
+
+def _own_answer_rewrites(suite: _Suite, steps: list[_Step], paths: list[tuple[int, ...]], at: int) -> dict[int, str | None] | None:
+    """The `Handle Future Dialogs` line at `at` goes below the clicks that have a `Wait For Alert` of their own, which
+    becomes a promise: with that line above them it answers first. None when another step in between may open a dialog."""
+    rewrites: dict[int, str | None] = {}
+    i, last = at + 1, None
+    while i < len(steps) and not paths[i] and not steps[i].continued:
+        step, after = steps[i], steps[i + 1:i + 3]
+        if (step.keyword in _DIALOG_CLICKS and not step.assigns and after and after[0].keyword == "wait for alert"
+                and not after[0].continued):
+            wait = after[0]
+            rewrites[step.line_no] = (
+                step.parts[1] + "    ".join([f"{_DIALOG_PROMISE}=", "Promise To", "Wait For Alert", *wait.args])
+                + f"{step.eol}\n{suite.lines[step.line_no]}")
+            rewrites[wait.line_no] = "".join(wait.parts[:wait.keyword_idx]) + f"Wait For    {_DIALOG_PROMISE}{wait.eol}"
+            i, last = i + 2, wait
+        elif (_waits_for_alert(step) and len(after) == 2 and after[0].keyword in _DIALOG_CLICKS
+                and after[1].keyword == "wait for" and not any(s.continued for s in after)):
+            i, last = i + 3, after[1]
+        elif _READS_OR_TYPES.fullmatch(step.keyword):
+            i += 1
+        else:
+            break
+    if last is None or any(_waits_for_alert(step) for step in steps[i:]):
+        return None
+    line = rewrites.get(last.line_no, suite.lines[last.line_no]).removesuffix("\r")
+    rewrites[last.line_no] = f"{line}{steps[at].eol}\n{suite.lines[steps[at].line_no].removesuffix(chr(13))}{last.eol}"
+    rewrites[steps[at].line_no] = None
+    return rewrites
+
+
+def _dialog_rewrites(suite: _Suite, test: _Test) -> dict[int, str | None] | None:
+    """What becomes of the test's dialog lines: line number -> its new text, None to drop it. {} for one line (also in a
+    loop, where a promise would fail each turn that asks nothing), None when they are more and this rule cannot say it
+    in another way."""
+    steps, paths = test.steps, _block_paths(test.steps)
+    handlers = [i for i, step in enumerate(steps) if step.keyword == _HANDLE_DIALOGS]
+    own_answers = len(handlers) == 1 and any(_waits_for_alert(step) for step in steps[handlers[0]:])
+    if len(handlers) < 2 and not own_answers:
+        return {}
+    read = {step.line_no for step in steps}
+    if (paths is None or _is_templated(test) or any(step.continued or step.assigns or step.prefix not in _BROWSER_PREFIXES
+                                                    for step in (steps[i] for i in handlers))
+            or any(n not in read and not suite.lines[n].lstrip().startswith("...") for n in test.line_nos)):
+        return None
+    first = handlers[0]
+    if own_answers:
+        return None if paths[first] else _own_answer_rewrites(suite, steps, paths, first)
+
+    def next_in_block(i: int) -> _Step | None:
+        return steps[i + 1] if i + 1 < len(steps) and paths[i + 1] == paths[i] else None
+
+    answers = {tuple(re.sub(r"^action\s*=\s*", "", arg).casefold() if n == 0 else arg for n, arg in enumerate(steps[i].args))
+               for i in handlers}
+    between = [step for i, step in enumerate(steps[first:handlers[-1]], first) if i not in handlers]
+    if (len(answers) == 1 and not paths[first] and all(not paths[i] or next_in_block(i) for i in handlers)
+            and all(step.keyword in _LOCATOR_KEYWORDS or _SAME_PAGE.fullmatch(step.keyword) for step in between)):
+        return dict.fromkeys((steps[i].line_no for i in handlers[1:]), None)
+
+    clicks = [next_in_block(i) for i in handlers]
+    if not all(click and click.keyword in _DIALOG_CLICKS and not click.assigns and not click.continued for click in clicks):
+        return None
+    promised = {id(step) for step in clicks} | {id(steps[i]) for i in handlers}
+    if not all(id(step) in promised or _READS_OR_TYPES.fullmatch(step.keyword) for step in steps[first:]):
+        return None
+    rewrites: dict[int, str | None] = {}
+    for i, click in zip(handlers, clicks):
+        step, line = steps[i], suite.lines[click.line_no]
+        rewrites[step.line_no] = (
+            step.parts[1] + "    ".join([f"{_DIALOG_PROMISE}=", "Promise To", "Wait For Alert", *step.args]) + step.eol)
+        rewrites[click.line_no] = f"{line.removesuffix(chr(13))}{step.eol}\n{click.parts[1]}Wait For    {_DIALOG_PROMISE}{click.eol}"
+    return rewrites
+
+
+def rewrite_dialog_lines(robot_code: str) -> str:
+    """Leave a test at most one `Handle Future Dialogs` line on a page.
+
+    A line that repeats the first answer is dropped: the first one still holds. With different answers (or one line in a
+    loop) each line and the `Click` right below it become
+
+        ${nlrf_dialog}=    Promise To    Wait For Alert    <the line's own arguments>
+        Click    ${button}
+        Wait For    ${nlrf_dialog}
+
+    which answers one dialog and then lets go. It fails when the click opens none, as the request expects one.
+    One line, and a click with a `Wait For Alert` of its own below it: the line would answer first. That click gets the
+    same three lines, with its own answer, and the `Handle Future Dialogs` line goes below them, for the later clicks.
+    Left alone, with one INFO line (`signal: dialog-lines-left`): anything between the lines that may open another page,
+    and for different answers a line without its click right below it or a second click with no line of its own (the
+    earlier answer would have held for it). Also templated tests, user keywords, and files that catch errors, define one of
+    `_DIALOG_GUARD` or that the reader refuses. Idempotent.
+    """
+    if "handlefuturedialogs" not in _squash(robot_code or "") or "language:" in robot_code.casefold():
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    found = [_dialog_rewrites(suite, test) for test in suite.tests]
+    if None in found:
+        logger.info("Dialog lines: left a test with several of them unchanged: its next dialog may end the run "
+                    "(signal: dialog-lines-left)")
+    rewrites = {n: text for each in found if each for n, text in each.items()}
+    # A dropped line is marked, then taken out with its line end.
+    done = _apply_rewrites(
+        robot_code, suite, {n: "\0" if text is None else text for n, text in rewrites.items()}, _DIALOG_GUARD,
+        "Dialog lines", "line(s)", "one answer for each dialog (signal: dialog-lines)")
+    return "\n".join(line for line in done.split("\n") if line != "\0")
+
+
+# ---------------------------------------------------------------------------
 # Change waits: a READ whose text browser-service saw change because of an
 # earlier action. insert_change_waits puts two never-failing lines around it,
 # remove_change_waits is its exact inverse (learning is shown the test without
@@ -2979,8 +3568,8 @@ _CHANGE_WAIT_ACTIONS = frozenset({
 # The only action line an element may have first when it has several (then only `Press Keys … Enter` follows).
 _TYPING_ACTIONS = frozenset({"fill text", "type text", "fill secret", "type secret"})
 # Steps that are neither browser-service actions nor reads and still cannot change what a wait waits for
-# (`Wait For Elements State` only waits for an element's state; it never changes the page).
-_PROVEN_OUTSIDE = frozenset({"log", "close browser", "evaluate", "wait for elements state"})
+# (`Wait For Elements State` only waits for an element's state; it never changes the page, nor does going to another tab).
+_PROVEN_OUTSIDE = frozenset({"log", "close browser", "evaluate", "wait for elements state", "switch page"})
 # The actions browser-service itself performs while it discovers the page. `Press Keys` is NOT among them: a key is at
 # most told to the browser AI in words (`then`), so one after the first action line is judged by its own rule.
 _PROVEN_ACTIONS = _CHANGE_WAIT_ACTIONS - {"press keys"}
@@ -3060,10 +3649,10 @@ def _change_wait_file_problem(suite: _Suite) -> str | None:
 
 
 def _sets_a_robot_timeout(suite: _Suite) -> bool:
-    """True when the one test holds a `[Timeout]` setting or the Settings section holds a `Test
+    """True when a test holds a `[Timeout]` setting or the Settings section holds a `Test
     Timeout` / `Task Timeout` line (case, spaces and underscores ignored, the way Robot compares)."""
     if any(
-        step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[timeout]" for step in suite.tests[0].steps
+        step.setting and re.sub(_SPACE_UNDERSCORE, "", step.keyword) == "[timeout]" for test in suite.tests for step in test.steps
     ):
         return True
     return any(
@@ -3120,7 +3709,7 @@ def _is_proven_after_first_action(steps: list[_Step], index: int,
     element; any other `Press Keys` is mapped to a click, so the key is never pressed while it is
     discovering the page). `keys` is each step's element key."""
     step = steps[index]
-    if step.setting or forms[index][0] is not None or forms[index][1] is not None:
+    if step.setting or forms[index][0] is not None or forms[index][1] is not None or _is_value_wait_step(step):
         return True
     keyword = step.keyword
     if keyword in _PROVEN_ACTIONS or keyword in _GET_TEXT_KEYWORDS or keyword.startswith("should ") \
@@ -3136,11 +3725,15 @@ def _is_proven_after_first_action(steps: list[_Step], index: int,
     return False
 
 
+def _is_value_wait_step(step: _Step) -> bool:
+    return step.keyword_idx is not None and is_value_wait((step.parts[step.keyword_idx].strip(), *step.args))
+
+
 def _is_skipped_between(step: _Step, form: tuple[tuple[str, str] | None, tuple[str, str] | None]) -> bool:
     """A step that is not an action for the Enter rule: `Get Text`, a `Should …` check, `Log`, BuiltIn
     `Evaluate`, or one of the framework's own pair lines (another `Get …` is not skipped: it refuses the file)."""
     return (
-        form[0] is not None or form[1] is not None
+        form[0] is not None or form[1] is not None or _is_value_wait_step(step)
         or step.keyword in _GET_TEXT_KEYWORDS or step.keyword.startswith("should ")
         or step.keyword in ("log", "evaluate")
     )
@@ -3539,7 +4132,7 @@ def _remove_row_click_guard(robot_code: str) -> str:
     for line_no, raw in enumerate(lines):
         parts = _CELL_SPLIT_RE.split(raw[:-1] if raw.endswith("\r") else raw)
         cells = tuple(parts[i].strip() for i in _content_cells(parts))
-        if not parts[0] and cells in ROW_CLICK_LINES and not _is_continued_below(lines, line_no):
+        if not parts[0] and (cells in ROW_CLICK_LINES or is_value_wait(cells)) and not _is_continued_below(lines, line_no):
             drop.add(line_no)
     if not drop:
         return robot_code
@@ -3550,7 +4143,8 @@ def _remove_row_click_guard(robot_code: str) -> str:
 
 
 def remove_row_click_guard(robot_code: str) -> str:
-    """Drop exactly the three lines `rewrite_row_click_loops` writes; every other byte stays.
+    """Drop exactly the three lines `rewrite_row_click_loops` writes and the lines of `add_value_waits`
+    (`pass_quality.is_value_wait`); every other byte stays.
 
     A line is dropped when it is indented and its cells (up to a comment cell, as the pass checker reads them) equal
     `pass_quality.ROW_CLICK_FLAG_OFF`, `ROW_CLICK_FLAG_ON` or `ROW_CLICK_CHECK`, and no `...` line continues it. A
@@ -3564,6 +4158,15 @@ def remove_row_click_guard(robot_code: str) -> str:
     except Exception:
         logger.warning("Row click guard remover: left the file unchanged — it raised", exc_info=True)
         return robot_code
+
+
+# The lines `element_identification._tab_steps` plans.
+_TAB_SWITCH_RE = re.compile(r"^[ \t]+\$\{tab_\d+\} ?=?(?: {2,}|\t)Switch Page(?: {2,}|\t)(?:NEW|\$\{tab_\d+\})[ \t]*\r?(?:\n|\Z)", re.MULTILINE)
+
+
+def remove_tab_switches(robot_code: str) -> str:
+    """The test without the framework's own `Switch Page` lines: learning must not take them for steps of the request."""
+    return _TAB_SWITCH_RE.sub("", robot_code)
 
 
 # ---------------------------------------------------------------------------
@@ -3816,6 +4419,39 @@ def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list
     return _apply_rewrites(
         robot_code, suite, rewrites, tuple(_TEXT_TYPING.values()), "Planned text", "typing line(s) of a name nothing sets",
         "Fill/Type Text with the plan's text (signal: planned-text)")
+
+
+# The row FILE_UPLOAD_HANDLING lets the writer declare for a file the request does not name; for a text file it writes
+# test_data.txt by itself. A test pins it to the prompt.
+_UPLOAD_ROW_RE = re.compile(r"(?:#[^\n]*TODO[^\n]*\n)?\$(\{\w+\}) {2,}\$\{CURDIR\}\$\{/\}(test_data\.\w+)[ \t]*(?=\r?\n)")
+
+
+def make_upload_file(robot_code: str, example: tuple[str, str, str] | None) -> str:
+    """`${UPLOAD_FILE}    ${CURDIR}${/}test_data.csv`, a file nobody made -> a small file the test holds itself:
+
+        &{UPLOAD_FILE}    name=test_data.txt    mimeType=text/plain    buffer=Example text
+
+    `Upload File By Selector` takes such a dictionary in place of a path (Browser's FileUploadBuffer): no file is written, so
+    none of the user's can be overwritten, and no library is imported. `example`: element_identification.example_upload.
+    The made-up name is changed wherever the test repeats it (a check that the page shows it).
+    Left alone: a plan that names the file or wants one that is no text, a variable used for anything but an upload.
+    Idempotent."""
+    match = _UPLOAD_ROW_RE.search(robot_code or "") if example else None
+    if match is None:
+        return robot_code
+    ending, mime, content = example
+    rest = robot_code[:match.start()] + robot_code[match.end():]
+    suite = _parse_suite(robot_code)
+    uploads = [step for test in (suite.tests if suite else ()) for step in test.steps
+               if step.keyword == "upload file by selector" and step.args[1:] == [f"${match[1]}"]]
+    if not uploads or rest.count(match[1]) != len(uploads):
+        return robot_code
+    name = f"test_data.{ending}"
+    eol = "\r\n" if "\r\n" in robot_code else "\n"
+    row = (f"# A small example file that the test makes itself. For a file of your own: ${match[1]}    ${{CURDIR}}${{/}}your_file.{ending}{eol}"
+           f"&{match[1]}    name={name}    mimeType={mime}    buffer={content}")
+    logger.info("Upload file: the test makes its own example file (signal: upload-example)")
+    return (robot_code[:match.start()] + row + robot_code[match.end():]).replace(match[2], name)
 
 
 def typed_secret_names(robot_code: str) -> set[str]:
