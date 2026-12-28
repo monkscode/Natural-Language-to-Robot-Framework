@@ -590,6 +590,33 @@ def _open_the_requests_address(dict_steps: list[dict[str, Any]], user_query: str
     logger.info("Plan step %d opened a spoilt address of the request: the request's own is opened (signal: plan-address)", index)
 
 
+_NO_FILES_NAME = frozenset({"file", "text", "test", "sample", "example", "upload", "document", "data"})
+
+
+def _forget_made_up_files(dict_steps: list[dict[str, Any]], user_query: str) -> None:
+    """Take the file name out of an upload step when the request names no such file, in place.
+
+    "Upload a small text file" came back with `sample.txt`, `test.txt` or `file.txt`, and the test uploaded a file nobody
+    made. Without a name the test makes its own (robot_code_normalizer.make_upload_file). A name stays when the request
+    holds it, with or without its ending, or says "called" / "named", and when another step uses it too.
+    """
+    said = user_query.casefold()
+    for index, step in enumerate(dict_steps):
+        value = str(step.get("value") or "").strip()
+        if action_for_keyword(step.get("keyword") or "") != "upload" or not value or re.search(r"[{}$%]", value):
+            continue
+        name = re.split(r"[\\/]", value)[-1]
+        stem = name.rsplit(".", 1)[0].casefold()
+        if (name.casefold() in said or (stem in said and stem not in _NO_FILES_NAME) or re.search(r"\b(?:called|named)\b", said)
+                or any(name in f"{other.get('value')} {other.get('step_description')}" for other in dict_steps if other is not step)):
+            continue
+        step["value"] = None
+        for key in ("step_description", "element_description"):
+            if step.get(key):
+                step[key] = str(step[key]).replace(value, "a file").replace(name, "a file")
+        logger.info("Plan step %d uploads a file the request does not name: its name is dropped (signal: made-up-file)", index)
+
+
 def rewrite_form_description(description: str) -> str:
     """Port of FORM_ELEMENT_HANDLING — the ONE description transformation.
 
@@ -2146,6 +2173,7 @@ def identify_elements(
     _type_plan_secrets_as_text(dict_steps)
     _name_the_pressed_element(dict_steps)
     _open_the_requests_address(dict_steps, user_query)
+    _forget_made_up_files(dict_steps, user_query)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
     elements, step_element_ids = build_elements(dict_steps)

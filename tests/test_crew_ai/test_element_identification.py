@@ -750,7 +750,7 @@ class TestBuildElements:
     def test_the_writer_still_gets_the_whole_path(self):
         upload = _step("Upload File By Selector", description="choose file input", value="/a/b/cv.pdf")
         sent = []
-        result = identify_elements([OPEN, upload], "q", run_tool=lambda elements, *_: sent.extend(elements) or {
+        result = identify_elements([OPEN, upload], "Upload /a/b/cv.pdf", run_tool=lambda elements, *_: sent.extend(elements) or {
             "status": "success", "locator_mapping": {"elem_1": _mapping_entry()}})
         assert (sent[0]["value"], result["steps"][1]["value"]) == ("cv.pdf", "/a/b/cv.pdf")
 

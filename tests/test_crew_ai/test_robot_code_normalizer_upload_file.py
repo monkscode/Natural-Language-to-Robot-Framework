@@ -8,7 +8,7 @@ import re
 import pytest
 
 from src.backend.core.pass_quality import check_pass_quality
-from src.backend.crew_ai.element_identification import example_upload
+from src.backend.crew_ai.element_identification import example_upload, identify_elements
 from src.backend.crew_ai.plan_check import plan_misses
 from src.backend.crew_ai.prompts.components import PromptComponents
 from src.backend.crew_ai.robot_code_normalizer import make_upload_file
@@ -75,3 +75,31 @@ def test_without_a_plan_or_with_another_file_nothing_changes():
     assert example_upload(()) is None and make_upload_file(code, None) == code
     own = code.replace("test_data.csv", "customers.csv")
     assert _made(code=own) == own
+
+
+def _identified(query: str, name: str, *more: dict) -> dict:
+    steps = [{"keyword": "New Page", "step_description": "Open the page", "value": "https://x.test/upload"},
+             {"keyword": "Upload File By Selector", "step_description": f"Upload the file '{name}'", "element_description": "file input",
+              "value": name}, *more]
+    return identify_elements(steps, query, run_tool=lambda *args, **kwargs: {"success": False})["steps"][1]
+
+
+@pytest.mark.parametrize("name", ["sample.txt", "test.txt", "file.txt", "/tmp/sample.txt"])
+def test_a_name_the_request_does_not_say_is_dropped(name):
+    """The planner's own invention (28 Dec 2026): the test then makes its file."""
+    step = _identified("Go to https://x.test/upload, upload a small text file and check that it says File Uploaded!", name)
+    assert not step.get("value") and "txt" not in step["step_description"]
+    assert example_upload([step]) == ("txt", "text/plain", "Example text")
+
+
+@pytest.mark.parametrize("query, name, more", [
+    ("Upload report.txt on https://x.test/upload", "report.txt", ()),
+    ("Upload C:\\docs\\Report.txt on https://x.test/upload", "C:\\docs\\Report.txt", ()),
+    ("Upload my customers list on https://x.test/upload", "customers.csv", ()),
+    ("Upload the file named test on https://x.test/upload", "test.txt", ()),
+    ("Upload {{CV_FILE}} on https://x.test/upload", "{{CV_FILE}}", ()),
+    ("Upload a file on https://x.test/upload and check its name", "sample.txt",
+     ({"keyword": "Get Text", "step_description": "Check the name", "element_description": "file name", "value": "sample.txt"},)),
+])
+def test_a_name_of_the_request_stays(query, name, more):
+    assert _identified(query, name, *more)["value"] == name
