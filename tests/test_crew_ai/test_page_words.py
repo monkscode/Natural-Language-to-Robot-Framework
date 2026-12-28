@@ -87,7 +87,8 @@ def test_words_that_are_not_or_that_robot_would_read(text):
 
 @pytest.mark.parametrize("text", [
     "Welcome back, John Smith!", "Hello, John Smith", "Welcome, Anna Berg!", "Welcome John!", "Your item Sauce Backpack was added to the cart", "Added to cart. Only three left in stock",
-    "You have two new notifications", "Merry Christmas! Your message was sent", "We use cookies to improve your experience. Accept"])
+    "You have two new notifications", "You have thirteen new messages",
+    "Forty people joined", "Your spring discount is active", "Merry Christmas! Your message was sent", "We use cookies to improve your experience. Accept"])
 def test_a_name_a_number_a_season_and_a_cookie_note_are_not_the_message(text):
     assert steady_words(text, (), "Check the success message") is None
 
@@ -97,7 +98,7 @@ def test_capitals_that_name_nobody(text):
     assert steady_words(text, (), "Check the success message") is not None
 
 
-@pytest.mark.parametrize("text", ["Action unsuccesful, please try again", "You cannot do that"])
+@pytest.mark.parametrize("text", ["Action unsuccesful, please try again", "You cannot do that", "Forbidden", "Access blocked"])
 def test_a_failure_is_demanded_only_when_the_sentence_asks_for_one(text):
     assert steady_words(text, (), "Check the notification message") is None
     assert steady_words(text, (), "Check the error message") == text
@@ -259,6 +260,29 @@ def test_two_reads_of_the_element_only_must_not_be_empty():
     """Before and after a click: nobody knows which of them the page's words belong to."""
     out = chain(READ + END + READ.replace("message", "later"))
     assert "secure" not in out and out.count("Should Not Be Empty") == 2
+
+
+def test_an_empty_check_of_another_text_stays():
+    """It names the message only in its own error text."""
+    other = "    ${other}=    Get Text    id=other\n    Should Not Be Empty    ${other}    msg=${message}\n"
+    assert "    Should Not Be Empty    ${other}    msg=${message}\n" in chain(READ + other + END)
+
+
+@pytest.mark.parametrize("body", [VISIBLE, READ])
+def test_a_branch_that_may_change_the_locator_demands_no_words(body):
+    branch = "    IF    ${False}\n        ${flash}=    Set Variable    id=other\n    END\n"
+    steps = [{**step, "locator": "id=other"} for step in plan()]
+    assert "secure" not in chain(branch + body + END, steps)
+
+
+def test_the_user_is_told_about_the_message_whose_words_are_checked():
+    """Two messages say the same; the test checks the words of the first and only reads the second twice."""
+    second = "    ${late}=    Get Text    id=second\n"
+    steps = plan()
+    steps.append({**steps[0], "locator": "id=second", "element_description": "second message"})
+    code = chain(READ + second + END + second.replace("late", "later"), steps)
+    assert code.count("Should Match Regexp") == 1
+    assert [told["description"] for told in demanded_words(code, words_to_demand(steps))] == [steps[0]["element_description"]]
 
 
 def test_two_texts_of_one_element_are_none():

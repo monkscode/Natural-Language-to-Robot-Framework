@@ -146,6 +146,8 @@ def test_the_models_own_sum_becomes_the_number_line(own):
 
 
 @pytest.mark.parametrize("own", [
+    "int(float($stars.replace('k', ''))) * 1000 > 5000",                     # 5.9k is 5000 there
+    "float($stars.replace('k', '')) * 1000 * 1000 > 5000", "1000 * float($stars.replace('k', '')) * 1000 > 5000",
     "float($stars.replace('k', '')) > 5",                                    # counted in thousands: 900 would pass as 900,000
     "float($stars.replace('m', '')) * 1000 > 5000",                          # an m that is worth a thousand
     "float($stars.replace('k', '')) * 100 > 5000", "float($stars.replace('k', '')) + 1000 > 5000",

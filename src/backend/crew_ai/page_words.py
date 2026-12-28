@@ -42,20 +42,20 @@ def message_checks(text: str | None) -> set[str]:
 _TYPED = "{typed}"  # browser-service's mark for a text the plan typed: it never sends the text itself
 _LONGEST = 200
 # Nothing Robot or a regular expression would read beyond the whole-word form's own escapes, no digit, no `_`.
-_WORDS_RE = re.compile(r"(?:[^\W\d_]|[ .,!?:;()'\"’‘“”«»&/–—-])+")
+_MARKS = frozenset(" .,!?:;()'\"’‘“”«»&/–—-")
 # Not the same tomorrow, or not the last state of the message.
 _PASSING_RE = re.compile(
     r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b"
     r"|\b(?:january|february|march|april|june|july|august|september|october|november|december)\b|\b(?:in|on|until|by|before|of) may\b"
     r"|\b(?:today|tonight|tomorrow|yesterday|ago|just now)\b|\bgood (?:morning|afternoon|evening|night)\b"
     r"|\b(?:please wait|one moment)\b"
-    r"|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|dozens?|hundreds?|thousands?|several)\b"
-    r"|\b(?:christmas|new year|easter|diwali|holidays?|season)\b|\bcookies?\b"
+    r"|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|(?:thir|for|fif|six|seven|eigh|nine)ty|dozens?|hundreds?|thousands?|millions?|several)\b"
+    r"|\b(?:christmas|new year|easter|diwali|holidays?|season|spring|summer|autumn|winter)\b|\bcookies?\b"
     r"|^(?:saving|loading|sending|processing|submitting|uploading|updating|checking|verifying|signing|logging|creating|working)\b"
     r"|(?:\.\.|…)$", re.IGNORECASE)
 _GOOD_RE = re.compile(r"\b(?:success\w*|thank\w*|confirm\w*|welcome|completion)\b", re.IGNORECASE)
 _BAD_RE = re.compile(
-    r"\b(?:errors?|fail\w*|invalid|incorrect|wrong|denied|unsuccess\w*|unable|not|cannot|required|missing|expired|sorry|try again|already|must)\b"
+    r"\b(?:errors?|fail\w*|invalid|incorrect|wrong|denied|forbidden|blocked|rejected|declined|refused|unauthori[sz]ed|unsuccess\w*|unable|not|cannot|required|missing|expired|sorry|try again|already|must)\b"
     r"|n[’']t\b", re.IGNORECASE)
 
 
@@ -75,6 +75,13 @@ def _holds_a_name(words: str) -> bool:
     return any(w[0].isupper() for w in inside) and any(w.islower() and len(w) > 3 for w in inside)
 
 
+def _trimmed(part: str) -> str:
+    """From the first letter or digit to the last one, or the sentence's own end mark: "✓ Saved! ×" is "Saved!"."""
+    start = next((i for i, c in enumerate(part) if c.isalnum()), len(part))
+    end = max((i + 1 for i, c in enumerate(part) if c.isalnum() or c in ".!?)…"), default=0)
+    return part[start:end]
+
+
 def steady_words(text: str, typed: Iterable[str], said: str, request: str = "") -> str | None:
     """The words of the page's `text` a test may demand, on one line; None when they may be others tomorrow.
 
@@ -87,9 +94,9 @@ def steady_words(text: str, typed: Iterable[str], said: str, request: str = "") 
     if len(lines) != 1 or re.search(r"\d", text):
         return None
     parts = lines[0].split(_TYPED)
-    words = re.sub(r"^\W+|[^\w.!?)…]+$", "", max(parts, key=len))
+    words = _trimmed(max(parts, key=len))
     own = {word for value in typed if len(value.split()) <= 4 for word in re.findall(r"[^\W_]{3,}", value.casefold())}
-    if (len(words) > _LONGEST or not _WORDS_RE.fullmatch(words) or _PASSING_RE.search(words)
+    if (len(words) > _LONGEST or not all(c.isalpha() or c in _MARKS for c in words) or not words or _PASSING_RE.search(words)
             or (len(parts) > 1 and len(re.findall(r"[^\W\d_]{2,}", words)) < 3)
             or own & set(re.findall(r"[^\W_]+", words.casefold()))
             or _holds_a_name(words)

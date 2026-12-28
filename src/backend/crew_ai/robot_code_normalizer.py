@@ -3003,6 +3003,14 @@ _OWN_SUM_RE = re.compile(
     r"|[()*\s]|[<>]=?\s*\d+(?:\.\d+)?(?=\s*(?:$|\)|if|else))|\b(?:1|1000|1000000)\b)+")
 
 
+# Another sum than "the number, times its suffix": the number is cut to a whole one first (5.9k is 5000), or scaled twice.
+_CUT_FIRST_RE = re.compile(r"\bint\(\s*float\((?:[^()]|\([^()]*\))*\)\s*\)")
+
+
+def _scales_twice(text: str) -> bool:
+    return any(part.count("*") > 1 for part in re.split(r"\bif\b|\belse\b|[<>]", text))
+
+
 def _own_short_number(expression: str) -> tuple[str, str] | None:
     """(the variable, `> 5000`) of a condition that takes the k or M out of ONE text, makes a number of the rest and
     compares it with one limit: `float($t.replace('k', '')) * (1000 if 'k' in $t else 1) > 5000`. None for any other.
@@ -3013,6 +3021,8 @@ def _own_short_number(expression: str) -> tuple[str, str] | None:
     names, limits = set(_EXPRESSION_VAR_RE.findall(text)), re.findall(r"([<>]=?)\s*(\d+(?:\.\d+)?)", text)
     taken = {suffix.lower() for suffix in re.findall(r"replace\('([kKmM])'", text)}
     if len(names) != 1 or len({(order, float(limit)) for order, limit in limits}) != 1 or not taken or not _OWN_SUM_RE.fullmatch(text):
+        return None
+    if _CUT_FIRST_RE.search(text) or _scales_twice(text):
         return None
     try:
         ast.parse(_EXPRESSION_VAR_RE.sub(r"\1", text), mode="eval")
@@ -3442,6 +3452,12 @@ def _words_by_element(words) -> dict[str, str]:
     return {key: said.pop() for key, said in found.items() if key is not None and len(said) == 1}
 
 
+def _is_variable(cell: str, canonical: str) -> bool:
+    """Is the whole cell this one variable, and not a text that holds it?"""
+    name = _SCALAR_CELL_RE.fullmatch(cell)
+    return name is not None and _canon_variable(name[1]) == canonical
+
+
 def _empty_check_to_replace(suite: _Suite, test: _Test, i: int, paths: list[tuple[int, ...]]) -> tuple[bool, int | None]:
     """(may the read at step `i` get a check of its words, the index of the test's own `Should Not Be Empty` it replaces):
     no other line than such a check or a `Log` may name the variable."""
@@ -3453,7 +3469,8 @@ def _empty_check_to_replace(suite: _Suite, test: _Test, i: int, paths: list[tupl
         j = by_line.get(n)
         other = test.steps[j] if j is not None else None
         if (other is None or other.assigns or other.continued or _is_continued_below(suite.lines, n) or not other.args
-                or other.keyword not in ("should not be empty", "log")):
+                or other.keyword not in ("should not be empty", "log")
+                or other.keyword == "should not be empty" and (other.prefix not in _BUILTIN_PREFIXES or not _is_variable(other.args[0], variable))):
             return False, None
         if other.keyword == "should not be empty" and at is None and not paths[j]:
             at = j
@@ -3472,6 +3489,8 @@ def _unread_text_rewrites(suite: _Suite, checked: set[str | None], words: dict[s
         paths = None if _is_templated(test) else _block_paths(steps)
         if paths is None:
             continue
+        # A branch may give a locator another value: then nobody knows whose words these are.
+        demands = words if test.followable else {}
         for i, step in enumerate(steps):
             if (step.prefix not in _BROWSER_PREFIXES or paths[i] or not step.args or step.setting or step.continued
                     or _is_continued_below(suite.lines, step.line_no)):
@@ -3480,21 +3499,21 @@ def _unread_text_rewrites(suite: _Suite, checked: set[str | None], words: dict[s
             line = suite.lines[step.line_no]
             # The file's last line has no "\r" of its own: in a CRLF file the lines above it take one.
             eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
-            if (step.keyword == "wait for elements state" and key in words and step.args[1:] in ([], ["visible"]) and not step.assigns
+            if (step.keyword == "wait for elements state" and key in demands and step.args[1:] in ([], ["visible"]) and not step.assigns
                     and seen.count((step.keyword, key)) == 1 and not seen.count(("get text", key))):
                 name = _SCALAR_CELL_RE.fullmatch(cell)
                 name = f"{name[1]}_text" if name and _PLAIN_NAME_RE.fullmatch(name[1]) else "message_text"
                 if not any(_mentions_variable(other, _canon_variable(name)) for other in suite.lines):
-                    new = [[*_WAIT_HEAD_CELLS, cell, "matches", _whole_word_pattern(words[key])],
-                           [f"${{{name}}}=", "Get Text", cell], _words_check(f"${{{name}}}", words[key])]
+                    new = [[*_WAIT_HEAD_CELLS, cell, "matches", _whole_word_pattern(demands[key])],
+                           [f"${{{name}}}=", "Get Text", cell], _words_check(f"${{{name}}}", demands[key])]
                     rewrites[step.line_no] = "\n".join(
                         [line.removesuffix("\r") + eol, *(indent + "    ".join(cells) + eol for cells in new[:-1]),
                          indent + "    ".join(new[-1]) + step.eol])
                 continue
-            if step.keyword != "get text" or not step.scalar_assign or len(step.args) != 1 or key not in checked | words.keys():
+            if step.keyword != "get text" or not step.scalar_assign or len(step.args) != 1 or key not in checked | demands.keys():
                 continue
             variable = step.parts[2].strip().rstrip("=").rstrip()
-            demand = words.get(key) if seen.count(("get text", key)) == 1 else None
+            demand = demands.get(key) if seen.count(("get text", key)) == 1 else None
             check = _words_check(variable, demand) if demand else ["Should Not Be Empty", variable, UNREAD_TEXT_MESSAGE]
             wait = [*_WAIT_HEAD_CELLS, cell, *(("matches", _whole_word_pattern(demand)) if demand else ("!=", "${EMPTY}"))]
             own = i + 1 < len(steps) and _line_cells(suite.lines[steps[i + 1].line_no]) == check
@@ -3557,8 +3576,17 @@ def check_unread_texts(robot_code: str, checked=(), words=()) -> str:
 
 def demanded_words(robot_code: str, words) -> list[dict[str, str]]:
     """Those of `words` (words_to_demand) the finished test really checks, as {"description", "words"} for the user."""
-    return [{"description": description, "words": said} for _, said, description in words
-            if f"    {_whole_word_pattern(said)}    msg=" in robot_code]
+    suite = _parse_suite(robot_code) if robot_code and words else None
+    held = set()  # (element, pattern): two messages may say the same words, and only one of them be checked
+    for test in suite.tests if suite else ():
+        read: dict[str, str | None] = {}
+        for step, known in zip(test.steps, _follow(test, suite.variables)):
+            if step.keyword == "get text" and step.scalar_assign and known:
+                read[step.assigns[0]] = _change_wait_key(known[0])
+            elif step.keyword == _SHOULD_MATCH_REGEXP.lower() and len(step.args) > 1 and (name := _SCALAR_CELL_RE.fullmatch(step.args[0])):
+                held.add((read.get(_canon_variable(name[1])), step.args[1]))
+    return [{"description": description, "words": said} for locator, said, description in words
+            if (_change_wait_key(locator), _whole_word_pattern(said)) in held]
 
 
 # ---------------------------------------------------------------------------
