@@ -522,9 +522,10 @@ class BatchBrowserUseTool(BaseTool):
                         # it, and the locator a later read uses and its stability (present only when
                         # recorded; "" = no locator could be proven for reading the value after the pick).
                         # Counted elements: the page's own number when the test expects another one, and
-                        # whether bs proved it.
+                        # whether bs proved it. The browser tab it was found on, and the element whose click opened it.
+                        # What the browser AI did by itself after a typing step (own_steps.py).
                         for key in ("option_locator", "option_typed", "read_locator", "read_stability",
-                                    "page_count", "page_count_sure"):
+                                    "page_count", "page_count_sure", "tab", "tab_opened_by", "own_step", "idle_enter"):
                             if key in elem_result:
                                 locator_mapping[element_id][key] = elem_result[key]
                     else:
@@ -539,11 +540,16 @@ class BatchBrowserUseTool(BaseTool):
                         # bs record tier: the option is missing or disabled. Carried only when set.
                         if elem_result.get("record_tier"):
                             locator_mapping[element_id]["record_tier"] = elem_result["record_tier"]
+                    # The kinds of dialog bs answered by its own choice, because the plan names no answer.
+                    if elem_result.get("dialogs"):
+                        locator_mapping[element_id]["dialogs"] = elem_result["dialogs"]
 
                 return {
                     "status": "success",
                     "success": success,
                     "locator_mapping": locator_mapping,
+                    # What the server answered for the page at `url`; None from an older service.
+                    "page_status": results.get("page_status"),
                     "results": element_results,
                     "summary": summary,
                     "execution_time": execution_time,

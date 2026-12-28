@@ -320,6 +320,16 @@ def test_an_output_xml_over_the_size_limit_is_not_parsed():
     parse.assert_not_called()
 
 
+def test_a_linked_output_xml_is_not_read(tmp_path, plant_link):
+    """A test can leave output.xml as a link; its target's text must not become the reason (TODO row 108)."""
+    target = tmp_path / "target.xml"
+    target.write_bytes(Path(_xml("single_failure")).read_bytes())
+    plant_link(tmp_path / "output.xml", target)
+    with patch.object(fs.ElementTree, "parse") as parse:
+        assert first_failure_message(str(tmp_path / "output.xml")) is None
+    parse.assert_not_called()
+
+
 def test_an_output_xml_at_the_size_limit_is_still_read():
     path = _xml("single_failure")
     with patch.object(fs, "_MAX_OUTPUT_XML_BYTES", os.path.getsize(path)):

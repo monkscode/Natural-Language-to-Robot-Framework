@@ -9,8 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.backend.crew_ai.prompts.components import PromptComponents
 from src.backend.services.dryrun_service import extract_and_normalize_robot_code
 
+_NUMBER_LINE = next(line.strip("`") for line in PromptComponents.VALIDATION_RULES.splitlines() if "    Evaluate    float" in line)
 _PAGE = "    New Browser    chromium    headless=True\n    New Page    https://x.test\n"
 _READ = _PAGE + "    ${x}=    Get Text    ${loc}\n"
 _BODIES = {
@@ -34,12 +36,17 @@ _BODIES = {
     "a row click": _READ + "    @{rows}=    Get Elements    css=tr\n    FOR    ${row}    IN    @{rows}\n"
         "        ${text}=    Get Text    ${row}\n        IF    'a' in '${text}'\n            Click    ${row}\n"
         "            BREAK\n        END\n    END\n",
+    "counts that are compared": _READ + "    ${before}=    Get Element Count    css=li\n    Click    id=a\n"
+        "    ${n}=    Get Element Count    css=li\n    Should Be True    $n == $before + 1\n    Get Element Count    id=b    ==    0\n",
+    "a number that may be shortened": _READ + _NUMBER_LINE.replace("$product_price", "$x") + "\n    Should Be True    ${price_numeric} > 5000\n",
     "a secret": _READ + "    Input Password    ${pw}    {{SHOP_PW}}\n    Log    ${pw}\n",
     "a typed value read back": _PAGE + "    Fill Text    id=q    Two\n    ${v}=    Get Attribute    id=q    value\n"
         "    Should Be Equal    ${v}    Two\n    Select Options By    id=s    label    Red\n    ${s}=    Get Text    id=s\n"
         "    Should Contain    ${s}    Red\n",
     "a typed value beside a text of two words": _READ + "    Should Contain    ${x}    Order placed\n    Fill Text    id=q    Two\n"
         "    ${v}=    Get Attribute    id=q    value\n    Should Be Equal    ${v}    Two\n",
+    "several answers to dialogs": _READ + "".join(f"    Handle Future Dialogs    action={a}\n    Click    id=a\n"
+                                                  for a in ("accept", "dismiss")),
 }
 
 

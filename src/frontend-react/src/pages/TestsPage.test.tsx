@@ -832,10 +832,10 @@ describe('TestsPage — paging the drawer’s timeline', () => {
     expect(timelineIds(drawer)[4]).toBe('55555555-5555-4555-8555-555555555555')
   })
 
-  it('replaces the timeline with the server’s words when a re-read fails', async () => {
-    // A re-read that fails is not a blip to paper over: the commonest reason
-    // is that this caller may no longer open the test, and going on showing
-    // its results would be a lie about what they can see.
+  it('replaces the timeline with the server’s words when a re-read says the test is gone', async () => {
+    // A 404 is not a blip to paper over: this caller may no longer open the
+    // test, and going on showing its results would be a lie about what they
+    // can see.
     let fail = false
     setup({ detail: () => (fail ? Promise.reject(new ApiError(404, 'Test not found')) : DETAIL) as never })
     let finish: () => void = () => {}
@@ -851,6 +851,47 @@ describe('TestsPage — paging the drawer’s timeline', () => {
 
     fail = true
     finish()
+
+    expect(await within(drawer).findByText('Test not found')).toBeInTheDocument()
+    expect(within(drawer).queryByTitle('Copy run id')).not.toBeInTheDocument()
+  })
+
+  it('keeps what it shows when a re-read fails for a passing reason', async () => {
+    // A 502 says nothing about this caller's access, so the results, the code
+    // and the versions stay, with the failure named above them.
+    let fail = false
+    setup({ detail: () => (fail ? Promise.reject(new ApiError(502, 'Request failed (502)')) : DETAIL) as never })
+    let finish: () => void = () => {}
+    mockStreamSSE.mockImplementation(async (_path, _body, onEvent) => {
+      onEvent({ stage: 'execution', status: 'running', run_id: 'run-new' })
+      await new Promise<void>(resolve => { finish = resolve })
+    })
+    renderPage()
+    await screen.findByRole('button', { name: 'search flipkart for shoes' })
+    fireEvent.click(screen.getByRole('button', { name: 'Run search flipkart for shoes' }))
+    const drawer = await openDrawer()
+    await waitFor(() => expect(timelineRows(drawer)).toHaveLength(4))
+
+    fail = true
+    finish()
+
+    expect(await within(drawer).findByText('Request failed (502)')).toBeInTheDocument()
+    expect(timelineRows(drawer)).toHaveLength(4)
+    expect(within(drawer).getByRole('region', { name: 'Robot code' })).toBeInTheDocument()
+    expect(within(drawer).getByRole('list', { name: 'Versions, newest first' })).toBeInTheDocument()
+  })
+
+  it('empties the timeline when "Load more" answers that the test is gone', async () => {
+    setup({
+      detail: (path: string) => (path.includes('offset=4')
+        ? Promise.reject(new ApiError(404, 'Test not found'))
+        : { ...DETAIL, results_total: 5 }),
+    })
+    renderPage()
+    const drawer = await openDrawer()
+    await waitFor(() => expect(timelineRows(drawer)).toHaveLength(4))
+
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Load more (1 more)' }))
 
     expect(await within(drawer).findByText('Test not found')).toBeInTheDocument()
     expect(within(drawer).queryByTitle('Copy run id')).not.toBeInTheDocument()

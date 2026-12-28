@@ -44,6 +44,30 @@ def test_no_temp_sidecar_left_after_inlining(tmp_path):
     assert (run / "log.html").is_file()
 
 
+def test_a_linked_report_is_not_copied_into_the_run(tmp_path, plant_link):
+    # Read through the link, another run's log.html would land here as a plain file /reports serves.
+    outside = tmp_path / "other_log.html"
+    outside.write_text('TARGET_TEXT<img src=\\"a.png\\"/>', encoding="utf-8")
+    run = _make_run(tmp_path, "", ["a.png"])
+    (run / "log.html").unlink()
+    plant_link(run / "log.html", outside)
+    before = outside.read_bytes()
+    with patch("src.backend.services.report_inliner.Path.read_text") as read:
+        assert inline_report_screenshots(run) == 0
+    read.assert_not_called()
+    assert outside.read_bytes() == before
+
+
+def test_the_rewrite_never_writes_through_a_linked_sidecar(tmp_path, plant_link):
+    outside = tmp_path / "outside.py"
+    outside.write_text("keep", encoding="utf-8")
+    run = _make_run(tmp_path, 'x<img src=\\"a.png\\"/>y', ["a.png"])
+    plant_link(run / "log.html.inlining.tmp", outside)
+    assert inline_report_screenshots(run) == 1
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert "data:image/png;base64," in (run / "log.html").read_text(encoding="utf-8")
+
+
 def test_rewrite_failure_swallowed_leaves_original(tmp_path):
     # A failed os.replace (e.g. a Windows reader holding the file open) must not
     # raise, must leave the complete original in place, must clean up the temp,

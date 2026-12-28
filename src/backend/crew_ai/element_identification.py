@@ -29,6 +29,8 @@ Every job the old agent did is a mechanical rule, ported here as code:
     deliberately NOT stapled onto the steps or IdentifiedElement (the
     Assembler must never see them); they travel BESIDE the steps as the
     `change_waits` list that identify_elements returns (change_waits_from)
+  - new tabs: an element found on a page that a click of the plan opened in a new tab gets a `Switch Page` step with
+    the whole `line` for the test, and one more for the way back (_switch_tabs)
   - secret fields (#166): each plan typing step on a found field, with the
     NAME of an exact `{{NAME}}` value, also travels BESIDE the steps as
     `secret_fields` (secret_fields) for robot_code_normalizer.link_secret_fields
@@ -70,12 +72,16 @@ logger = logging.getLogger(__name__)
 # Keyword whitelist (port checklist #1)
 # ---------------------------------------------------------------------------
 
+# The browser's own dialog (alert, confirm, prompt) is no element of the page; its answer is the step's value.
+# The third is no keyword of the library, but plans write it; the dryrun's repair names the right one.
+_DIALOG_KEYWORDS = frozenset({"handle future dialogs", "wait for alert", "handle next dialog"})
+
 # Keywords that never target a page element. Exact matches on the normalized
 # (lowercased, whitespace-collapsed) keyword.
-_NO_LOCATOR_EXACT = frozenset({
+_NO_LOCATOR_EXACT = _DIALOG_KEYWORDS | frozenset({
     "open browser", "close browser", "close page", "close context",
     "new browser", "new context", "new page", "go to", "go back",
-    "keyboard key", "sleep", "log", "evaluate", "take screenshot",
+    "keyboard key", "sleep", "log", "evaluate", "take screenshot", "switch page",
 })
 
 # Keyword families that never target a page element (assertions on variables,
@@ -670,7 +676,7 @@ _KEY_NAMES = {name.lower(): name for name in (
 )} | {"return": "Enter", "esc": "Escape"}
 _HELD_KEYS = {name.lower(): name for name in ("Control", "Alt", "Shift", "Meta", "ControlOrMeta")} | {"ctrl": "Control"}
 # Steps that change nothing on the page, so the next step still follows the same element.
-_QUIET_EXACT = _NO_LOCATOR_EXACT - {"go back", "keyboard key"}
+_QUIET_EXACT = _NO_LOCATOR_EXACT - {"go back", "keyboard key", "switch page"} - _DIALOG_KEYWORDS
 _QUIET_PREFIXES = ("get ", "wait ", "should ", "set ", "log ", "maximize ")
 # A plan value that is no plain text: a stored secret (`{{NAME}}`) or a variable.
 _VARIABLE_RE = re.compile(r"\{\{|[$@&%]\{")
@@ -798,10 +804,11 @@ def _text_gone(step: dict[str, Any], texts: Collection[str]) -> str:
 
 _COUNT_KEYWORDS = frozenset({"get element count", "get elements"})
 # A plain number as the whole of a value, and one variable compared with it as the whole of an expression.
-# "1,234", a decimal, 0 and every comparison but `==` are none.
+# "1,234", a decimal, 0 and every comparison but `==` are none. Nothing is given back (`*+`): two neighbours that take the
+# same signs made 3,000 of them last 2 seconds.
 _COUNT_VALUE_RE = re.compile(r"(?:==\s*)?([1-9]\d{0,5})")
 _COUNT_EXPRESSION_RE = re.compile(
-    r"[${\s]*(?:len\()?[$@&{\s]*[A-Za-z_]\w*[}\s]*\)?[}\s]*==\s*([1-9]\d{0,5})[}\s]*")
+    r"[${\s]*+(?:len\()?[$@&{\s]*+[A-Za-z_]\w*+[}\s]*+\)?[}\s]*+==\s*+([1-9]\d{0,5})[}\s]*+")
 
 
 # A compared name that says a number of things: `$count`, `$book_count`, `len($books)`, `$total`, `$n`; not `$product_price`.
@@ -944,6 +951,21 @@ class _Following:
         self.behind = True
 
 
+# `accept`, `action=dismiss`, `accept    prompt_input=Ann`, `accept, Ann`
+_DIALOG_VALUE_RE = re.compile(
+    r"\s*(?:action\s*=\s*)?(accept|dismiss)(?:(?:\s{2,}|\s*[,;|]\s*|\s+(?=prompt_input\s*=))(?:prompt_input\s*=\s*)?(\S.*?))?\s*",
+    re.IGNORECASE)
+
+
+def _dialog_answer(step: dict[str, Any]) -> dict[str, str] | None:
+    """What the test answers to a dialog, for browser-service: `{"action": "accept", "text": "Ann"}`, `text` only for a
+    prompt. None for a value that does not say it plainly, and for a text that names a stored secret or a variable."""
+    match = _DIALOG_VALUE_RE.fullmatch(str(step.get("value") or ""))
+    if not match or (match[2] and _VARIABLE_RE.search(match[2])):
+        return None
+    return {"action": match[1].lower(), **({"text": match[2]} if match[2] else {})}
+
+
 def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Build the batch-tool element specs from the plan.
 
@@ -960,6 +982,9 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     every item), a dropdown (_choice_roles pairs its read with the pick), after a step nobody did (_Following.behind), and
     where a third check could mean either (_checked_as_one). A wait until a text is gone watches the element of that text.
     `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`.
+
+    `dialog` is the answer the test gives to the browser's own dialogs from the plan's dialog step on. The element right
+    before that step carries it too: a plan may name the answer after the click that opens the dialog.
 
     Returns (elements, step_element_ids) where step_element_ids maps a step's
     index in `steps` to the element id it resolved to. Locator-needing steps
@@ -998,6 +1023,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
         strongest[name] = max(rank, strongest.get(name, 0))
     following = _Following()
     told_loop_end = -1
+    dialog: dict[str, str] | None = None
 
     def is_final(element: dict[str, Any]) -> bool:
         """False when a later step gives the element another action: browser-service performs that one at its first turn."""
@@ -1022,6 +1048,12 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 if candidate:
                     pending_navigation = candidate
             following.last = None
+            continue
+
+        if keyword in _DIALOG_KEYWORDS and (answer := _dialog_answer(step)):
+            dialog = answer
+            if following.last is not None:
+                following.last.setdefault("dialog", dialog)
             continue
 
         description = _element_name(step)
@@ -1087,6 +1119,9 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 if element.pop("then", None):
                     # browser-service performs this step at the element's first turn: before them now
                     following.lose(index, "the steps told before it")
+
+        if performed and dialog:
+            element["dialog"] = dialog
 
         # The element is found on the page of its own turn: nothing may have happened between that and this check.
         at_its_turn = (element["action"] == "get_text" and not following.behind
@@ -1546,13 +1581,103 @@ def box_locators(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
                  and str(step.get("element_type") or "input").lower() in ("checkbox", "radio", "input"))
 
 
+# What an upload step may ask for and a line of text is not: such a file stays the user's to give.
+_NO_TEXT_FILE_RE = re.compile(
+    r"\b(?:pictures?|images?|photos?|avatar|logo|icon|screenshot|png|jpe?g|gif|svg|webp|pdf|docx?|word|excel|xlsx?|spreadsheet|"
+    r"pptx?|powerpoint|zip|archive|videos?|audio|mp[34]|music|resume|résumé|cv|folder|director(?:y|ies)|files)\b|\w\.[a-z]\w{1,4}\b",
+    re.IGNORECASE)
+# The kinds of text file a step may name -> the file's ending, its type, a small content as a Robot cell.
+_TEXT_FILES = {
+    "csv": ("csv", "text/csv", r"id,name\n1,Example"),
+    "json": ("json", "application/json", '{"name": "Example"}'),
+    "xml": ("xml", "application/xml", "<example/>"),
+    "html": ("html", "text/html", "<p>Example</p>"),
+}
+
+
+def example_upload(merged: Sequence[dict[str, Any]]) -> tuple[str, str, str] | None:
+    """The ending, type and content of a small file for a plan that uploads one and says no name: a plain text, or the kind
+    its step asks for. None when every upload names its file, two steps ask for different kinds, or the step wants a file
+    that is no text (a picture, a PDF, a CV) or several. For robot_code_normalizer.make_upload_file."""
+    kinds = set()
+    for step in merged:
+        if action_for_keyword(step.get("keyword") or "") != "upload" or str(step.get("value") or "").strip():
+            continue
+        sentence = f"{step.get('step_description') or ''} {step.get('element_description') or ''}"
+        named = {kind for kind in _TEXT_FILES if re.search(rf"\b{kind}\b", sentence, re.IGNORECASE)}
+        if _NO_TEXT_FILE_RE.search(sentence) or len(named) > 1:
+            return None
+        kinds.add(_TEXT_FILES[named.pop()] if named else ("txt", "text/plain", "Example text"))
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+# The states Browser's `Wait For Elements State` knows, and two words plans use for them.
+_STATE_WORDS = frozenset({
+    "attached", "detached", "visible", "hidden", "enabled", "disabled", "editable", "readonly", "selected", "deselected",
+    "focused", "defocused", "stable", "checked", "unchecked", "clickable", "present"})
+_WAITS_RE = re.compile(r"\bwait(?:s|ing)?\b", re.IGNORECASE)
+_NUMBER_WORDS = {word: str(n) for n, word in enumerate("one two three four five six seven eight nine ten".split(), 1)}
+# "90 seconds", "two minutes" (not the end of "twenty-two"), "1 hour"; the limit may be two of them: "1 minute 30 seconds".
+# Not an age ("2 hours ago") and not a bare h ("the 24h volume").
+_TIME = rf"(\d+(?:\.\d+)?|(?<!\w)(?<!ty[ -])(?:{'|'.join(_NUMBER_WORDS)}))[ -]*(?:(s|secs?|seconds?)|(hours?)|mins?|minutes?)\b(?! ago)"
+_TIME_LIMIT_RE = re.compile(rf"{_TIME}(?:,? (?:and )?{_TIME})?", re.IGNORECASE)
+_AWAITED_SECONDS = 60.0         # who asks to wait expects it to take a while; the longest wait of the other lines is 30s
+_LONGEST_WAIT_SECONDS = 1200.0  # a run is stopped after 30 minutes (TEST_EXECUTION_TIMEOUT)
+
+
+def awaited_values(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, str, str], ...]:
+    """The plan's steps that wait until an element shows a text or a number of elements is there, as `(locator, the text,
+    "" for a count, time limit)`: the limit the step's sentence names, else 60 seconds. For
+    robot_code_normalizer.add_value_waits. A wait for a state (`visible`, `enabled`) is none: its keyword waits by itself;
+    nor is the end of a repeated action (loop_type UNTIL), a stored secret or a variable."""
+    waits = []
+    for step in merged:
+        keyword, value = _normalize_keyword(step.get("keyword")), str(step.get("value") or "").strip()
+        sentence = str(step.get("step_description") or "")
+        if (not step.get("found") or not step.get("locator") or _loop_type(step)
+                or not (keyword.startswith("wait ") or _WAITS_RE.search(sentence))):
+            continue
+        if keyword in _COUNT_KEYWORDS:
+            value = ""
+        elif not value or value.lower() in _STATE_WORDS or _VARIABLE_RE.search(value) or "{{" in value:
+            continue
+        if value:  # "until the clock shows 5 seconds" names no limit; the 3 in "30 seconds" is not the value 3
+            sentence = re.sub(rf"(?<![\w.]){re.escape(value)}(?!\w|\.\d)", " ", sentence)
+        limit = _TIME_LIMIT_RE.search(sentence)
+        seconds = sum(float(_NUMBER_WORDS.get(number.lower(), number)) * (1 if s else 3600 if h else 60)
+                      for number, s, h in re.findall(_TIME, limit[0], re.IGNORECASE)) if limit else _AWAITED_SECONDS
+        waits.append((step["locator"], value, f"{min(max(seconds, 1), _LONGEST_WAIT_SECONDS):g}s"))
+    return tuple(waits)
+
+
+# In such a sentence the text may have to be empty: "the message is gone", "whether an error is shown".
+# shortcut: English only, as _VERIFY_Q is; a plan in another language gets no check. Upgrade when such plans come.
+_MAY_BE_EMPTY_RE = re.compile(
+    r"\b(?:no|not|never|none|nothing|empty|blank|without|clear(?:s|ed)?|resets?|remov\w+|gone|disappear\w*|hidden|if|whether)\b"
+    r"|\bcheck[ -]?(?:in|out)\b"  # "Get the check-in date" checks nothing
+    r"|n[’']t\b", re.IGNORECASE)
+
+
+def checked_without_words(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """The locators of the plan's `Get Text` steps that check a text without naming its words ("Check the success
+    message"), for robot_code_normalizer.check_unread_texts. Not a read the request only asks for ("Get the name of …"), a
+    step in a loop or under a condition, and a sentence that may want no text there."""
+    return tuple(
+        step["locator"] for step in merged
+        if _normalize_keyword(step.get("keyword")) == "get text" and step.get("found") and step.get("locator")
+        and not any(step.get(key) for key in ("value", "condition_type", "condition_value", "condition_expression"))
+        and not _loop_type(step) and _VERIFY_Q.search(said := str(step.get("step_description") or ""))
+        and not _MAY_BE_EMPTY_RE.search(said))
+
+
 def _fetch_locator_mapping(
     elements: list[dict[str, Any]],
     url: str,
     user_query: str,
     run_tool: Callable[..., dict[str, Any]] | None,
-) -> dict[str, dict[str, Any]]:
-    """ONE batch tool call; every failure mode returns {} (placeholder path)."""
+) -> tuple[dict[str, dict[str, Any]], Any]:
+    """ONE batch tool call: the locators and the status the opened page answered. Every failure mode returns {} for
+    the locators (placeholder path)."""
     runner = run_tool or _default_run_tool
     # bs types each value itself; the swap-back stays for page text that shows one (D22).
     secrets = _secret_values(elements)
@@ -1585,7 +1710,71 @@ def _fetch_locator_mapping(
             "to the found:false placeholder path (no retry by design)",
             shown,
         )
-    return response.get("locator_mapping") or {}
+    return response.get("locator_mapping") or {}, response.get("page_status")
+
+
+# Steps after which the test's page is no longer one browser-service saw as a tab: it stays in the agent's own.
+_OPENS_A_PAGE = frozenset({"new page", "open browser", "new browser", "new context", "close page", "close context"})
+
+
+def _is_plain(step: dict[str, Any]) -> bool:
+    return not (_loop_type(step) or step.get("condition_type") or step.get("condition_value"))
+
+
+def _tab_steps(
+    steps: list[dict[str, Any]], step_element_ids: dict[int, str], found: dict[int, dict[str, Any]],
+) -> dict[int, dict[str, Any]] | None:
+    """{plan index: the `Switch Page` step to put before it}, or None when one tab has no sure way to it. `found`:
+    the entry of every step whose element was found, in plan order."""
+    keywords = [_normalize_keyword(step.get("keyword")) for step in steps]
+    switches: dict[int, dict[str, Any]] = {}
+    here, before, known = 1, -1, set()  # the tab the test is on, its last step there, the tabs a `${tab_N}` holds
+    used: set[str] = set()
+    for index, entry in found.items():
+        tab = entry["tab"]
+        if here != tab:
+            if step_element_ids[index] in used and "go back" not in keywords[before + 1:index]:
+                return None  # looked up before the tab changed: is that one meant, or the same one on this tab?
+            at, target, said = index, f"${{tab_{tab}}}", "Go on in the other browser tab"
+            if tab not in known:
+                clicks = [i for i, element_id in step_element_ids.items()
+                          if element_id == entry.get("tab_opened_by") and keywords[i] in _PLAIN_CLICKS]
+                # `NEW` is the newest tab, so the line stands right behind the one click that opened it
+                if clicks != [before] or not _is_plain(steps[before]):
+                    return None
+                at, target, said = before + 1, "NEW", "Go on in the new browser tab that this click opened"
+            elif not (_is_plain(steps[index - 1]) or _is_plain(steps[index])):
+                return None  # inside a loop, or between two steps of one condition
+            switches[at] = {"step_description": said, "keyword": "Switch Page",
+                            "line": f"${{tab_{here}}}=    Switch Page    {target}"}
+            known.add(here)
+        here, before = tab, index
+        used.add(step_element_ids[index])
+    return None if any(k in _OPENS_A_PAGE for k in keywords[min(switches):before]) else switches
+
+
+def _switch_tabs(
+    steps: list[dict[str, Any]], step_element_ids: dict[int, str], locator_mapping: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
+    """(the mapping, _tab_steps) when browser-service found elements on several browser tabs.
+
+    `tab` is the element's tab (1 = where the first one was found), `tab_opened_by` the element whose click opened it.
+    An element on a tab the test cannot surely reach (two opened at once, the browser AI opened it, a click in a loop) is
+    not found, as it was before browser-service followed the browser AI there. A plan that switches itself is left alone.
+    """
+    found = {index: locator_mapping[element_id] for index, element_id in sorted(step_element_ids.items())
+             if _entry_found(locator_mapping.get(element_id))}
+    tabs = [entry.get("tab") for entry in found.values()]
+    if (any(type(tab) is not int for tab in tabs) or set(tabs) <= {1}
+            or any(_normalize_keyword(step.get("keyword")).startswith("switch ") for step in steps)):
+        return locator_mapping, {}
+    switches = _tab_steps(steps, step_element_ids, found)
+    if switches is not None:
+        logger.info("The test goes to another browser tab at %d place(s) (signal: tab-switch-planned)", len(switches))
+        return locator_mapping, switches
+    logger.warning("Elements on another browser tab are not found: the test has no sure way to it (signal: tab-not-reached)")
+    return {element_id: {"found": False} if entry.get("tab", 1) != 1 else entry
+            for element_id, entry in locator_mapping.items()}, {}
 
 
 _ACTIONS_BS_PERFORMS = _ACTION_PRECEDENCE.keys() - {"get_text"}
@@ -1762,14 +1951,48 @@ def _page_count_line(count: dict[str, Any]) -> str:
     return line + f"The test checks {count['checks']}: please check which one is right."
 
 
-def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, Any]] = ()) -> list[str]:
-    """The Generation Logs copy: title, one line per cause present, one per number the page does not hold (`counts`,
-    see _page_count_line), footer. [] for none of both."""
-    if not entries and not counts:
+def _page_error(status: Any) -> int | None:
+    """The status of the test's first page when it says that the page is missing or broken: 404, 410 or 5xx. None for
+    any other: a login wall (401, 403) or a limit (429) says nothing about the address."""
+    return status if type(status) is int and (status in (404, 410) or 500 <= status <= 599) else None
+
+
+def _unanswered_dialogs(
+    steps: list[dict[str, Any]],
+    step_element_ids: dict[int, str],
+    locator_mapping: dict[str, dict[str, Any]],
+) -> list[dict[str, str]]:
+    """The questions the page asked while browser-service was at an element and the plan gives no answer, as `{"kind":
+    "confirm" | "prompt", "description"}`. The test has no line for them, so the Browser library presses Cancel. An alert
+    has only OK, and the library lets the test leave a page that asks (beforeunload): neither is reported. [] for a plan
+    with a dialog step whose answer we could not read (_dialog_answer): browser-service was not told, the test may be."""
+    if any(_normalize_keyword(step.get("keyword")) in _DIALOG_KEYWORDS and not _dialog_answer(step) for step in steps):
+        return []
+    asked = []
+    for index, element_id in step_element_ids.items():
+        told = (locator_mapping.get(element_id) or {}).get("dialogs")
+        for kind in ("confirm", "prompt"):
+            entry = {"kind": kind, "description": (steps[index].get("element_description") or "").strip()}
+            if isinstance(told, list) and kind in told and entry not in asked:
+                asked.append(entry)
+    return asked
+
+
+def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, Any]] = (),
+                    page_error: int | None = None, idle_enters: Sequence[str] = (),
+                    dialogs: Sequence[dict[str, str]] = ()) -> list[str]:
+    """The Generation Logs copy: title, one line for a first page that answered an error (_page_error), one per cause
+    present, one per number the page does not hold (`counts`, see _page_count_line), one per field in which Enter changed
+    nothing (`idle_enters`, own_steps.add_own_steps), one per kind of question the plan does not answer (`dialogs`,
+    _unanswered_dialogs), footer. [] for none of them."""
+    if not entries and not counts and not page_error and not idle_enters and not dialogs:
         return []
     n = len(entries)
     lines = [
-        "Delivered — we counted another number of elements than your request says" if not entries
+        "Delivered — we counted another number of elements than your request says" if counts and not entries
+        else "Delivered — the first page of this test answered with an error" if page_error and not entries
+        else "Delivered — the page asked a question your request does not answer" if dialogs and not entries
+        else "Delivered — pressing Enter changed nothing on the page" if not entries
         else "Delivered — 1 element was not found while this test was generated" if n == 1
         else f"Delivered — {n} elements were not found while this test was generated"
     ]
@@ -1780,6 +2003,12 @@ def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, An
     def quoted(group: list[dict[str, Any]]) -> str:
         return ", ".join(f"“{e['description']}”" for e in group)
 
+    if page_error:
+        meaning, check = (("the site had an error", "that the site works") if page_error >= 500
+                          else ("page not found", "the address"))
+        lines.append(
+            f"The first web address in this test answered {page_error} ({meaning}) when we opened it. The test opens "
+            f"the same address, so its steps may fail there: check {check} and generate again.")
     if group := of("not_found"):
         if len(group) == 1:
             lines.append(
@@ -1846,16 +2075,33 @@ def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, An
                 f"{len(group)} steps do not name an element ({keywords}). Describe each element in "
                 "your test description and generate again.")
     lines += [_page_count_line(count) for count in counts]
+    lines += [f"Pressing Enter in “{field}” changed nothing on the page. If this page needs a click on a button there, "
+              "say so in your description and generate again." for field in idle_enters]
+    if group := [dialog for dialog in dialogs if dialog["kind"] == "confirm"]:
+        lines.append(
+            f"{quoted(group)} — the page asked for a confirmation there, and your request does not say what to answer. "
+            "We pressed OK to go on, but the test presses Cancel: what OK starts does not happen in it. Say the answer in "
+            "your request, for example “accept the confirmation”, and generate again.")
+    if group := [dialog for dialog in dialogs if dialog["kind"] == "prompt"]:
+        lines.append(
+            f"{quoted(group)} — the page asked for a text in a pop-up there, and your request does not say what to type. "
+            "The test presses Cancel. Say it in your request, for example “type Ann into the pop-up and accept it”, and "
+            "generate again.")
     lines.append("You can still edit the code or run the test.")
     return lines
 
 
-def not_found_notice(count: int, other_number: bool = False) -> str:
-    """The Generated Code card's subtitle. `other_number`: the page holds another number of elements than the request."""
+def not_found_notice(count: int, other_number: bool = False, page_error: int | None = None, idle_enter: bool = False,
+                     asked: bool = False) -> str:
+    """The Generated Code card's subtitle. `other_number`: the page holds another number of elements than the request.
+    `idle_enter`: Enter changed nothing on the page. `asked`: it asked a question the request does not answer."""
+    opened = f"the first page of this test answered {page_error}"
     number = "we counted another number of elements than your request says"
     noun = "1 element was" if count == 1 else f"{count} elements were"
     missing = f"{noun} not found while generating"
-    said = " and ".join([missing] * (count > 0) + [number] * other_number)
+    said = " and ".join([opened] * bool(page_error) + [missing] * (count > 0) + [number] * other_number
+                        + ["pressing Enter changed nothing on the page"] * idle_enter
+                        + ["the page asked a question your request does not answer"] * asked)
     return f"{said[0].upper()}{said[1:]} — details in Generation Logs below"
 
 
@@ -1907,16 +2153,24 @@ def identify_elements(
                 "navigation or launch step to carry it — the browser call will "
                 "run, the generated test will not navigate", url)
     locator_mapping: dict[str, dict[str, Any]] = {}
+    page_status = None
 
     if elements and url:
         notify(30, "🌐 Navigating to website and detecting elements...")
-        locator_mapping = _fetch_locator_mapping(elements, url, user_query, run_tool)
+        locator_mapping, page_status = _fetch_locator_mapping(elements, url, user_query, run_tool)
     elif elements:
         logger.warning(
             "Plan has %d locator-needing elements but no navigation URL — "
             "skipping browser call; all get the found:false placeholder",
             len(elements),
         )
+
+    # browser-service's tab marks are external input: a malformed one costs the lines, never the generation.
+    tab_steps: dict[int, dict[str, Any]] = {}
+    try:
+        locator_mapping, tab_steps = _switch_tabs(dict_steps, step_element_ids, locator_mapping)
+    except Exception:
+        logger.warning("tab marks skipped — the test stays on its first tab", exc_info=True)
 
     # Kept beside the steps like change_waits: the assembler never sees it. A locator
     # step that names no element has no element, so it is added to the count here.
@@ -1950,9 +2204,21 @@ def identify_elements(
         logger.warning("page counts skipped — the test keeps the request's numbers", exc_info=True)
         page_counts = []
 
+    # By step, not by plan index: the browser AI's own steps move the later ones.
+    tab_before = {id(merged[index]): line for index, line in tab_steps.items()}
+
+    # What the browser AI did by itself and the test needs too, external input as well.
+    try:
+        from src.backend.crew_ai.own_steps import add_own_steps  # here: that module reads this one
+        merged, idle_enters = add_own_steps(dict_steps, step_element_ids, merged, locator_mapping, user_query)
+    except Exception:
+        logger.warning("the browser AI's own steps skipped — the test follows the plan", exc_info=True)
+        idle_enters = []
+
     # LAST: everything above pairs steps with plan indices. Task 6 checks `option_cells` in the code.
     secrets = secret_fields(merged)
-    expanded, option_cells = expand_recorded_choices(merged)
+    expanded, option_cells = expand_recorded_choices(
+        [each for step in merged for each in (tab_before.get(id(step)), step) if each])
 
     return {
         "steps": expanded,
@@ -1966,4 +2232,7 @@ def identify_elements(
         "not_found": not_found,
         "secret_fields": secrets,
         "page_counts": page_counts,
+        "page_error": _page_error(page_status),
+        "idle_enters": idle_enters,
+        "dialogs": _unanswered_dialogs(dict_steps, step_element_ids, locator_mapping),
     }

@@ -632,6 +632,28 @@ Search For Shoes
 
 
 @pytest.fixture
+def plant_link():
+    """plant_link(link, target): leave a link to `target`, as a test container can in its run folder. Where the
+    host refuses one (Windows without the privilege): a hard link os.path.islink calls a link, so a read or a
+    write through it still reaches the target."""
+    real, faked = os.path.islink, {}
+
+    def islink(path):
+        target = faked.get(os.fspath(path))
+        return real(path) or (target is not None and os.path.exists(path) and os.path.samefile(path, target))
+
+    def plant(link, target):
+        try:
+            os.symlink(target, link)
+        except OSError:
+            os.link(target, link)
+            faked[os.fspath(link)] = target
+
+    with patch("os.path.islink", islink):
+        yield plant
+
+
+@pytest.fixture
 def tmp_metrics_dir(tmp_path):
     """Temporary directory for metrics file storage tests."""
     metrics_dir = tmp_path / "metrics"

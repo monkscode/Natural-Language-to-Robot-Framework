@@ -3,7 +3,7 @@ Unit tests for WorkflowMetricsModels — Pydantic models for metrics.
 """
 
 import pytest
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class TestWorkflowMetricsModel:
@@ -142,6 +142,30 @@ class TestUrlOptional:
         m = WorkflowMetrics(**self._valid_data())
         resp = WorkflowMetricsResponse.from_workflow_metrics(m)
         assert resp.url is None
+
+
+class TestResponseTimestamp:
+    """The API names the zone of a run's time; a browser reads one without a zone as its own."""
+
+    def _response(self, timestamp):
+        from src.backend.core.models.workflow_metrics_models import (
+            WorkflowMetrics,
+            WorkflowMetricsResponse,
+        )
+        m = WorkflowMetrics(
+            workflow_id="wf-1", timestamp=timestamp, url=None,
+            total_llm_calls=0, total_cost=0.0, execution_time=0.0)
+        return datetime.fromisoformat(WorkflowMetricsResponse.from_workflow_metrics(m).timestamp)
+
+    def test_a_stored_time_without_a_zone_is_the_servers_own(self):
+        stored = datetime(2026, 10, 17, 5, 57, 19, 919913)
+        sent = self._response(stored)
+        assert sent.utcoffset() is not None
+        assert sent.timestamp() == stored.timestamp()
+
+    def test_a_time_with_a_zone_stays_the_same_moment(self):
+        stored = datetime(2026, 10, 17, 5, 57, 19, tzinfo=timezone.utc)
+        assert self._response(stored) == stored
 
 
 # ===================================================================

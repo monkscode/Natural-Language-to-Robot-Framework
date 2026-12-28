@@ -47,17 +47,22 @@ from src.backend.auth.secrets import secret_names_in_code
 from src.backend.core.config import settings
 from src.backend.core.workflow_metrics import calculate_crewai_cost
 from src.backend.crew_ai.robot_code_normalizer import (
+    add_value_waits,
+    check_unread_texts,
     drop_empty_names,
     ensure_browser_timeout,
     insert_change_waits,
     link_secret_fields,
+    make_upload_file,
     normalize_robot_code,
     read_box_states,
+    read_short_numbers,
     remove_change_waits,
     remove_row_click_guard,
     restore_secret_placeholders,
     warn_missing_option_locators,
     rewrite_check_expressions,
+    rewrite_dialog_lines,
     rewrite_empty_loop_checks,
     rewrite_keyword_names,
     rewrite_opening,
@@ -71,10 +76,17 @@ from src.backend.crew_ai.robot_code_normalizer import (
     strip_redundant_css_prefix,
     type_planned_texts,
 )
-from src.backend.crew_ai.element_identification import box_locators, typed_texts
+from src.backend.crew_ai.element_identification import (
+    awaited_values,
+    box_locators,
+    checked_without_words,
+    example_upload,
+    typed_texts,
+)
 from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
+from src.backend.core.secret_scrub import is_planted
 from src.backend.services.docker_service import (
     IMAGE_TAG,
     normalize_docker_mount_source,
@@ -222,8 +234,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
       Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → read_box_states → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → make_upload_file → read_box_states → rewrite_select_text_reads →
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_unread_texts → add_value_waits → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -247,6 +259,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # select's Should Contain first.
     # Then a check's expression or pattern that Robot hands Python as something else is repaired (before the
     # rules below, which read expressions).
+    # Then the prompt's number line learns that 12k is no 12.
     # Then a declared name without a value that a check reads loses its row, so the check fails instead of passing on nothing.
     # Then the empty-loop guard: a positive check inside a FOR over a Get Elements
     # list gets one Should Not Be Empty line. It runs after those so that, on generation,
@@ -257,6 +270,9 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
     # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
+    # Then a test keeps one answer for each dialog, and a text the plan checks without naming its words must not be empty.
+    # Then a count, a list or an awaited text that a check compares gets a never-failing wait above its read; last, so it
+    # copies the comparison as the rules above left it.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
     # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
@@ -265,21 +281,27 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # The very first: SeleniumLibrary names become Browser's, so `Input Password` is a typing step for the next rule.
     # Then the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
-    # Then a field typed from a name nothing sets gets the plan's own text, and a box the plan names is read as it stands now.
+    # Then a field typed from a name nothing sets gets the plan's own text, a file the plan does not name is made by the
+    # test, and a box the plan names is read as it stands now.
     for name, rewrite in (("rewrite_keyword_names", rewrite_keyword_names),
                           ("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
                           ("type_planned_texts",
                            lambda code: type_planned_texts(code, typed_texts(plan_steps), unset_names)),
+                          ("make_upload_file", lambda code: make_upload_file(code, example_upload(plan_steps))),
                           ("read_box_states", lambda code: read_box_states(code, box_locators(plan_steps))),
                           ("rewrite_select_text_reads", rewrite_select_text_reads),
                           ("rewrite_typed_value_reads", rewrite_typed_value_reads),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
                           ("rewrite_check_expressions", rewrite_check_expressions),
+                          ("read_short_numbers", read_short_numbers),
                           ("drop_empty_names", drop_empty_names),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
                           ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
                           ("rewrite_opening", rewrite_opening),
+                          ("rewrite_dialog_lines", rewrite_dialog_lines),
+                          ("check_unread_texts", lambda code: check_unread_texts(code, checked_without_words(plan_steps))),
+                          ("add_value_waits", lambda code: add_value_waits(code, awaited_values(plan_steps))),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:
             robot_code = rewrite(robot_code)
@@ -426,7 +448,9 @@ def run_dryrun_in_container(client, run_id: str, robot_code: str) -> dict:
     dryrun_filepath = os.path.join(dryrun_dir, dryrun_filename)
     output_xml_path = os.path.join(dryrun_dir, "output.xml")
 
-    # Write the test file (FastAPI-container-visible path)
+    # Write the test file (FastAPI-container-visible path); never through a link an earlier round left
+    if is_planted(dryrun_filepath):
+        os.unlink(dryrun_filepath)
     with open(dryrun_filepath, "w", encoding="utf-8") as f:
         f.write(robot_code)
     logger.info("🔬 DRYRUN: wrote test to %s", dryrun_filepath)
@@ -511,6 +535,9 @@ def run_dryrun_in_container(client, run_id: str, robot_code: str) -> dict:
             "dryrun produced no output.xml — treating as infrastructure failure "
             f"(exit_code={exit_code}). Container stdout/stderr (tail): {startup_logs[:500]}"
         )
+
+    if is_planted(output_xml_path):
+        raise RuntimeError("the dryrun's output.xml is not a plain file (a link, for example), so it was not read")
 
     passed, errors = _parse_dryrun_output_xml(output_xml_path, exit_code)
     logger.info("🔬 DRYRUN: run_id=%s exit=%s passed=%s", run_id, exit_code, passed)
@@ -712,7 +739,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
 
     def _handed(text) -> str:
         """`text` as the repair LLM gets it: WITHOUT the two change-wait lines (it would edit, copy or "fix" them; only
-        when marks exist: no marks, no pair of ours) and the three row-click guard lines (#222). Typed secrets are
+        when marks exist: no marks, no pair of ours), the three row-click guard lines (#222) and the value waits. Typed secrets are
         `{{NAME}}`; a `%{NLRF_SECRET_NAME}` reference elsewhere (check lines, Variables rows, locators) it sees as is.
         Only names, never values (#131). `insert_change_waits` and the chain put all of it back on the repaired test."""
         return restore_secret_placeholders(remove_row_click_guard(remove_change_waits(text) if change_waits else text))

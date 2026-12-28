@@ -339,7 +339,8 @@ class WorkflowMetricsResponse(WorkflowMetricsBase):
         """Convert from WorkflowMetrics model."""
         return cls(
             workflow_id=m.workflow_id,
-            timestamp=m.timestamp.isoformat(),
+            # Stored without a zone (the server's own time): name it, or a browser reads it as its own.
+            timestamp=m.timestamp.astimezone().isoformat(),
             url=m.url,
             total_llm_calls=m.total_llm_calls,
             total_cost=m.total_cost,

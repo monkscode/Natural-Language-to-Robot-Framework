@@ -21,7 +21,7 @@
  * its own counters, flags and disables.
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -41,6 +41,7 @@ export default function AddFeedbackSheet({ onCreated, onClose }: {
   onClose: () => void
 }) {
   const { user, isAdmin } = useAuth()
+  const uid = useId()
   const [orgs, setOrgs] = useState<Org[]>([])
   const [orgId, setOrgId] = useState(isAdmin ? '' : (user?.org_id ?? ''))
   const [orgErr, setOrgErr] = useState('')
@@ -128,9 +129,11 @@ export default function AddFeedbackSheet({ onCreated, onClose }: {
         </SheetHeader>
         <div className="mt-4 space-y-4 text-sm">
           <div>
-            <label className="mb-1 block text-xs font-medium">Owning org *</label>
+            {isAdmin
+              ? <label htmlFor={`${uid}-org`} className="mb-1 block text-xs font-medium">Owning org *</label>
+              : <p className="mb-1 block text-xs font-medium">Owning org *</p>}
             {isAdmin ? (
-              <select className={selectCls} value={orgId} onChange={e => setOrgId(e.target.value)}>
+              <select id={`${uid}-org`} className={selectCls} value={orgId} onChange={e => setOrgId(e.target.value)}>
                 <option value="">— choose an org —</option>
                 {orgs.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
               </select>
@@ -174,8 +177,9 @@ export default function AddFeedbackSheet({ onCreated, onClose }: {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">Feedback text *</label>
+            <label htmlFor={`${uid}-text`} className="mb-1 block text-xs font-medium">Feedback text *</label>
             <Textarea
+              id={`${uid}-text`}
               value={text}
               maxLength={500}
               onChange={e => setText(e.target.value)}
@@ -186,8 +190,9 @@ export default function AddFeedbackSheet({ onCreated, onClose }: {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">Example user request this hint applies to *</label>
+            <label htmlFor={`${uid}-anchor`} className="mb-1 block text-xs font-medium">Example user request this hint applies to *</label>
             <Textarea
+              id={`${uid}-anchor`}
               value={anchor}
               maxLength={500}
               onChange={e => setAnchor(e.target.value)}
@@ -199,8 +204,8 @@ export default function AddFeedbackSheet({ onCreated, onClose }: {
             </p>
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-xs font-medium">Scope *</label>
+          <div role="group" aria-labelledby={`${uid}-scope`}>
+            <p id={`${uid}-scope`} className="mb-1.5 block text-xs font-medium">Scope *</p>
             <div className="space-y-1.5">
               {[
                 { v: 'url', label: 'This URL only' },
@@ -223,14 +228,14 @@ export default function AddFeedbackSheet({ onCreated, onClose }: {
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="mb-1 block text-xs font-medium">Category</label>
-              <select className={selectCls} value={category} onChange={e => setCategory(e.target.value)}>
+              <label htmlFor={`${uid}-category`} className="mb-1 block text-xs font-medium">Category</label>
+              <select id={`${uid}-category`} className={selectCls} value={category} onChange={e => setCategory(e.target.value)}>
                 {HINT_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium">Original failure category</label>
-              <select className={selectCls} value={failureCat} onChange={e => setFailureCat(e.target.value)}>
+              <label htmlFor={`${uid}-failure`} className="mb-1 block text-xs font-medium">Original failure category</label>
+              <select id={`${uid}-failure`} className={selectCls} value={failureCat} onChange={e => setFailureCat(e.target.value)}>
                 <option value="">— none —</option>
                 {FAILURE_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
               </select>

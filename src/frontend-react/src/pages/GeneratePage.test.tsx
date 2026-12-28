@@ -1108,6 +1108,35 @@ describe('GeneratePage — while executing', () => {
     expect(screen.getByPlaceholderText(/Generated code appears here/)).toBeDisabled()
     expect(screen.getByRole('button', { name: /Executing…/ })).toBeDisabled()
   })
+
+  it('stops saying "Executing" once the verdict is in, and keeps Run disabled until the stream ends', async () => {
+    // The server holds the stream open after the verdict (report, learning),
+    // and it still holds the claim on this run id: no second run may start.
+    allowFeedbackMount()
+    let finish: () => void = () => {}
+    mockStreamSSE.mockImplementation(async (_path, _body, onEvent) => {
+      onEvent({
+        status: 'complete',
+        result: { report_html: '/reports/RUN-1/log.html', logs: 'Results: 1 passed, 0 failed' },
+        test_status: 'passed',
+      })
+      await new Promise<void>(resolve => { finish = resolve })
+    })
+    renderPage()
+    pasteCode()
+    fireEvent.click(screen.getByRole('button', { name: /^Run Test/ }))
+
+    await screen.findByText('Test passed! 🎉')
+    expect(screen.queryByText(/Executing/)).toBeNull()
+    expect(screen.queryByText('Running your scenario')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Saving results…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /New Test/ })).toBeDisabled()
+    expect(screen.getByPlaceholderText(/Generated code appears here/)).toBeDisabled()
+
+    finish()
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Run Test/ })).not.toBeDisabled())
+  })
 })
 
 describe('GeneratePage — logs after a run', () => {

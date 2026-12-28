@@ -26,7 +26,7 @@ deterministic whichever one Postgres picks as the victim.
 
 Referenced by: none (registry unit tests only).
 Depends on: src/backend/core/run_registry.py (assign_runs, delete_group,
-_visible_group).
+close_abandoned_runs, _visible_group).
 """
 import threading
 import uuid
@@ -258,3 +258,36 @@ def test_delete_group_does_not_deadlock_with_assign_tests(reg):
         "SELECT count(*) FROM run_groups WHERE group_id = %s",
         (folder,)).fetchone()[0]
     assert left == 0
+
+
+def test_the_abandoned_run_sweep_never_waits_for_a_move(reg):
+    """A move of three dead runs is paused after its first row; the sweep runs.
+
+    The sweep leaves the held row and closes the other two at once: a sweep
+    that waits holds rows the move wants next, and one of the two dies. Here a
+    waiting sweep ends at the fixture's lock_timeout and returns []. The runs
+    have no test (they died while generating), so no lock on `tests` can order
+    the two. The held row is the MIDDLE one: whichever way the scan goes, a
+    waiting sweep already holds another."""
+    r, admin, dsn = reg
+    folder, _, _, _ = _seed(admin)
+    runs = [str(uuid.uuid4()) for _ in range(3)]
+    for run_id in runs:
+        admin.execute(
+            "INSERT INTO test_runs (run_id, user_id, status, org_id, updated_at)"
+            " VALUES (%s, %s, 'running', %s, now() - interval '2 hours')",
+            (run_id, USER, ORG))
+
+    with psycopg.connect(dsn) as move:
+        move.execute("UPDATE test_runs SET group_id = %s WHERE run_id = %s",
+                     (folder, runs[1]))
+        assert sorted(r.close_abandoned_runs(3600)) == sorted([runs[0], runs[2]])
+        move.execute("UPDATE test_runs SET group_id = %s WHERE run_id = ANY(%s)",
+                     (folder, runs))
+        move.commit()
+
+    assert r.close_abandoned_runs(3600) == [runs[1]], "the next sweep closes it"
+    rows = admin.execute(
+        "SELECT DISTINCT status, group_id FROM test_runs WHERE run_id = ANY(%s)",
+        (runs,)).fetchall()
+    assert rows == [("error", folder)], "both writes have to land"

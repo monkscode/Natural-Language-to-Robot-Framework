@@ -22,6 +22,7 @@ import pytest
 
 from src.backend.crew_ai.plan_check import _compared_words, unset_names
 from src.backend.crew_ai.prompts.components import PromptComponents
+from src.backend.crew_ai.robot_code_normalizer import read_short_numbers
 from src.backend.services.dryrun_service import extract_and_normalize_robot_code
 
 
@@ -589,7 +590,8 @@ class TestAssemblerValidationExamples:
         code = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Test Cases ***\nT\n    New Page    https://x.test\n"
                 "    ${product_price}=    Get Text    id=p\n    ${delivery_text}=    Get Text    id=d\n" + "\n".join(lines))
         out = extract_and_normalize_robot_code(SimpleNamespace(pydantic=SimpleNamespace(code=code)))
-        assert "\n".join(lines) in out
+        assert "\n".join(lines[:2]) in out and out.split("\n")[-1] == lines[3]
+        assert out.split("\n")[-2] == read_short_numbers(code).split("\n")[-2] != lines[2]
 
     def test_a_text_that_must_not_be_there_is_two_lines(self):
         """Without `collapse_spaces` a must-not "Not available" passes on a page that shows "Not&nbsp;available"."""

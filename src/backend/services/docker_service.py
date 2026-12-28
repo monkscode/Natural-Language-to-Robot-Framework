@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import docker
@@ -46,7 +47,7 @@ DOCKERFILE_PATH = os.path.join(os.path.dirname(
 from src.backend.core.artifact_store import STAGING_ROOT
 from src.backend.core.config import settings
 from src.backend.core.secret_scrub import (
-    MAX_REPORT_FILE_BYTES, ScrubError, is_inside, mask_values, scrub_run_dir,
+    MAX_REPORT_FILE_BYTES, ScrubError, is_inside, is_planted, mask_values, scrub_run_dir,
 )
 ROBOT_TESTS_DIR = str(STAGING_ROOT)
 
@@ -541,6 +542,17 @@ def run_test_in_container(client: docker.DockerClient, run_id: str, test_filenam
         except Exception as e:
             logging.error(
                 f"❌ DOCKER SERVICE: Failed to remove container {container_name}: {_m(str(e))}")
+
+        # Before anything reads them: parsing a link would show the user the file it points to.
+        run_dir = Path(ROBOT_TESTS_DIR) / run_id
+        planted = [n for n in ("output.xml", "log.html", "report.html") if is_planted(run_dir / n)]
+        if planted:
+            for name in planted:  # removed, so the next run of this id starts clean
+                with contextlib.suppress(OSError):
+                    (run_dir / name).unlink()
+            raise RuntimeError(
+                f"After the test, {', '.join(planted)} was not a plain file (a link, for example), so the test "
+                "result was not read. Take the step that replaces it out of the test, then run it again.")
 
         # Use Robot Framework output files instead of Docker container logs
         output_xml_path = os.path.join(ROBOT_TESTS_DIR, run_id, "output.xml")

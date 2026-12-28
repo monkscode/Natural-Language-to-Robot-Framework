@@ -71,6 +71,9 @@ def _make_run_crew_result(
     raw_code=None,
     not_found=(),
     page_counts=(),
+    page_error=None,
+    idle_enters=(),
+    dialogs=(),
 ):
     """Build the RunCrewResult returned by run_crew() — the single-task
     ASSEMBLER crew (Task 16). Delivered code comes from tasks[-1] (the
@@ -116,7 +119,8 @@ def _make_run_crew_result(
 
     return RunCrewResult(MagicMock(), crew, None, {}, llm_monitor,
                          stage_metrics, shared_llm, {"assembly_output": 1},
-                         not_found=not_found, page_counts=page_counts)
+                         not_found=not_found, page_counts=page_counts, page_error=page_error,
+                         idle_enters=idle_enters, dialogs=dialogs)
 
 
 def _run_workflow(query="login to github.com", provider="gemini", model="gemini-2.5-flash",
@@ -526,6 +530,34 @@ class TestWorkflowCompletionPaths:
                    for e in events)
         assert not any("Success!" in e.get("message", "") for e in events)
 
+    def test_a_first_page_that_answered_404_reaches_the_event_not_the_test(self):
+        def delivered(**result):
+            events = _run_workflow(crew_result=_make_run_crew_result(**result))
+            return events, next(e for e in events if e.get("status") == "complete")
+        events, complete = delivered(page_error=404)
+        assert "answered 404 (page not found)" in complete["not_found_lines"][1]
+        assert complete["not_found_notice"].startswith("The first page of this test answered 404")
+        assert not any("Success!" in e.get("message", "") for e in events)
+        assert complete["robot_code"] == delivered()[1]["robot_code"]
+
+    def test_an_enter_that_changed_nothing_reaches_the_event_not_the_test(self):
+        events = _run_workflow(crew_result=_make_run_crew_result(idle_enters=("search field",)))
+        complete, plain = (next(e for e in run if e.get("status") == "complete") for run in (events, _run_workflow()))
+        assert complete["not_found_lines"][1].startswith("Pressing Enter in “search field” changed nothing on the page.")
+        assert complete["not_found_notice"].startswith("Pressing Enter changed nothing on the page")
+        assert not any("Success!" in e.get("message", "") for e in events)
+        assert complete["robot_code"] == plain["robot_code"] and "not_found_lines" not in plain
+
+    def test_a_question_nobody_answered_reaches_the_event_not_the_test(self):
+        def delivered(**result):
+            events = _run_workflow(crew_result=_make_run_crew_result(**result))
+            return events, next(e for e in events if e.get("status") == "complete")
+        events, complete = delivered(dialogs=({"kind": "confirm", "description": "Delete button"},))
+        assert complete["not_found_lines"][1].startswith("“Delete button” — the page asked for a confirmation there")
+        assert complete["not_found_notice"].startswith("The page asked a question your request does not answer")
+        assert not any("Success!" in e.get("message", "") for e in events)
+        assert complete["robot_code"] == delivered()[1]["robot_code"]
+
     COUNTED = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n"
                "    Get Element Count    css=.book    ==    55\n    Close Browser\n")
     PAGE_COUNT = {"said": 20, "shows": 55, "sure": True, "description": "book items", "locator": "css=.book"}
@@ -642,6 +674,16 @@ class TestWorkflowCompletionPaths:
         assert fake_key not in complete["dryrun_message"]
         assert "[REDACTED]" in complete["dryrun_message"]
         assert "rejected by the runner" in complete["dryrun_message"]
+
+    def test_dryrun_errors_are_redacted_before_they_reach_the_client(self):
+        """Robot echoes a keyword's arguments, a typed password included (TODO row 87)."""
+        def failed_gate(workflow_id, code, *a, **k):
+            return {"code": code, "dryrun_status": "failed",
+                    "dryrun_errors": "No keyword with name 'Fill Text id=pw password=hunter2' found. "
+                                     "Did you mean: Browser.Fill Text", "repair_usage": {}}
+        complete = next(e for e in _run_workflow(gate=failed_gate) if e.get("status") == "complete")
+        assert "hunter2" not in complete["dryrun_errors"]
+        assert "Did you mean: Browser.Fill Text" in complete["dryrun_errors"]
 
     def test_plain_gate_reason_arrives_unchanged(self):
         message = "dryrun produced no output.xml — treating as infrastructure failure"

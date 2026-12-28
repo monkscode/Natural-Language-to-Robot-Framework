@@ -12,7 +12,8 @@ import RobotCodeEditor from '@/components/RobotCodeEditor'
 import { ALREADY_RECORDED_HEADING, SWITCHED_OFF_MARKER } from '@/components/RecordedCorrections'
 
 /* ── Types ── */
-type Phase = 'idle' | 'generating' | 'executing'
+// 'saving': the verdict is on screen while the server still stores the run.
+type Phase = 'idle' | 'generating' | 'executing' | 'saving'
 type Outcome = 'pass' | 'fail' | null
 interface LogEntry { kind: 'info' | 'success' | 'error' | 'warning'; ts: string; msg: string }
 
@@ -1071,6 +1072,7 @@ function runButtonIcon(busy: boolean, hasCode: boolean): ReactNode {
 function runButtonLabel(phase: Phase, genProgress: number, hasCode: boolean, hasQuery: boolean): string {
   if (phase === 'generating') return `Generating… ${genProgress}%`
   if (phase === 'executing') return 'Executing…'
+  if (phase === 'saving') return 'Saving results…'
   if (hasCode) return 'Run Test'
   if (hasQuery) return 'Generate Test'
   return 'Enter a query or paste code'
@@ -1179,7 +1181,7 @@ export default function GeneratePage() {
   const execRef = useRef<HTMLDivElement>(null)     // auto-scroll target while executing
   const resultRef = useRef<HTMLDivElement>(null)   // auto-scroll target on completion
 
-  const busy = phase === 'generating' || phase === 'executing'
+  const busy = phase !== 'idle'
 
   // Prefill from History's Re-run action. One-shot: the router state is
   // cleared immediately so a refresh starts from a clean page.
@@ -1280,6 +1282,7 @@ export default function GeneratePage() {
         } else if (data.status === 'complete' && data.result) {
           const passed = data.test_status === 'passed'
           setOutcome(passed ? 'pass' : 'fail')
+          setPhase('saving')
           setExecSecs(execStart.current ? (Date.now() - execStart.current) / 1000 : null)
           const report = data.result.report_html || null
           const log = data.result.log_html || null

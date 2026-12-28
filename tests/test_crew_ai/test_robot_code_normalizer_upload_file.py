@@ -1,0 +1,77 @@
+"""Tests for make_upload_file (robot_code_normalizer) and example_upload (element_identification).
+
+"Upload a small text file" gave a test that uploads `${CURDIR}/test_data.csv`, a file nobody made: red every time. The test
+now holds a small file itself. A file the request names, a picture, a PDF stay as they were."""
+
+import re
+
+import pytest
+
+from src.backend.core.pass_quality import check_pass_quality
+from src.backend.crew_ai.element_identification import example_upload
+from src.backend.crew_ai.plan_check import plan_misses
+from src.backend.crew_ai.prompts.components import PromptComponents
+from src.backend.crew_ai.robot_code_normalizer import make_upload_file
+
+_ROWS = re.search(r"# TODO.*\n.*test_data\.csv", PromptComponents.FILE_UPLOAD_HANDLING).group()  # what the writer copies
+_HEAD = "*** Settings ***\nLibrary    Browser\n\n*** Variables ***\n${url}    https://x.test\n"
+_TEST = "\n${field}    id=file\n\n*** Test Cases ***\nT\n    New Page    ${url}\n    Upload File By Selector    ${field}    ${UPLOAD_FILE}\n    Click    id=go"
+_MADE = "&{UPLOAD_FILE}    name=test_data.txt    mimeType=text/plain    buffer=Example text"
+
+
+def _plan(sentence: str = "Upload a small text file", value=None) -> list[dict]:
+    return [{"keyword": "Upload File By Selector", "step_description": sentence, "element_description": "file input",
+             "value": value, "locator": "id=file", "found": True}]
+
+
+def _made(sentence: str = "Upload a small text file", value=None, code: str = _HEAD + _ROWS + _TEST) -> str:
+    out = make_upload_file(code, example_upload(_plan(sentence, value)))
+    assert make_upload_file(out, example_upload(_plan(sentence, value))) == out
+    return out
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_the_test_holds_its_own_file(eol):
+    code = (_HEAD + _ROWS + _TEST).replace("\n", eol)
+    out = _made(code=code)
+    assert out.split(eol)[6] == _MADE
+    assert out.split(eol)[5].startswith("# A small example file") and "TODO" not in out
+    assert out.split(eol)[:5] + out.split(eol)[7:] == code.split(eol)[:5] + code.split(eol)[7:]
+    assert plan_misses(out, _plan()) == plan_misses(code, _plan()) == []
+    assert check_pass_quality(out, "Upload a file") == check_pass_quality(code, "Upload a file")
+
+
+@pytest.mark.parametrize("sentence, cells", [
+    ("Upload a file", "name=test_data.txt    mimeType=text/plain    buffer=Example text"),
+    ("Upload a CSV file", r"name=test_data.csv    mimeType=text/csv    buffer=id,name\n1,Example"),
+    ("Upload any json file", 'name=test_data.json    mimeType=application/json    buffer={"name": "Example"}'),
+])
+def test_the_kind_the_step_asks_for(sentence, cells):
+    assert f"&{{UPLOAD_FILE}}    {cells}\n" in _made(sentence)
+
+
+@pytest.mark.parametrize("sentence, value", [
+    ("Upload a profile picture", None), ("Upload a PDF", None), ("Upload the CV", None), ("Upload an image file", None),
+    ("Upload three files", None), ("Upload report.txt", None), ("Upload a text file", "notes.txt"),
+    ("Upload a file", "{{CV_FILE}}"), ("Upload a csv or json file", None),
+])
+def test_a_named_file_and_one_that_is_no_text_stay_the_users(sentence, value):
+    assert _made(sentence, value) == _HEAD + _ROWS + _TEST
+
+
+def test_a_check_of_the_made_up_name_follows_it():
+    code = _HEAD + _ROWS + _TEST + "\n    ${t}=    Get Text    id=name\n    Should Contain    ${t}    test_data.csv"
+    assert _made(code=code).endswith("Should Contain    ${t}    test_data.txt")
+
+
+@pytest.mark.parametrize("line", ["    Should Exist    ${UPLOAD_FILE}", "    Log    ${UPLOAD_FILE}"])
+def test_a_path_that_is_used_as_a_path_stays(line):
+    code = _HEAD + _ROWS + _TEST + "\n" + line
+    assert _made(code=code) == code
+
+
+def test_without_a_plan_or_with_another_file_nothing_changes():
+    code = _HEAD + _ROWS + _TEST
+    assert example_upload(()) is None and make_upload_file(code, None) == code
+    own = code.replace("test_data.csv", "customers.csv")
+    assert _made(code=own) == own

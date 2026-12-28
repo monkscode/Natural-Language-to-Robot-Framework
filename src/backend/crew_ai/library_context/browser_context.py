@@ -81,6 +81,15 @@ class BrowserLibraryContext(LibraryContext):
 """
 
     @property
+    def new_tab_rules(self) -> str:
+        """For the Code Assembler, only when a step carries a `line` (element_identification._switch_tabs)."""
+        return """
+--- ANOTHER BROWSER TAB ---
+A step with the key `line` is that one line of the test: write it in its place, character for character. It moves the
+test to the tab the click before it opened, or to an earlier one. Write no `Switch Page` of your own.
+"""
+
+    @property
     def planning_rules(self) -> str:
         """
         Minimal planning-level rules for Browser Library (~50 tokens).
