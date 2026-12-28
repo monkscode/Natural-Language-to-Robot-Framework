@@ -10,7 +10,12 @@ with the typed element's `own_step`: a click (with the button's proven locator) 
 browser-service decides whether the page needed the step. Here only the plan is asked: the place must be plain, the
 plan must not hold the same click itself, and a request that asks for Enter in so many words keeps it.
 
-An older browser-service sends neither key; an older NLRF drops both (tools/browser_use_tool.py names what it takes).
+The planner writes Enter behind every "search for X". `mark_unasked_enters` tells browser-service which of them the request
+never asked for (owner, 28 Dec 2026): it then clicks the field's button itself, and the click comes back as `own_step`. Or
+the page answered the typing already, or the plan clicks that button next: `action: none`, the Enter goes and nothing takes
+its place. No button, or no proof that it worked: no `own_step`, the Enter stays.
+
+An older browser-service sends neither key and drops the mark; an older NLRF does not know `none` and keeps the Enter.
 
 Referenced by: src/backend/crew_ai/element_identification.py (identify_elements)
 Depends on: src/backend/crew_ai/element_identification.py (how it reads a plan step and builds an identified one)
@@ -40,6 +45,7 @@ _ENTER_ASKED_RE = re.compile(
     r"[\"'“‘`<\[(]*(?:enter|return)\b"
     r"|\bsend(?:s|ing)?\s+(?:the\s+)?(?:key\s+)?[\"'“‘`<\[(]*enter\b"
     r"|(?:\band|\bthen|[+&])\s*[\"'“‘`<\[(]*enter[\"'”’`>\])]*\s*(?:[.,;:!?\n]|$)"
+    r"|[,(]\s*[\"'“‘`<\[]*enter[\"'”’`>\]]*\s*(?:[,.;)]|$)"  # "shoes (Enter)", "type shoes, Enter, and check"
     r"|\b(?:enter|return)[\"'”’`>\])]*\s+(?:key|button)\b", re.IGNORECASE)
 
 
@@ -65,6 +71,30 @@ def _place(steps: list[dict[str, Any]], ids: dict[int, str], element_id: str, ow
     return None
 
 
+def mark_unasked_enters(steps: list[dict[str, Any]], ids: dict[int, str], elements: list[dict[str, Any]], user_query: str) -> None:
+    """`enter_unasked` on each typed element whose one plain Enter the request does not name, in place."""
+    if not user_query or _ENTER_ASKED_RE.search(user_query):
+        return
+    for element in elements:
+        if element.get("then") == ["press Enter"] and _place(steps, ids, element["id"], {"instead_of": "press Enter"}):
+            element["enter_unasked"] = True
+
+
+def _plan_clicks(steps: list[dict[str, Any]], merged: list[dict[str, Any]], start: int, own: dict[str, Any]) -> str:
+    """Does the plan click this button itself from step `start` on: "next" (only a wait before it), "later", or "" (never)?
+    In place of an Enter, a click behind another typing sends that one."""
+    said = "next"
+    for step, found in zip(steps[start:], merged[start:]):
+        keyword = _normalize_keyword(step.get("keyword"))
+        if own.get("instead_of") and action_for_keyword(keyword) == "input":
+            return ""
+        if keyword in _PLAIN_CLICKS and found.get("locator") == own.get("best_locator"):
+            return said if _plain(step) else "later"
+        if step.get("element_description") or not _is_quiet(keyword):
+            said = "later"
+    return ""
+
+
 def _step_of(own: dict[str, Any], field: str, typed_entry: dict[str, Any]) -> dict[str, Any] | None:
     """The step as the assembler reads every other one; None for an answer this code does not know."""
     if own.get("action") == "press Enter":
@@ -85,7 +115,7 @@ def add_own_steps(steps: list[dict[str, Any]], ids: dict[int, str], merged: list
     `steps` is the plan, `ids` its element ids by step index, `merged` the same steps with their locators, one for one.
     The caller guards it: browser-service's answer is external input.
     """
-    changes: dict[int, tuple[bool, dict[str, Any]]] = {}
+    changes: dict[int, tuple[bool, dict[str, Any] | None]] = {}
     idle: list[str] = []
     for element_id in dict.fromkeys(ids.values()):
         entry = locator_mapping.get(element_id) or {}
@@ -96,20 +126,27 @@ def add_own_steps(steps: list[dict[str, Any]], ids: dict[int, str], merged: list
         if not isinstance(own, dict) or not field:
             continue
         place, step = _place(steps, ids, element_id, own), _step_of(own, field, entry)
+        goes = own.get("action") == "none" and own.get("instead_of") == "press Enter"  # nothing takes the Enter's place
+        itself = ""
+        if place and step and own["action"] == "click":
+            itself = _plan_clicks(steps, merged, place[1] + 1 if own.get("instead_of") else place[0] + 1, own)
         why = ""
-        if place is None or step is None:
+        if place is None or (step is None and not goes):
             why = "its place in the plan is not plain"
         elif own.get("instead_of") and _ENTER_ASKED_RE.search(user_query or ""):
             why = "the request asks for Enter"
-            idle.append(field)
-        elif step["keyword"] == "Click" and any(
-                _normalize_keyword(s.get("keyword")) in _PLAIN_CLICKS and s.get("locator") == step["locator"]
-                for s in merged[place[0] + 1:]):
+            idle += [field] * (step is not None)
+        elif itself == "next" and own.get("instead_of"):
+            step = None  # the plan's own click sends it: no second one, and no Enter
+        elif itself:
             why = "the plan has this click itself"
         if why:
             logger.info("The browser AI's own step after %s is not added: %s (signal: own-step-not-added)", element_id, why)
             continue
         changes[place[1]] = (bool(own.get("instead_of")), step)
+        if step is None:
+            logger.info("The Enter after %s is not needed, step %d goes (signal: enter-dropped)", element_id, place[1])
+            continue
         logger.info("The browser AI's own %s after %s is a step of the test, %s step %d (signal: own-step-added)",
                     own["action"], element_id, "in place of" if own.get("instead_of") else "before", place[1])
     out: list[dict[str, Any]] = []

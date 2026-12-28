@@ -46,7 +46,8 @@ class RunCrewResult(NamedTuple):
     not_found: tuple = ()          # elements without a working locator, with the cause — kept beside the steps
     secret_fields: tuple = ()      # #166: ((locator, NAME or None), ...) per plan typing step — kept beside the steps
     option_cells: tuple = ()       # Task 6: recorded dropdown option locators (Robot-escaped) the assembled test must hold
-    plan_steps: tuple = ()         # the plan's steps with their locators, as the assembler got them — for the gate's plan check
+    plan_steps: tuple = ()         # the plan's steps with their locators, as the assembler got them, and the page's words
+                                   # of a message (page_words) it did not get — for the rewrites and the gate's plan check
     page_counts: tuple = ()        # counts whose number the page does not show — kept beside the steps (_page_counts)
     page_error: int | None = None  # 404, 410 or 5xx when the test's first page answered that — kept beside the steps
     idle_enters: tuple = ()        # the fields in which the plan's Enter changed nothing on the page (own_steps.py)
@@ -667,7 +668,7 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
                 tuple(identification.get("not_found") or ()),
                 tuple(identification.get("secret_fields") or ()),
                 tuple(identification.get("option_cells") or ()),
-                tuple(identification.get("steps") or ()),
+                tuple(identification.get("plan_steps") or identification.get("steps") or ()),
                 tuple(identification.get("page_counts") or ()),
                 identification.get("page_error"),
                 tuple(identification.get("idle_enters") or ()),

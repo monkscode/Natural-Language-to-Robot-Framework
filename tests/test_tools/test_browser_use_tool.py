@@ -273,6 +273,10 @@ class TestLocatorMappingFoundEntries:
         got = [{k: v for k, v in mapping[e].items() if k in ("own_step", "idle_enter")} for e in ("elem_1", "elem_2", "elem_3")]
         assert got == [{"own_step": own}, {"idle_enter": True}, {}]
 
+    def test_the_words_of_a_message_are_carried_only_when_sent(self, tool):
+        mapping = _run_mapping(tool, [_found("elem_1", "id=flash", page_text="Saved"), _found("elem_2", "id=x")])
+        assert mapping["elem_1"]["page_text"] == "Saved" and "page_text" not in mapping["elem_2"]
+
     def test_came_back_never_carried_on_a_not_found_entry(self, tool):
         result = _not_found("elem_1")
         result["came_back"] = True

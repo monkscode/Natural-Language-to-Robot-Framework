@@ -69,6 +69,7 @@ def test_an_answer_that_is_not_plain_changes_nothing(answer):
 
 
 @pytest.mark.parametrize("query, kept", [
+    ("Search for shoes (Enter)", True), ("Search for shoes, Enter", True), ("type shoes, Enter, and check the list", True), ("type a name, enter the code", False),
     ("search for dress and press Enter", True), ("type dress, hit the return key", True), ("type dress with the Enter key", True),
     ("search for dress by pressing \"Enter\"", True), ("type dress, press on Enter", True), ("type dress, press [Enter]", True),
     ("type dress, press `Enter`", True), ("type dress, press <Enter>", True), ("type dress, press down Enter", True),
@@ -82,11 +83,89 @@ def test_a_request_that_asks_for_enter_keeps_it(query, kept):
     assert (steps == PLAIN, done["idle_enters"]) == (kept, ["search field"] if kept else [])
 
 
-def test_a_plan_that_clicks_the_same_button_later():
-    click = {"keyword": "Click", "step_description": "Click search", "element_description": "search button"}
-    steps, _ = steps_of([OPEN, TYPE, ENTER, click, READ], {
-        "elem_1": entry(FIELD, own_step=CLICK_OWN), "elem_2": entry(BUTTON), "elem_3": entry(ITEMS)})
-    assert [s[0] for s in steps] == ["New Page", "Fill Text", "Press Keys", "Click", "Get Text"]
+CLICK = {"keyword": "Click", "step_description": "Click search", "element_description": "search button"}
+WAIT = {"keyword": "Sleep", "step_description": "Wait", "value": "1s"}
+AGAIN = {"keyword": "Fill Text", "step_description": "Type top", "element_description": "filter field", "value": "top"}
+
+
+@pytest.mark.parametrize("between, kept", [
+    ((), ["Click", "Get Text"]),                                       # the plan's click sends it: no Enter, no second click
+    ((WAIT,), ["Sleep", "Click", "Get Text"]),
+    ((READ,), ["Press Keys", "Get Text", "Click", "Get Text"]),        # what the read needs is not plain: as it was
+    ((READ, AGAIN), ["Click", "Get Text", "Fill Text", "Click", "Get Text"])])  # that click sends the second typing
+def test_a_plan_that_clicks_the_same_button_itself(between, kept):
+    plan = [OPEN, TYPE, ENTER, *between, CLICK, {**READ, "element_description": "names"}]
+    own = {"search field": entry(FIELD, own_step=CLICK_OWN), "search button": entry(BUTTON)}
+    names = dict.fromkeys(s["element_description"] for s in plan if s.get("element_description"))
+    steps, _ = steps_of(plan, {f"elem_{i}": own.get(n, entry(f"id=e{i}")) for i, n in enumerate(names, start=1)})
+    assert [s[0] for s in steps[2:]] == kept
+
+
+NONE_OWN = {"action": "none", "instead_of": "press Enter"}
+
+
+def test_an_enter_nobody_needs_goes():
+    """The page answered the typing, or the plan's next click sends it."""
+    steps, done = search(own_step=NONE_OWN)
+    assert steps == [*PLAIN[:2], PLAIN[3]] and done["idle_enters"] == [] and done["not_found"] == []
+
+
+def test_an_enter_that_is_not_plainly_the_one_stays():
+    assert search(own_step={"action": "none"})[0] == PLAIN
+    loop = (OPEN, TYPE, {**ENTER, "loop_type": "REPEAT"}, READ)
+    assert [s[0] for s in search(loop, own_step=NONE_OWN)[0]][2] == "Press Keys"
+    steps, done = search(query="search for dress and press Enter", own_step=NONE_OWN)
+    assert steps == PLAIN and done["idle_enters"] == []
+
+
+def marked(plan, query="search for dress"):
+    """The elements whose Enter browser-service is told nobody asked for."""
+    told = []
+
+    def run_tool(elements, *_args, **_more):
+        told.extend(elements)
+        return {"status": "success", "locator_mapping": {}}
+
+    identify_elements([dict(s) for s in plan], query, run_tool=run_tool)
+    return [e["id"] for e in told if e.get("enter_unasked") is True]
+
+
+@pytest.mark.parametrize("plan, ids", [
+    ((OPEN, TYPE, ENTER, READ), ["elem_1"]),
+    ((OPEN, TYPE, {**ENTER, "element_description": None}, READ), ["elem_1"]),
+    ((OPEN, TYPE, WAIT, ENTER, READ), ["elem_1"]),
+    ((OPEN, USER, PASS, {**ENTER, "element_description": "password field"}, FLASH), ["elem_2"]),  # after two typing steps
+    ((OPEN, TYPE, ENTER, READ, AGAIN, {**ENTER, "element_description": "filter field"}), ["elem_1", "elem_3"])])
+def test_an_enter_nobody_asked_for_is_told(plan, ids):
+    assert marked(plan) == ids
+
+
+@pytest.mark.parametrize("plan", [
+    (OPEN, TYPE, READ),
+    (OPEN, TYPE, {**ENTER, "value": "Tab"}, READ),
+    (OPEN, TYPE, {**ENTER, "value": "Escape"}, READ),
+    (OPEN, TYPE, {**ENTER, "value": "ArrowDown"}, ENTER, READ),
+    (OPEN, TYPE, {**ENTER, "loop_type": "REPEAT"}, READ),
+    (OPEN, {**TYPE, "loop_type": "FOR"}, {**ENTER, "loop_type": "FOR"}, READ),
+    (OPEN, TYPE, {**ENTER, "condition_type": "IF", "condition_value": "$x"}, READ),
+    (OPEN, CLICK, ENTER, READ)])
+def test_every_other_key_or_place_is_not_told(plan):
+    assert marked(plan) == []
+
+
+@pytest.mark.parametrize("query", ["search for dress and press Enter", "type dress, hit return", ""])
+def test_a_request_that_names_enter_is_not_told(query):
+    assert marked((OPEN, TYPE, ENTER, READ), query) == []
+
+
+def test_a_button_that_opens_a_tab():
+    """The click that took the Enter's place opened it: the test goes there right behind that click."""
+    def lines(**answer):
+        _, done = steps_of((OPEN, TYPE, ENTER, READ), {
+            "elem_1": entry(FIELD, tab=1, **answer), "elem_2": entry(ITEMS, tab=2, tab_opened_by="elem_1")})
+        return [s.get("line") or s.get("locator") for s in done["steps"]][1:]
+    assert lines(own_step=CLICK_OWN) == [FIELD, BUTTON, "${tab_1}=    Switch Page    NEW", ITEMS]
+    assert lines() == [FIELD, FIELD, None]  # an Enter that opens one is not followed, as ever
 
 
 @pytest.mark.parametrize("step", [{**ENTER, "loop_type": "REPEAT"}, {**ENTER, "value": "Tab"},
