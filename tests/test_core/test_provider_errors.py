@@ -148,6 +148,7 @@ class TestGooglesOwnWords:
     @pytest.mark.parametrize(("message", "shown"), [
         ("The originating IP address of the call (203.0.113.57) violates this restriction.", "The originating IP address of the call ([hidden]) violates this restriction."),
         ("The call from 2401:4900:1c2a:77f1::1 is refused.", "The call from [hidden] is refused."),
+        ("The call from 2600::1234 is refused.", "The call from [hidden] is refused."),
         ("The billing account 01A2B3-4C5D6E-F7A8B9 is not open.", "The billing account [hidden] is not open."),
         ("Permission denied on resource project myshop.", "Permission denied on resource project [hidden]."),
         ("Access to `myshop` was denied.", "Access to `[hidden]` was denied."),
@@ -163,6 +164,10 @@ class TestGooglesOwnWords:
 
     def test_a_key_in_the_words_is_masked(self):
         assert "AIzaSy" not in friendly_provider_error(_google(400, "bad call ?key=AIzaSy" + "C" * 33, "INVALID_ARGUMENT"))
+
+    def test_a_long_key_block_is_masked_whole(self):
+        block = "-----BEGIN PRIVATE KEY-----" + "Qk1F" * 600 + "-----END PRIVATE KEY-----"
+        assert "Qk1F" not in friendly_provider_error(_google(400, f"bad value {block}", "INVALID_ARGUMENT"))
 
     def test_known_answers_keep_their_sentence(self):
         assert friendly_setup_error(Exception(VERTEX_BILLING_DISABLED)).startswith("This Google Cloud project needs billing")

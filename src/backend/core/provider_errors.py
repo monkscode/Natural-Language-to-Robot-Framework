@@ -233,7 +233,7 @@ _IDENTITIES = (
     (re.compile(r"(\bproject\s*[:=#]\s*#?|\bresource project\s+['\"]?)(?!\[|is\b)[\w:.-]*\w", re.IGNORECASE), rf"\1{_HIDDEN}"),
     (re.compile(r"(\bproject\s+['\"]?)(?=[\w:.-]*[-\d])[\w:.-]*\w", re.IGNORECASE), rf"\1{_HIDDEN}"),
     (re.compile(r"[\w.+-]+@[\w.-]*\w"), _HIDDEN),
-    (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){3,7}", re.IGNORECASE), _HIDDEN),
+    (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){3,7}|\b[0-9a-f]{1,4}::[0-9a-f]{1,4}\b", re.IGNORECASE), _HIDDEN),
     (re.compile(r"\b[0-9A-F]{6}(?:-[0-9A-F]{6}){2}\b"), _HIDDEN),  # a billing account
     (re.compile(r"[\w-]*\d{9}[\w-]*"), _HIDDEN),  # a shorter number may be the limit the user has to know
 )
@@ -249,7 +249,7 @@ def _provider_words(exc: BaseException) -> str | None:
         words = json.loads(f'"{body[2]}"', strict=False)
     except ValueError:  # quoted once more on its way here
         words = re.sub(r"\\(.)", lambda m: " " if m[1] in "nrt" else m[1], body[2])
-    words = " ".join(redact_secrets(words[:2000]).split())
+    words = " ".join(redact_secrets(words).split())
     if settings.VERTEXAI_PROJECT:
         words = re.sub(rf"(?<![\w-]){re.escape(settings.VERTEXAI_PROJECT)}(?![\w-])", _HIDDEN, words)
     for identity, shown in _IDENTITIES:
