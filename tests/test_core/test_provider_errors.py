@@ -13,6 +13,7 @@ import litellm
 import pytest
 from crewai.utilities.agent_utils import is_context_length_exceeded
 
+from src.backend.core import provider_errors
 from src.backend.core.provider_errors import friendly_setup_error, friendly_provider_error
 from src.backend.crew_ai.provider_retry import RetryReport, attach_report, cut_answer_error
 from src.backend.crew_ai.tasks import assembly_output_guardrail
@@ -137,6 +138,22 @@ class TestGooglesOwnWords:
         exc = _google(403, message, "PERMISSION_DENIED")
         assert friendly_setup_error(exc, "vertex") is None
         assert friendly_provider_error(exc) == f"The model provider refused this request (HTTP 403): {shown}"
+
+    @pytest.mark.parametrize(("message", "shown"), [
+        ("The originating IP address of the call (203.0.113.57) violates this restriction.", "The originating IP address of the call ([hidden]) violates this restriction."),
+        ("The call from 2401:4900:1c2a:77f1::1 is refused.", "The call from [hidden] is refused."),
+        ("The billing account 01A2B3-4C5D6E-F7A8B9 is not open.", "The billing account [hidden] is not open."),
+        ("Permission denied on resource project myshop.", "Permission denied on resource project [hidden]."),
+        ("Access to `myshop` was denied.", "Access to `[hidden]` was denied."),
+        # what helps the user stays
+        ("The input token count (1250000) exceeds the maximum number of tokens allowed (1048576).", None),
+        ("models/gemini-3.8-flash is not found for API version v1beta at 10:18:49.", None),
+        ("Your project has been denied access. Please contact support.", None),
+    ])
+    def test_addresses_and_our_own_project_are_hidden_and_limits_are_not(self, message, shown, monkeypatch):
+        monkeypatch.setattr(provider_errors.settings, "VERTEXAI_PROJECT", "myshop")
+        said = friendly_provider_error(_google(400, message, "INVALID_ARGUMENT"))
+        assert said == f"The model provider refused this request (HTTP 400): {shown or message}"
 
     def test_a_key_in_the_words_is_masked(self):
         assert "AIzaSy" not in friendly_provider_error(_google(400, "bad call ?key=AIzaSy" + "C" * 33, "INVALID_ARGUMENT"))

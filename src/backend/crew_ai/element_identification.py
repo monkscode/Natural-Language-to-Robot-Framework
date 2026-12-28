@@ -590,15 +590,16 @@ def _open_the_requests_address(dict_steps: list[dict[str, Any]], user_query: str
     logger.info("Plan step %d opened a spoilt address of the request: the request's own is opened (signal: plan-address)", index)
 
 
-_NO_FILES_NAME = frozenset({"file", "text", "test", "sample", "example", "upload", "document", "data"})
+_NO_FILES_NAME = frozenset({"file", "text", "test", "sample", "example", "small", "simple", "upload", "document", "data"})
 
 
 def _forget_made_up_files(dict_steps: list[dict[str, Any]], user_query: str) -> None:
     """Take the file name out of an upload step when the request names no such file, in place.
 
     "Upload a small text file" came back with `sample.txt`, `test.txt` or `file.txt`, and the test uploaded a file nobody
-    made. Without a name the test makes its own (robot_code_normalizer.make_upload_file). A name stays when the request
-    holds it, with or without its ending, or says "called" / "named", and when another step uses it too.
+    made. Without a name the test makes its own (robot_code_normalizer.make_upload_file). Only a kind of file the test can
+    make: a PDF or a picture keeps its name. A name stays when the request holds it, with or without its ending, or says
+    "called" / "named", and when another step uses it too.
     """
     said = user_query.casefold()
     for index, step in enumerate(dict_steps):
@@ -606,14 +607,14 @@ def _forget_made_up_files(dict_steps: list[dict[str, Any]], user_query: str) -> 
         if action_for_keyword(step.get("keyword") or "") != "upload" or not value or re.search(r"[{}$%]", value):
             continue
         name = re.split(r"[\\/]", value)[-1]
-        stem = name.rsplit(".", 1)[0].casefold()
-        if (name.casefold() in said or (stem in said and stem not in _NO_FILES_NAME) or re.search(r"\b(?:called|named)\b", said)
+        stem, _, ending = name.casefold().rpartition(".")
+        if (ending not in ("txt", *_TEXT_FILES) or name.casefold() in said or re.search(rf"['\"`]{re.escape(stem)}['\"`]", said) or (stem in said and stem not in _NO_FILES_NAME) or re.search(r"\b(?:called|named)\b", said)
                 or any(name in f"{other.get('value')} {other.get('step_description')}" for other in dict_steps if other is not step)):
             continue
         step["value"] = None
         for key in ("step_description", "element_description"):
             if step.get(key):
-                step[key] = str(step[key]).replace(value, "a file").replace(name, "a file")
+                step[key] = re.sub(rf"['\"`]?(?:{re.escape(value)}|{re.escape(name)})['\"`]?", f"a {ending} file", str(step[key]))
         logger.info("Plan step %d uploads a file the request does not name: its name is dropped (signal: made-up-file)", index)
 
 
@@ -2173,10 +2174,11 @@ def identify_elements(
     _type_plan_secrets_as_text(dict_steps)
     _name_the_pressed_element(dict_steps)
     _open_the_requests_address(dict_steps, user_query)
-    _forget_made_up_files(dict_steps, user_query)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
     elements, step_element_ids = build_elements(dict_steps)
+    # After it: browser-service still puts a file of that name into the page, which shows what comes next.
+    _forget_made_up_files(dict_steps, user_query)
     url = extract_plan_url(dict_steps)
     if url is None:
         # Last resort. The plan named no destination, so fall back to the user's

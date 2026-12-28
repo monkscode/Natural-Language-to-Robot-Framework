@@ -17,13 +17,14 @@ its HTTP status, never by its text: the text can quote the host behind OpenRoute
 (a Google host's "API key not valid" is not about the user's key).
 
 Referenced by: services/workflow_service.py, services/dryrun_service.py.
-Depends on: core/secret_redaction.py, crew_ai/provider_retry.py (the retry
+Depends on: core/config.py, core/secret_redaction.py, crew_ai/provider_retry.py (the retry
 report, the per-day quota test, the cut-answer words), litellm (exception classes), re.
 """
 import re
 
 import litellm
 
+from src.backend.core.config import settings
 from src.backend.core.secret_redaction import redact_secrets
 from src.backend.crew_ai.provider_retry import CUT_ANSWER, names_per_day_quota, report_of
 
@@ -231,7 +232,9 @@ _IDENTITIES = (
     (re.compile(r"(\bproject\s*[:=#]\s*#?)(?!\[)[\w-]+", re.IGNORECASE), rf"\1{_HIDDEN}"),
     (re.compile(r"(\bproject\s+['\"]?)(?=[\w:.-]*[-\d])[\w:.-]*\w", re.IGNORECASE), rf"\1{_HIDDEN}"),
     (re.compile(r"[\w.+-]+@[\w.-]*\w"), _HIDDEN),
-    (re.compile(r"[\w-]*\d{6}[\w-]*"), _HIDDEN),
+    (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){3,7}", re.IGNORECASE), _HIDDEN),
+    (re.compile(r"\b[0-9A-F]{6}(?:-[0-9A-F]{6}){2}\b"), _HIDDEN),  # a billing account
+    (re.compile(r"[\w-]*\d{9}[\w-]*"), _HIDDEN),  # a shorter number may be the limit the user has to know
 )
 
 
@@ -242,6 +245,8 @@ def _provider_words(exc: BaseException) -> str | None:
     if body is None:
         return None
     words = " ".join(redact_secrets(re.sub(r"\\(.)", lambda m: " " if m[1] in "nrt" else m[1], body[2][:2000])).split())
+    if settings.VERTEXAI_PROJECT:
+        words = re.sub(rf"(?<![\w-]){re.escape(settings.VERTEXAI_PROJECT)}(?![\w-])", _HIDDEN, words)
     for identity, shown in _IDENTITIES:
         words = identity.sub(shown, words)
     return f"The model provider refused this request (HTTP {body[1]}): {words[:600]}"

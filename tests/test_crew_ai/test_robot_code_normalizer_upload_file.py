@@ -77,22 +77,32 @@ def test_without_a_plan_or_with_another_file_nothing_changes():
     assert _made(code=own) == own
 
 
-def _identified(query: str, name: str, *more: dict) -> dict:
+def _identified(query: str, name: str, *more: dict, sent: list | None = None) -> dict:
     steps = [{"keyword": "New Page", "step_description": "Open the page", "value": "https://x.test/upload"},
              {"keyword": "Upload File By Selector", "step_description": f"Upload the file '{name}'", "element_description": "file input",
               "value": name}, *more]
-    return identify_elements(steps, query, run_tool=lambda *args, **kwargs: {"success": False})["steps"][1]
+    return identify_elements(steps, query, run_tool=lambda elements, *_, **__: (sent if sent is not None else []).extend(elements) or {})["steps"][1]
 
 
 @pytest.mark.parametrize("name", ["sample.txt", "test.txt", "file.txt", "/tmp/sample.txt"])
 def test_a_name_the_request_does_not_say_is_dropped(name):
     """The planner's own invention (28 Dec 2026): the test then makes its file."""
-    step = _identified("Go to https://x.test/upload, upload a small text file and check that it says File Uploaded!", name)
-    assert not step.get("value") and "txt" not in step["step_description"]
+    sent = []
+    step = _identified("Go to https://x.test/upload, upload a small text file and check that it says File Uploaded!", name, sent=sent)
+    assert not step.get("value") and step["step_description"] == "Upload the file a txt file"
+    assert (sent[0]["action"], sent[0]["value"]) == ("upload", name.split("/")[-1])  # the page still gets a file while we look
     assert example_upload([step]) == ("txt", "text/plain", "Example text")
 
 
+def test_the_kind_of_a_dropped_name_stays():
+    assert example_upload([_identified("Upload a table on https://x.test/upload", "sample.csv")])[0] == "csv"
+
+
 @pytest.mark.parametrize("query, name, more", [
+    ("Upload a PDF on https://x.test/upload", "document.pdf", ()),
+    ("Upload my CV on https://x.test/upload", "my_cv.pdf", ()),
+    ("Upload a profile picture on https://x.test/upload", "photo.jpg", ()),
+    ("Upload 'data' on https://x.test/upload", "data.txt", ()),
     ("Upload report.txt on https://x.test/upload", "report.txt", ()),
     ("Upload C:\\docs\\Report.txt on https://x.test/upload", "C:\\docs\\Report.txt", ()),
     ("Upload my customers list on https://x.test/upload", "customers.csv", ()),
