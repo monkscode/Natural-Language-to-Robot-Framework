@@ -289,7 +289,7 @@ def is_value_wait(cells: tuple[str, ...]) -> bool:
 
 
 # The last cell of the line robot_code_normalizer.check_unread_texts writes. No check of the test's own: the text may be a
-# whole section, which is never empty.
+# whole section, which is never empty. Its other line, with the words the page showed, is a check like any other.
 UNREAD_TEXT_MESSAGE = "msg=The element shows no text, so there was nothing to check"
 
 # The comment robot_code_normalizer.note_page_counts writes above a count check whose number is the page's, not the

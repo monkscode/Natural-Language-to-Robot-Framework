@@ -52,6 +52,7 @@ browser-service marked as changed by an earlier action, and
 generation and after every dryrun repair; `remove_change_waits` hands the repair
 LLM and the learning system the test without the pair. `remove_row_click_guard`
 does the same for the three lines `rewrite_row_click_loops` writes and for the waits of `add_value_waits` and `check_unread_texts`.
+`demanded_words` tells the user's page which words of a message `check_unread_texts` took from the page.
 `remove_tab_switches` hands learning the test without the lines that move it to another tab.
 `note_page_counts` runs last of all, on the finished test: a comment above each
 count check whose number is the page's and not the request's.
@@ -1679,6 +1680,10 @@ def _whole_word_pattern(literal: str) -> str:
     return "(?i)" + head + body + tail
 
 
+def _not_shown_message(variable: str, literal: str) -> str:
+    return f"msg='{variable}' does not contain '{literal}' (whole words, any letter case)"
+
+
 def _checker_locator(value: str | None) -> str | None:
     """A resolved locator under this module's rule and then the pass checker's, which also reads `css=select#x`,
     `css=[id="x"]` and `xpath=//select[@id='x']` as `id=x`; None stays None."""
@@ -1712,7 +1717,7 @@ def _whole_word_line(step: _Step, steps: list[_Step], resolved: list[list[str | 
     parts = list(step.parts)
     literal_at = step.arg_idx[1]
     separator = parts[literal_at - 1]
-    message = f"msg='{step.args[0]}' does not contain '{literal}' (whole words, any letter case)"
+    message = _not_shown_message(step.args[0], literal)
     # The cells after the literal up to the last argument (the `ignore_case=True` cell, if any) become the two new
     # cells; a trailing comment stays after them.
     parts[literal_at + 1:step.arg_idx[-1] + 1] = [separator, message, separator, "values=False"]
@@ -2990,6 +2995,71 @@ _SHORT_NUMBER = ("^[^0-9−-]*(?<![.,])(?P<n>[0-9]{1,3}(?:[.,][0-9]{1,2})?)(?P<s
 _LIMIT_CHECK_RE = re.compile(r"\$\{?(\w+)\}?\s*(<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
 
 
+_SHORT_BY = {"k": 1000, "m": 1_000_000}
+_OWN_SHORT_RE = re.compile(r"\(\s*['\"][kKmM]['\"]\s*[,)]|['\"][kKmM]['\"]\s+in\b")
+# All such a condition may be made of: the text, its suffix taken out or asked for, `* 1000`, one limit at the end of a part.
+_OWN_SUM_RE = re.compile(
+    r"(?:\$\w+|\b(?:float|int|if|else|in)\b|\.(?:strip|lower|upper)\(\)|\.replace\('[kKmM,+ ]',\s*''\)|\.endswith\('[kKmM]'\)|'[kKmM]'"
+    r"|[()*\s]|[<>]=?\s*\d+(?:\.\d+)?(?=\s*(?:$|\)|if|else))|\b(?:1|1000|1000000)\b)+")
+
+
+# Another sum than "the number, times its suffix": the number is cut to a whole one first (5.9k is 5000), or scaled twice.
+_CUT_FIRST_RE = re.compile(r"\bint\(\s*float\((?:[^()]|\([^()]*\))*\)\s*\)")
+
+
+def _scales_twice(text: str) -> bool:
+    return any(part.count("*") > 1 for part in re.split(r"\bif\b|\belse\b|[<>]", text))
+
+
+def _own_short_number(expression: str) -> tuple[str, str] | None:
+    """(the variable, `> 5000`) of a condition that takes the k or M out of ONE text, makes a number of the rest and
+    compares it with one limit: `float($t.replace('k', '')) * (1000 if 'k' in $t else 1) > 5000`. None for any other.
+
+    The k must be worth 1000 there, or the limit be so large that it can only mean the full number:
+    `float($t.replace('k', '')) > 5` counts in thousands and stays."""
+    text = expression.replace('"', "'").strip()
+    names, limits = set(_EXPRESSION_VAR_RE.findall(text)), re.findall(r"([<>]=?)\s*(\d+(?:\.\d+)?)", text)
+    taken = {suffix.lower() for suffix in re.findall(r"replace\('([kKmM])'", text)}
+    if len(names) != 1 or len({(order, float(limit)) for order, limit in limits}) != 1 or not taken or not _OWN_SUM_RE.fullmatch(text):
+        return None
+    if _CUT_FIRST_RE.search(text) or _scales_twice(text):
+        return None
+    try:
+        ast.parse(_EXPRESSION_VAR_RE.sub(r"\1", text), mode="eval")
+    except SyntaxError:
+        return None
+    (order, limit), factors = limits[0], set(re.findall(r"\b\d+\b", re.sub(r"[<>]=?\s*[\d.]+", "", text)))
+    if any(str(_SHORT_BY[k]) not in factors and float(limit) < _SHORT_BY[k] for k in taken):
+        return None
+    wanted = f"{order} {limit}"
+    return (names.pop(), wanted) if _LIMIT_CHECK_RE.fullmatch(f"$n {wanted}") else None
+
+
+def _own_number_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number of each `Should Be True` with such a condition -> the prompt's number line, and the check on its number."""
+    rewrites, used = {}, set()
+    for test in suite.tests:
+        texts = _text_variables(suite, test)
+        for step in test.steps:
+            if (step.keyword != "should be true" or not step.args or step.setting or step.continued
+                    or _is_continued_below(suite.lines, step.line_no)):
+                continue
+            found = _own_short_number(step.args[0])
+            if found is None or _canon_variable(found[0]) not in texts:
+                continue
+            name = f"{found[0]}_number"
+            if name in used or any(_mentions_variable(line, _canon_variable(name)) for line in suite.lines):
+                continue
+            used.add(name)
+            eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+            check = [step.parts[step.keyword_idx].strip(), f"${{{name}}} {found[1]}",
+                     *(arg for arg in step.args[1:] if step.args[0] not in arg)]  # a message that shows the old condition
+            rewrites[step.line_no] = (
+                "    ".join([step.parts[1] + f"${{{name}}}=", "Evaluate", _NUMBER_LINE.replace("$NAME", f"${found[0]}")]) + eol
+                + "\n" + step.parts[1] + "    ".join(check) + step.eol)
+    return rewrites
+
+
 def _short_number_rewrites(suite: _Suite) -> dict[int, str]:
     """line number of each number line -> that line, refusing a shortened number or reading it for its one comparison."""
     rewrites = {}
@@ -3026,9 +3096,17 @@ def read_short_numbers(robot_code: str) -> str:
     any number above it: read for `>` and `>=` where 10,000 is enough, refused for `<` and `<=`.
     Not shortened numbers: a unit (`5 km`, `3 kB`, `12MB`, `4 m`). Refused as unclear: a letter with a space before it
     (`12 k`, `40 M`), `1,200k`, two different numbers, billions.
-    Left alone: a number line that is not the prompt's, letter for letter. Idempotent.
+    A model's own sum on the text of a `Get Text` (`float($t.replace('k', '')) * 1000 > 5000 if 'k' in $t else …`) stopped
+    on "Star12k (12k)" with a ValueError: it becomes the prompt's line and one comparison first (_own_short_number).
+    Left alone: a number line that is not the prompt's, letter for letter, and any other sum. Idempotent.
     """
-    if "not one clear number" not in (robot_code or ""):
+    if not robot_code:
+        return robot_code
+    if _OWN_SHORT_RE.search(robot_code) and (suite := _parse_suite(robot_code)):
+        robot_code = _apply_rewrites(
+            robot_code, suite, _own_number_rewrites(suite), ("Evaluate", "Should Be True", "Get Text"),
+            "Short number reader", "own sum(s)", "the number line of the prompt (signal: own-short-number)")
+    if "not one clear number" not in robot_code:
         return robot_code
     suite = _parse_suite(robot_code)
     if suite is None:
@@ -3357,43 +3435,110 @@ def add_value_waits(robot_code: str, awaited=()) -> str:
 # text and compares it with nothing. Runs on the shared suite reader above.
 # ---------------------------------------------------------------------------
 
-_UNREAD_TEXT_GUARD = ("Get Text", "Should Not Be Empty", "Run Keyword And Ignore Error", "Wait Until Keyword Succeeds")
+_UNREAD_TEXT_GUARD = ("Get Text", "Should Not Be Empty", _SHOULD_MATCH_REGEXP, "Wait For Elements State", "Run Keyword And Ignore Error",
+                      "Wait Until Keyword Succeeds")
 
 
-def _unread_text_rewrites(suite: _Suite, checked: set[str | None]) -> dict[int, str]:
+def _words_check(variable: str, words: str) -> list[str]:
+    """The check rewrite_text_checks_whole_word would make of `Should Contain    ${variable}    <words>`."""
+    return [_SHOULD_MATCH_REGEXP, variable, _whole_word_pattern(words), _not_shown_message(variable, words), "values=False"]
+
+
+def _words_by_element(words) -> dict[str, str]:
+    """element -> the words its message must hold; nothing for two different texts of one element."""
+    found: dict[str | None, set[str]] = {}
+    for locator, said, _ in words:
+        found.setdefault(_change_wait_key(locator), set()).add(said)
+    return {key: said.pop() for key, said in found.items() if key is not None and len(said) == 1}
+
+
+def _is_variable(cell: str, canonical: str) -> bool:
+    """Is the whole cell this one variable, and not a text that holds it?"""
+    name = _SCALAR_CELL_RE.fullmatch(cell)
+    return name is not None and _canon_variable(name[1]) == canonical
+
+
+def _empty_check_to_replace(suite: _Suite, test: _Test, i: int, paths: list[tuple[int, ...]]) -> tuple[bool, int | None]:
+    """(may the read at step `i` get a check of its words, the index of the test's own `Should Not Be Empty` it replaces):
+    no other line than such a check or a `Log` may name the variable."""
+    step, variable, at = test.steps[i], test.steps[i].assigns[0], None
+    by_line = {other.line_no: j for j, other in enumerate(test.steps)}
+    for n in test.line_nos:
+        if n <= step.line_no or not _mentions_variable(suite.lines[n], variable):
+            continue
+        j = by_line.get(n)
+        other = test.steps[j] if j is not None else None
+        if (other is None or other.assigns or other.continued or _is_continued_below(suite.lines, n) or not other.args
+                or other.keyword not in ("should not be empty", "log")
+                or other.keyword == "should not be empty" and (other.prefix not in _BUILTIN_PREFIXES or not _is_variable(other.args[0], variable))):
+            return False, None
+        if other.keyword == "should not be empty" and at is None and not paths[j]:
+            at = j
+    return True, at
+
+
+def _unread_text_rewrites(suite: _Suite, checked: set[str | None], words: dict[str, str]) -> dict[int, str]:
     """line number of each text that is read and never used -> its wait line, that line, its check line."""
     rewrites = {}
-    for test in suite.tests:
+    followed = [(test, _follow(test, suite.variables)) for test in suite.tests]
+    # Two reads or two waits of one element: nobody knows which of them the page's words belong to.
+    seen = [(step.keyword, _change_wait_key(known[0])) for test, resolved in followed
+            for step, known in zip(test.steps, resolved) if known]
+    for test, resolved in followed:
         steps = test.steps
         paths = None if _is_templated(test) else _block_paths(steps)
         if paths is None:
             continue
-        resolved = _follow(test, suite.variables)
+        # A branch may give a locator another value: then nobody knows whose words these are.
+        demands = words if test.followable else {}
         for i, step in enumerate(steps):
-            if (step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or not step.scalar_assign or paths[i]
-                    or len(step.args) != 1 or _change_wait_key(resolved[i][0]) not in checked
+            if (step.prefix not in _BROWSER_PREFIXES or paths[i] or not step.args or step.setting or step.continued
                     or _is_continued_below(suite.lines, step.line_no)):
                 continue
-            variable = step.parts[2].strip().rstrip("=").rstrip()
-            check = ["Should Not Be Empty", variable, UNREAD_TEXT_MESSAGE]
-            own = i + 1 < len(steps) and _line_cells(suite.lines[steps[i + 1].line_no]) == check
-            after = steps[i + 1].line_no if own else step.line_no
-            if any(n > after and _mentions_variable(suite.lines[n], step.assigns[0]) for n in test.line_nos):
-                continue
-            wait = [*_WAIT_HEAD_CELLS, step.args[0], "!=", "${EMPTY}"]
-            waits = any(_line_cells(suite.lines[above.line_no]) == wait for above in steps[max(0, i - 2):i])
+            key, cell, indent = _change_wait_key(resolved[i][0]), step.args[0], step.parts[1]
+            line = suite.lines[step.line_no]
             # The file's last line has no "\r" of its own: in a CRLF file the lines above it take one.
             eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
-            read = suite.lines[step.line_no]
-            new = ([] if waits else [step.parts[1] + "    ".join(wait) + eol]) + (
-                [read] if own else [read.removesuffix("\r") + eol, step.parts[1] + "    ".join(check) + step.eol])
+            if (step.keyword == "wait for elements state" and key in demands and step.args[1:] in ([], ["visible"]) and not step.assigns
+                    and seen.count((step.keyword, key)) == 1 and not seen.count(("get text", key))):
+                name = _SCALAR_CELL_RE.fullmatch(cell)
+                name = f"{name[1]}_text" if name and _PLAIN_NAME_RE.fullmatch(name[1]) else "message_text"
+                if not any(_mentions_variable(other, _canon_variable(name)) for other in suite.lines):
+                    new = [[*_WAIT_HEAD_CELLS, cell, "matches", _whole_word_pattern(demands[key])],
+                           [f"${{{name}}}=", "Get Text", cell], _words_check(f"${{{name}}}", demands[key])]
+                    rewrites[step.line_no] = "\n".join(
+                        [line.removesuffix("\r") + eol, *(indent + "    ".join(cells) + eol for cells in new[:-1]),
+                         indent + "    ".join(new[-1]) + step.eol])
+                continue
+            if step.keyword != "get text" or not step.scalar_assign or len(step.args) != 1 or key not in checked | demands.keys():
+                continue
+            variable = step.parts[2].strip().rstrip("=").rstrip()
+            demand = demands.get(key) if seen.count(("get text", key)) == 1 else None
+            check = _words_check(variable, demand) if demand else ["Should Not Be Empty", variable, UNREAD_TEXT_MESSAGE]
+            wait = [*_WAIT_HEAD_CELLS, cell, *(("matches", _whole_word_pattern(demand)) if demand else ("!=", "${EMPTY}"))]
+            own = i + 1 < len(steps) and _line_cells(suite.lines[steps[i + 1].line_no]) == check
+            after = steps[i + 1].line_no if own else step.line_no
+            used = any(n > after and _mentions_variable(suite.lines[n], step.assigns[0]) for n in test.line_nos)
+            if used and demand and not own:
+                used, empty = _empty_check_to_replace(suite, test, i, paths)
+                used = not used
+                if not used and empty is not None:
+                    old = steps[empty]
+                    rewrites[old.line_no] = old.parts[1] + "    ".join(check) + old.eol
+                    own = True
+            if used or (not demand and key not in checked):
+                continue
+            waits = any(_line_cells(suite.lines[above.line_no]) == wait for above in steps[max(0, i - 2):i])
+            new = ([] if waits else [indent + "    ".join(wait) + eol]) + (
+                [line] if own else [line.removesuffix("\r") + eol, indent + "    ".join(check) + step.eol])
             if len(new) > 1:
                 rewrites[step.line_no] = "\n".join(new)
     return rewrites
 
 
-def check_unread_texts(robot_code: str, checked=()) -> str:
-    """Make a text the plan checks without naming its words fail when it is empty.
+def check_unread_texts(robot_code: str, checked=(), words=()) -> str:
+    """Make a text the plan checks without naming its words fail when it is empty, and a message when it is another one than
+    the page showed.
 
     "Check the success message" says no words. The plan has a `Get Text` step without a value, the test reads the text
     into a variable, and nothing ever looks at it: green with an empty message (4 of 6 demo runs, 28 Dec 2026). One line
@@ -3405,19 +3550,52 @@ def check_unread_texts(robot_code: str, checked=()) -> str:
 
     `checked` holds the locators of those plan steps (element_identification.checked_without_words). A read the request
     only asks for ("get the name of …") is not among them: its element may rightly be empty.
-    Left alone: a variable any later line names (a `Log` too), a read in a loop or a branch, one with an assertion of its
+
+    `words` holds the messages whose words the page showed and that will be the same tomorrow (words_to_demand):
+    `(locator, words, description)`. There the wait ends with `matches    <pattern>` and the check is the whole-word
+    `Should Match Regexp` of rewrite_text_checks_whole_word. It takes the place of the test's own `Should Not Be Empty`;
+    a test that only waits until the message is visible gets the wait, a read into `${<locator's name>_text}` and the
+    check below that line. Not when the test reads the element twice, or waits for it twice, or compares its text itself.
+
+    Left alone: a variable any later line names (a `Log` too, but beside the page's words), a read in a loop or a branch, one
+    with an assertion of its
     own, a continued line, templated tests, user keywords, and whole files with a Robot timeout (it is not caught inside
     the wait), a TRY, their own keyword named like one in `_UNREAD_TEXT_GUARD`, or that the reader refuses. The wait is
     one of the framework's lines (`pass_quality.is_value_wait`): learning and the repair LLM never see it. Idempotent.
     """
     keys = {_change_wait_key(locator) for locator in checked} - {None}
-    if not robot_code or not keys or "language:" in robot_code.casefold():
+    demands = _words_by_element(words)
+    if not robot_code or not (keys or demands) or "language:" in robot_code.casefold():
         return robot_code
     suite = _parse_suite(robot_code)
     if suite is None or _sets_a_robot_timeout(suite):
         return robot_code
-    return _apply_rewrites(robot_code, suite, _unread_text_rewrites(suite, keys), _UNREAD_TEXT_GUARD,
-                           "Unread text", "read(s)", "check that the text is not empty (signal: unread-text)")
+    return _apply_rewrites(robot_code, suite, _unread_text_rewrites(suite, keys, demands), _UNREAD_TEXT_GUARD,
+                           "Unread text", "line(s)", "check the message's words, or that it is not empty (signal: unread-text)")
+
+
+def demanded_words(robot_code: str, words) -> list[dict[str, str]]:
+    """Those of `words` (words_to_demand) the finished test really checks, as {"description", "words"} for the user.
+
+    A file the reader refuses (a `VAR` line of a repair) may still hold our check: there its pattern alone tells."""
+    suite = _parse_suite(robot_code) if robot_code and words else None
+    if suite is None:
+        lines = [re.split(r" {2,}|\t", line.strip()) for line in (robot_code or "").splitlines()]
+        there = {cells[2] for cells in lines if len(cells) > 2 and _canon_keyword(cells[0]) == _SHOULD_MATCH_REGEXP.lower()}
+        return [{"description": description, "words": said} for _, said, description in words if _whole_word_pattern(said) in there]
+    held = set()  # (element, pattern): two messages may say the same words, and only one of them be checked
+    for test in suite.tests:
+        read: dict[str, str | None] = {}
+        for step, known in zip(test.steps, _follow(test, suite.variables)):
+            if step.keyword == "get text" and step.scalar_assign and known:
+                read[step.assigns[0]] = _change_wait_key(known[0])
+            elif step.keyword == "set variable" and step.scalar_assign and len(step.args) == 1:
+                copied = _SCALAR_CELL_RE.fullmatch(step.args[0])
+                read[step.assigns[0]] = read.get(_canon_variable(copied[1])) if copied else None
+            elif step.keyword == _SHOULD_MATCH_REGEXP.lower() and len(step.args) > 1 and (name := _SCALAR_CELL_RE.fullmatch(step.args[0])):
+                held.add((read.get(_canon_variable(name[1])), step.args[1]))
+    return [{"description": description, "words": said} for locator, said, description in words
+            if (_change_wait_key(locator), _whole_word_pattern(said)) in held]
 
 
 # ---------------------------------------------------------------------------

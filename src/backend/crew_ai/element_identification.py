@@ -18,6 +18,8 @@ Every job the old agent did is a mechanical rule, ported here as code:
   - `shows`: the text a check expects its element to show (_expected_text)
   - `expects_count`: how many elements a check expects (_count_check); when browser-service proved that the page holds
     another number, that one goes into the merged steps (_page_counts), never into the elements sent
+  - `wants_text`: the step checks a message and the request does not say its words (page_words.py); the words the page
+    showed go beside the steps too, into `plan_steps` (_page_words)
   - the `group` mark: may an element's locator match several elements (_is_group)
   - user_query: the user's original query, verbatim (identify_elements)
   - merge: staple the FULL locator_mapping contract onto each step
@@ -62,6 +64,7 @@ import structlog
 
 from src.backend.core.pass_quality import _VERIFY_Q
 from src.backend.core.secret_scrub import mask_values
+from src.backend.crew_ai.page_words import message_checks, message_line, plain, steady_words
 
 from .tasks import IdentifiedElement, PlannedStep
 
@@ -994,7 +997,7 @@ def _dialog_answer(step: dict[str, Any]) -> dict[str, str] | None:
     return {"action": match[1].lower(), **({"text": match[2]} if match[2] else {})}
 
 
-def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, str]]:
+def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Build the batch-tool element specs from the plan.
 
     Every element carries `group` (True | False, see _is_group; True when any step sharing it means several),
@@ -1009,7 +1012,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     One element serves both, as before, where a second one would be looked for in vain or badly: a group (both checks mean
     every item), a dropdown (_choice_roles pairs its read with the pick), after a step nobody did (_Following.behind), and
     where a third check could mean either (_checked_as_one). A wait until a text is gone watches the element of that text.
-    `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`.
+    `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`; so is
+    `wants_text`, which asks for the words of a message the request (`user_query`) checks without saying them.
 
     `dialog` is the answer the test gives to the browser's own dialogs from the plan's dialog step on. The element right
     before that step carries it too: a plan may name the answer after the click that opens the dialog. A `Wait For Alert`
@@ -1045,6 +1049,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
     hover_apart = _hovered_and_read(dict_steps)
     beside = _texts_beside(dict_steps)
     as_one = _checked_as_one(dict_steps, beside)
+    messages = message_checks(user_query)
     checked: dict[str, dict[str, dict[str, Any]]] = {}  # description -> text a check expects -> its element
     strongest: dict[str, int] = {}  # description -> the action its element ends with, by precedence
     for step in dict_steps:
@@ -1151,6 +1156,7 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 element.pop("value", None)
                 element.pop("shows", None)
                 element.pop("expects_count", None)
+                element.pop("wants_text", None)
                 _apply_action_value(element, action, value)
                 performed = True
                 if element.pop("then", None):
@@ -1169,6 +1175,8 @@ def build_elements(steps: list[Any]) -> tuple[list[dict[str, Any]], dict[int, st
                 element.setdefault("shows", text)
         if at_its_turn and (count := _count_check(dict_steps, index)):
             element.setdefault("expects_count", count[1])
+        if at_its_turn and not element["group"] and _checks_a_message(step, messages):
+            element["wants_text"] = True
 
         if performed and not until:
             # A key gets only the click that focuses its element (Enter as well would press a button twice), and a
@@ -1702,9 +1710,62 @@ def checked_without_words(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
     return tuple(
         step["locator"] for step in merged
         if _normalize_keyword(step.get("keyword")) == "get text" and step.get("found") and step.get("locator")
-        and not any(step.get(key) for key in ("value", "condition_type", "condition_value", "condition_expression"))
-        and not _loop_type(step) and _VERIFY_Q.search(said := str(step.get("step_description") or ""))
-        and not _MAY_BE_EMPTY_RE.search(said))
+        and not step.get("value") and _wants_some_text(step) and _VERIFY_Q.search(str(step.get("step_description") or "")))
+
+
+def _wants_some_text(step: dict[str, Any]) -> bool:
+    return not (any(step.get(key) for key in ("condition_type", "condition_value", "condition_expression"))
+                or _loop_type(step) or _MAY_BE_EMPTY_RE.search(str(step.get("step_description") or "")))
+
+
+def _checks_a_message(step: dict[str, Any], asked: Collection[str]) -> bool:
+    """Does this step check a message whose words nobody said? A `Get Text` step without a value says so itself or names
+    one the request asks for; a wait until it is visible only the latter: "check the success message" is often planned so,
+    and "check that a message is shown" asks for no more than that. `asked`: message_checks of the request."""
+    keyword, value = _normalize_keyword(step.get("keyword")), str(step.get("value") or "").strip().lower()
+    if (keyword, value) not in (("get text", ""), ("wait for elements state", ""), ("wait for elements state", "visible")):
+        return False
+    said = str(step.get("step_description") or "")
+    named = plain(f"{said} {step.get('element_description') or ''}")
+    return _wants_some_text(step) and (any(message in named for message in asked)
+                                       or keyword == "get text" and bool(message_checks(said)))
+
+
+def _page_words(
+    steps: list[dict[str, Any]],
+    step_element_ids: dict[int, str],
+    elements: list[dict[str, Any]],
+    locator_mapping: dict[str, dict[str, Any]],
+    user_query: str,
+) -> dict[int, str]:
+    """{step index: the words the page showed} for each check of a message without words, where browser-service read a text
+    (`page_text`) and it will be the same tomorrow (page_words.steady_words)."""
+    asked = message_checks(user_query)
+    typed = [value for step in steps if action_for_keyword(step.get("keyword")) == "input"
+             and not _VARIABLE_RE.search(value := str(step.get("value") or ""))]
+    wanted = {element["id"] for element in elements if element.get("wants_text")}
+    found = {}
+    for index, element_id in step_element_ids.items():
+        if element_id not in wanted or not _checks_a_message(steps[index], asked):
+            continue
+        wanted.remove(element_id)  # it was read at its own turn: the first such step
+        entry = locator_mapping.get(element_id) or {}
+        text = entry.get("page_text")
+        said = f"{steps[index].get('step_description')} {steps[index].get('element_description')}"
+        if _entry_found(entry) and isinstance(text, str):
+            words = steady_words(text, typed, said, user_query)
+            logger.info("The words of the message of %s are %s (signal: page-words)", element_id,
+                        "checked by the test" if words else "not sure to stay: the text must not be empty")
+            if words:
+                found[index] = words
+    return found
+
+
+def words_to_demand(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, str, str], ...]:
+    """The messages whose words the test takes from the page, as `(locator, words, the element's description)`, for
+    robot_code_normalizer.check_unread_texts and the user's lines."""
+    return tuple((step["locator"], step["page_words"], (step.get("element_description") or "").strip())
+                 for step in plan_steps if step.get("page_words") and step.get("locator"))
 
 
 def _fetch_locator_mapping(
@@ -1774,8 +1835,10 @@ def _tab_steps(
                 return None  # looked up before the tab changed: is that one meant, or the same one on this tab?
             at, target, said = index, f"${{tab_{tab}}}", "Go on in the other browser tab"
             if tab not in known:
+                # an Enter that browser-service replaced by a click on the field's button counts as that click
                 clicks = [i for i, element_id in step_element_ids.items()
-                          if element_id == entry.get("tab_opened_by") and keywords[i] in _PLAIN_CLICKS]
+                          if element_id == entry.get("tab_opened_by") and (keywords[i] in _PLAIN_CLICKS or (
+                              keywords[i] in _KEY_STEPS and isinstance(found[i].get("own_step"), dict)))]
                 # `NEW` is the newest tab, so the line stands right behind the one click that opened it
                 if clicks != [before] or not _is_plain(steps[before]):
                     return None
@@ -2017,19 +2080,21 @@ def _unanswered_dialogs(
 
 def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, Any]] = (),
                     page_error: int | None = None, idle_enters: Sequence[str] = (),
-                    dialogs: Sequence[dict[str, str]] = ()) -> list[str]:
+                    dialogs: Sequence[dict[str, str]] = (), texts: Sequence[dict[str, str]] = ()) -> list[str]:
     """The Generation Logs copy: title, one line for a first page that answered an error (_page_error), one per cause
     present, one per number the page does not hold (`counts`, see _page_count_line), one per field in which Enter changed
     nothing (`idle_enters`, own_steps.add_own_steps), one per kind of question the plan does not answer (`dialogs`,
-    _unanswered_dialogs), footer. [] for none of them."""
-    if not entries and not counts and not page_error and not idle_enters and not dialogs:
+    _unanswered_dialogs), one per message whose words the test took from the page (`texts`, {"description", "words"}),
+    footer. [] for none of them."""
+    if not entries and not counts and not page_error and not idle_enters and not dialogs and not texts:
         return []
     n = len(entries)
     lines = [
         "Delivered — we counted another number of elements than your request says" if counts and not entries
         else "Delivered — the first page of this test answered with an error" if page_error and not entries
         else "Delivered — the page asked a question your request does not answer" if dialogs and not entries
-        else "Delivered — pressing Enter changed nothing on the page" if not entries
+        else "Delivered — pressing Enter changed nothing on the page" if idle_enters and not entries
+        else "Delivered — the test checks words the page showed, not your request" if not entries
         else "Delivered — 1 element was not found while this test was generated" if n == 1
         else f"Delivered — {n} elements were not found while this test was generated"
     ]
@@ -2124,21 +2189,24 @@ def not_found_lines(entries: list[dict[str, Any]], counts: Sequence[dict[str, An
             f"{quoted(group)} — the page asked for a text in a pop-up there, and your request does not say what to type. "
             "The test presses Cancel. Say it in your request, for example “type Ann into the pop-up and accept it”, and "
             "generate again.")
+    lines += [message_line(text["description"], text["words"]) for text in texts]
     lines.append("You can still edit the code or run the test.")
     return lines
 
 
 def not_found_notice(count: int, other_number: bool = False, page_error: int | None = None, idle_enter: bool = False,
-                     asked: bool = False) -> str:
+                     asked: bool = False, page_words: bool = False) -> str:
     """The Generated Code card's subtitle. `other_number`: the page holds another number of elements than the request.
-    `idle_enter`: Enter changed nothing on the page. `asked`: it asked a question the request does not answer."""
+    `idle_enter`: Enter changed nothing on the page. `asked`: it asked a question the request does not answer.
+    `page_words`: the test checks words of a message the request does not say."""
     opened = f"the first page of this test answered {page_error}"
     number = "we counted another number of elements than your request says"
     noun = "1 element was" if count == 1 else f"{count} elements were"
     missing = f"{noun} not found while generating"
     said = " and ".join([opened] * bool(page_error) + [missing] * (count > 0) + [number] * other_number
                         + ["pressing Enter changed nothing on the page"] * idle_enter
-                        + ["the page asked a question your request does not answer"] * asked)
+                        + ["the page asked a question your request does not answer"] * asked
+                        + ["the test checks words the page showed"] * page_words)
     return f"{said[0].upper()}{said[1:]} — details in Generation Logs below"
 
 
@@ -2177,7 +2245,9 @@ def identify_elements(
     _open_the_requests_address(dict_steps, user_query)
     notify(22, "🔍 Scanning webpage for interactive elements...")
 
-    elements, step_element_ids = build_elements(dict_steps)
+    elements, step_element_ids = build_elements(dict_steps, user_query)
+    from src.backend.crew_ai.own_steps import add_own_steps, mark_unasked_enters  # here: that module reads this one
+    mark_unasked_enters(dict_steps, step_element_ids, elements, user_query)
     # After it: browser-service still puts a file of that name into the page, which shows what comes next.
     _forget_made_up_files(dict_steps, user_query)
     url = extract_plan_url(dict_steps)
@@ -2243,12 +2313,18 @@ def identify_elements(
         logger.warning("page counts skipped — the test keeps the request's numbers", exc_info=True)
         page_counts = []
 
+    try:
+        words = _page_words(dict_steps, step_element_ids, elements, locator_mapping, user_query)
+    except Exception:
+        logger.warning("page words skipped — a message without words must only not be empty", exc_info=True)
+        words = {}
+
     # By step, not by plan index: the browser AI's own steps move the later ones.
     tab_before = {id(merged[index]): line for index, line in tab_steps.items()}
+    words_of = {id(merged[index]): said for index, said in words.items()}
 
     # What the browser AI did by itself and the test needs too, external input as well.
     try:
-        from src.backend.crew_ai.own_steps import add_own_steps  # here: that module reads this one
         merged, idle_enters = add_own_steps(dict_steps, step_element_ids, merged, locator_mapping, user_query)
     except Exception:
         logger.warning("the browser AI's own steps skipped — the test follows the plan", exc_info=True)
@@ -2261,6 +2337,8 @@ def identify_elements(
 
     return {
         "steps": expanded,
+        # The same steps for the code after the assembler, which never sees the page's words: they are external text.
+        "plan_steps": [{**step, "page_words": words_of[id(step)]} if id(step) in words_of else step for step in expanded],
         "option_cells": option_cells,
         "summary": {
             "total_elements": len(elements),

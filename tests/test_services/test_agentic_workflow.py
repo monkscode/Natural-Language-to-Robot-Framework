@@ -74,6 +74,7 @@ def _make_run_crew_result(
     page_error=None,
     idle_enters=(),
     dialogs=(),
+    plan_steps=(),
 ):
     """Build the RunCrewResult returned by run_crew() — the single-task
     ASSEMBLER crew (Task 16). Delivered code comes from tasks[-1] (the
@@ -120,7 +121,7 @@ def _make_run_crew_result(
     return RunCrewResult(MagicMock(), crew, None, {}, llm_monitor,
                          stage_metrics, shared_llm, {"assembly_output": 1},
                          not_found=not_found, page_counts=page_counts, page_error=page_error,
-                         idle_enters=idle_enters, dialogs=dialogs)
+                         idle_enters=idle_enters, dialogs=dialogs, plan_steps=plan_steps)
 
 
 def _run_workflow(query="login to github.com", provider="gemini", model="gemini-2.5-flash",
@@ -557,6 +558,28 @@ class TestWorkflowCompletionPaths:
         assert complete["not_found_notice"].startswith("The page asked a question your request does not answer")
         assert not any("Success!" in e.get("message", "") for e in events)
         assert complete["robot_code"] == delivered()[1]["robot_code"]
+
+    def test_the_pages_words_reach_the_test_and_the_user(self):
+        """Through the whole wiring: the chain writes them, the line tells what the FINISHED test checks."""
+        raw = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n"
+               "    Click    id=go\n    ${m}=    Get Text    id=flash\n    Close Browser\n")
+        plan = ({"keyword": "Get Text", "step_description": "Check the success message", "element_description": "success message",
+                 "found": True, "locator": "id=flash", "page_words": "You are logged in"},)
+
+        def delivered(**more):
+            events = _run_workflow(crew_result=_make_run_crew_result(raw_code=raw, plan_steps=plan), **more)
+            return events, next(e for e in events if e.get("status") == "complete")
+        events, complete = delivered()
+        assert "    Should Match Regexp    ${m}    (?i)" in complete["robot_code"]
+        assert complete["not_found_lines"][1].startswith(
+            "Your request asks to check “success message” but does not say its words. The page showed “You are logged in”")
+        assert complete["not_found_notice"].startswith("The test checks words the page showed")
+        assert not any("Success!" in e.get("message", "") for e in events)
+
+        def lost(workflow_id, code, *a, **k):
+            return {"code": "\n".join(x for x in code.split("\n") if "Should Match" not in x), "dryrun_status": "passed", "repair_usage": {}}
+        events, complete = delivered(gate=lost)
+        assert "not_found_lines" not in complete and any("Success!" in e.get("message", "") for e in events)
 
     COUNTED = ("*** Settings ***\nLibrary    Browser\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n"
                "    Get Element Count    css=.book    ==    55\n    Close Browser\n")

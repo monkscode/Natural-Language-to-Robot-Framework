@@ -82,6 +82,7 @@ from src.backend.crew_ai.element_identification import (
     checked_without_words,
     example_upload,
     typed_texts,
+    words_to_demand,
 )
 from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
@@ -270,7 +271,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
     # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
-    # Then a test keeps one answer for each dialog, and a text the plan checks without naming its words must not be empty.
+    # Then a test keeps one answer for each dialog, and a text the plan checks without naming its words must not be empty;
+    # a message must hold the words the page showed.
     # Then a count, a list or an awaited text that a check compares gets a never-failing wait above its read; last, so it
     # copies the comparison as the rules above left it.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
@@ -300,7 +302,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
                           ("rewrite_opening", rewrite_opening),
                           ("rewrite_dialog_lines", rewrite_dialog_lines),
-                          ("check_unread_texts", lambda code: check_unread_texts(code, checked_without_words(plan_steps))),
+                          ("check_unread_texts", lambda code: check_unread_texts(
+                              code, checked_without_words(plan_steps), words_to_demand(plan_steps))),
                           ("add_value_waits", lambda code: add_value_waits(code, awaited_values(plan_steps))),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:

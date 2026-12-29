@@ -12,9 +12,10 @@ from typing import AsyncGenerator, Generator, Dict, Any
 from datetime import datetime, timezone
 
 from src.backend.crew_ai.crew import run_crew, extract_url_from_query, NoSiteNamedError
-from src.backend.crew_ai.element_identification import not_found_lines, not_found_notice
+from src.backend.crew_ai.element_identification import not_found_lines, not_found_notice, words_to_demand
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from src.backend.crew_ai.robot_code_normalizer import (
+    demanded_words,
     insert_change_waits,
     note_page_counts,
     remove_change_waits,
@@ -828,6 +829,8 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         )
         # Last: nothing changes the test after this, so the comment and the user's line say what it checks.
         robot_code, page_counts = note_page_counts(gate["code"], page_counts)
+        # Messages the request checks without saying their words, and the test by those the page showed: a line for the user.
+        texts = demanded_words(robot_code, words_to_demand(plan_steps))
         # Names only, never a value: a secret the request names that the final test does not type.
         try:
             untyped = [n for n in secret_names_in_query(natural_language_query)
@@ -1053,8 +1056,10 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         yield {"status": "running", "message": f"{EMOJI['success']} Finalizing test code..."}
 
         # Confirm the line count; "Success!" is claimed only when every element was found, in the number asked for,
-        # the first page answered no error, Enter did something and the test answers every question of the page
-        if not_found or page_counts or page_error or idle_enters or dialogs:
+        # the first page answered no error, Enter did something, the test answers every question of the page and holds no
+        # words of the page the user should look at
+        to_tell = bool(not_found or page_counts or page_error or idle_enters or dialogs or texts)
+        if to_tell:
             yield {"status": "running", "message": f"Generated {lines} lines of test code."}
         else:
             yield {"status": "running", "message": f"{EMOJI['success']} Success! Generated {lines} lines of test code."}
@@ -1070,13 +1075,14 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         # gate did not pass, attach dryrun_status + dryrun_errors so the frontend can
         # surface a warning without a new status.
         complete_event = {"status": "complete", "robot_code": robot_code, "workflow_id": workflow_id, "message": f"{EMOJI['success']} Test generation complete."}
-        if not_found or page_counts or page_error or idle_enters or dialogs:
+        if to_tell:
             counts, asked = ([{**entry, "description": redact_secrets(entry["description"])} for entry in entries]
                              for entries in (page_counts, dialogs))
             complete_event["not_found_lines"] = not_found_lines(
-                list(not_found), counts, page_error, [redact_secrets(field) for field in idle_enters], asked)
+                list(not_found), counts, page_error, [redact_secrets(field) for field in idle_enters], asked,
+                [{key: redact_secrets(value) for key, value in text.items()} for text in texts])
             complete_event["not_found_notice"] = not_found_notice(
-                len(not_found), bool(page_counts), page_error, bool(idle_enters), bool(dialogs))
+                len(not_found), bool(page_counts), page_error, bool(idle_enters), bool(dialogs), bool(texts))
         if gate["dryrun_status"] != "passed":
             complete_event["dryrun_status"] = gate["dryrun_status"]
             # Masked here, not in the gate: the repair needs the raw text.
