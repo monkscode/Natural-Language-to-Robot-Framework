@@ -593,7 +593,7 @@ const REASON_WORDS: Record<string, string> = {
    code is not shown — the list below says what they were, not what they
    said ── */
 function DrawerCode({ version, copied, onCopy }: Readonly<{
-  version: TestVersion | null
+  version: Pick<TestVersion, 'robot_code'> | null
   copied: string | null
   onCopy: (text: string, key: string) => void
 }>) {
@@ -706,6 +706,13 @@ interface SavedVersion {
   run: boolean
 }
 
+/** What the generation says the reader should check before the version runs,
+ *  read off its complete event. */
+interface Warning {
+  title: string
+  lines: string[]
+}
+
 /** The confirm step for a regeneration (spec 7.4). Not a navigation: the
  *  Regenerate it replaces left the page and lost every bit of context.
  *
@@ -715,6 +722,10 @@ interface SavedVersion {
  *
  * It makes its own read rather than taking the drawer's, because it opens
  * from a row too, and a row carries no code and no version list.
+ *
+ * A version saved with a warning does not close it: the dialog shows the
+ * warning and the new code in place of the form, and the run waits for the
+ * reader whatever the checkbox said.
  */
 function UpdateDialog({ target, onClose, onFinished }: Readonly<{
   target: { testId: string; label: string } | null
@@ -727,13 +738,15 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState('')
   const [error, setError] = useState('')
+  const [warned, setWarned] = useState<{ saved: SavedVersion; warning: Warning } | null>(null)
   const [copied, copy, clearCopied] = useCopiedKey()
 
   const testId = target?.testId ?? null
 
   useEffect(() => {
-    setDetail(null); setQuery(''); setRunAfter(true); setBusy(false); setStage(''); setError(''); clearCopied()
+    // Closed: what it shows stays as it is while it fades out.
     if (!testId) return
+    setDetail(null); setQuery(''); setRunAfter(true); setBusy(false); setStage(''); setError(''); setWarned(null); clearCopied()
     let live = true
     // limit=1 is the route's own floor — it clamps limit to [1, 200] — and
     // the newest result is the one a P3 classifier would explain, which is
@@ -751,8 +764,8 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
     // Held on one object because these are written from inside the event
     // callback and read after the stream ends.
     const out: { saved: SavedVersion | null; failed: boolean; touched: boolean
-                 code: string | null; runId: string | null } =
-      { saved: null, failed: false, touched: false, code: null, runId: null }
+                 code: string | null; runId: string | null; warning: Warning | null } =
+      { saved: null, failed: false, touched: false, code: null, runId: null, warning: null }
     try {
       // The description goes UNTRIMMED: the route trims it, and decides from
       // that trimmed comparison whether the version reads 'regenerated' or
@@ -785,6 +798,14 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
           // Generation is done; the version has not landed yet.
           out.code = String(ev.robot_code)
           out.runId = typeof ev.workflow_id === 'string' ? ev.workflow_id : null
+          if (Array.isArray(ev.not_found_lines) && ev.not_found_lines.length > 0) {
+            out.warning = {
+              // The notice ends by naming the Generate page's log, which is not here.
+              title: String(ev.not_found_notice ?? '').replace(' — details in Generation Logs below', ''),
+              // Without its first line, the title again, and its last, about the Generate page's editor.
+              lines: ev.not_found_lines.slice(1, -1).map(String),
+            }
+          }
           setStage('Saving the new version…')
         } else if (ev.status === 'error') {
           out.failed = true
@@ -809,12 +830,50 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
       // a regeneration that FAILS attaches to it with no version (spec case
       // 10), so the list is told either way. A refusal answered before the
       // stream began wrote nothing, and says nothing.
-      if (out.touched) onFinished(out.saved)
+      if (out.saved && out.warning) {
+        setWarned({ saved: out.saved, warning: out.warning })
+        onFinished(null) // re-reads the list and leaves the dialog open
+      } else if (out.touched) onFinished(out.saved)
     }
   }
 
   const current = detail?.versions.find(v => v.n === detail.test.current_version) ?? null
   const canWrite = !!detail && !!query.trim() && !busy
+
+  if (warned) {
+    const { saved, warning } = warned
+    // Its buttons still take a click while it fades out: only the first one counts.
+    const finish = (run: boolean) => { if (target) onFinished({ ...saved, run }) }
+    return (
+      <Dialog open={!!target} onOpenChange={o => { if (!o) finish(false) }}>
+        <DialogContent className="max-h-[85vh] gap-3 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-xl">
+          <DialogHeader className="pr-6 text-left">
+            <DialogTitle>Update test</DialogTitle>
+            <DialogDescription className="text-xs">
+              Version {saved.n} of <span className="font-medium text-foreground">{saved.label}</span> is
+              saved. It has not run yet.
+            </DialogDescription>
+          </DialogHeader>
+          <div
+            role="alert"
+            className="flex flex-col gap-1.5 rounded-md border border-l-4 border-amber-200 border-l-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:border-amber-900 dark:border-l-amber-500 dark:bg-amber-950 dark:text-amber-400"
+          >
+            {warning.title && <p className="font-semibold">{warning.title}</p>}
+            {warning.lines.map((line, i) => <p key={i}>{line}</p>)}
+          </div>
+          <DrawerCode version={{ robot_code: saved.robotCode }} copied={copied} onCopy={copy} />
+          <DialogFooter className="gap-2 sm:gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={() => finish(false)}>
+              Close, do not run
+            </Button>
+            <Button type="button" size="sm" onClick={() => finish(true)}>
+              Looks right, run it
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    )
+  }
 
   return (
     <Dialog open={!!target} onOpenChange={o => { if (!o && !busy) onClose() }}>
@@ -1284,9 +1343,10 @@ export default function TestsPage() {
     }
   }, [reloadAll])
 
-  // Called once per Update stream that produced any event at all. A version
-  // that landed closes the dialog; one that did not leaves it open with the
-  // server's words in it, so a retry costs no retyping. Either way the list
+  // Called once per Update stream that produced any event at all, and once
+  // more when a version saved with a warning is run or closed. A version
+  // that landed closes the dialog; null leaves it open, on the server's words
+  // (so a retry costs no retyping) or on the warning. Either way the list
   // is re-read, because a failed regeneration still attaches its run to the
   // test (spec case 10) — and refreshLoaded bumps the tick the open drawer
   // re-reads on.

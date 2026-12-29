@@ -42,7 +42,7 @@ from src.backend.core.pass_quality import (
     norm_locator,
 )
 from src.backend.crew_ai.element_identification import _NO_TEXT_RE, _STATE_WORDS, action_for_keyword, step_needs_locator
-from src.backend.crew_ai.robot_code_normalizer import _EXPRESSION_KEYWORDS, _bare_variable_names
+from src.backend.crew_ai.robot_code_normalizer import _EXPRESSION_KEYWORDS, _bare_variable_names, any_row_loops
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +322,15 @@ def _checks_of(locators: set[str], checks: list[_Statement], statements: list[_S
     return [check for check in checks if filled & _used_variables(check.args) or names_it(check)]
 
 
+def _row_loops(robot_code: str) -> list[_Statement]:
+    """For each loop that looks for one text in all rows and is asserted below (any_row_loops), its flag as filled by the
+    comparison and by the read of the rows: `${found}` is True because of the `Should Contain`, not of the
+    `Set Variable    ${True}`. Two lines, because the words of the locator are no checked text. No other flag is followed
+    through an IF: which condition decides it takes a run to know."""
+    return [_Statement((), keyword, (arg,), targets=(flag,)) for flag, locator, text in any_row_loops(robot_code)
+            for keyword, arg in (("should contain", text), ("get elements", locator))]
+
+
 def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     """The plan steps whose check the test left out.
 
@@ -339,6 +348,7 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     checks = _check_lines(statements, any(step.get("condition_type") or step.get("condition_value") for step in steps))
     states = [check for check in checks if check.keyword in _STATE_STEPS]
     texts = [check for check in checks if check not in states and check.keyword != "should not be empty"]
+    statements = statements + _row_loops(robot_code)
     held = _checked_words(checks, statements, variables)
     planned = [(step, words, _step_keyword(step) in _STATE_STEPS and not words) for step in steps if step.get("found") is not False
                for words in [_wanted_words(step)]]

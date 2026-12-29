@@ -35,10 +35,11 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies nineteen smaller deterministic rules defined
+The same cleanup step also applies twenty-one smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
 `rewrite_visibility_checks_to_wait`, `rewrite_keyword_names`, `rewrite_select_text_reads`,
-`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `read_short_numbers`, `rewrite_empty_loop_checks`,
+`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `read_short_numbers`, `drop_empty_names`,
+`rewrite_empty_loop_checks`, `drop_one_element_reads`,
 `rewrite_should_be_true_messages`, `rewrite_row_click_loops`, `rewrite_opening`, `rewrite_dialog_lines`, and with the plan
 `type_planned_texts`, `make_upload_file`, `read_box_states`, `check_unread_texts` and `add_value_waits`.
 The org-secret rules have their own section: `link_secret_fields` (right after the keyword names, #166),
@@ -78,6 +79,7 @@ import logging
 import re
 import sys
 import tokenize
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -2323,6 +2325,11 @@ def _is_marker(step: _Step, marker: str) -> bool:
     return step.keyword_idx is not None and step.parts[step.keyword_idx].strip() == marker
 
 
+def _names_an_argument(value: str) -> bool:
+    """`item=Oak` in a `Should Contain` line: Robot reads an argument's name, not the text."""
+    return "=" in value and value.split("=", 1)[0] in _SHOULD_CONTAIN_ARGUMENTS
+
+
 def _is_text_check(step: _Step, text_var: str) -> bool:
     """A BuiltIn `Should Contain    ${text}    VALUE [ignore_case=True]` on the variable `text_var`."""
     if (step.setting or step.continued or step.assigns or step.keyword != "should contain"
@@ -2332,7 +2339,7 @@ def _is_text_check(step: _Step, text_var: str) -> bool:
     target = _SCALAR_CELL_RE.fullmatch(step.args[0])
     value = step.args[1]
     return (target is not None and _canon_variable(target.group(1)) == text_var
-            and not ("=" in value and value.split("=", 1)[0] in _SHOULD_CONTAIN_ARGUMENTS))
+            and not _names_an_argument(value))
 
 
 def _empty_loop_line(suite: _Suite, test: _Test, i: int) -> str | None:
@@ -2445,6 +2452,146 @@ def rewrite_empty_loop_checks(robot_code: str) -> str:
         robot_code, suite, _empty_loop_rewrites(suite), _EMPTY_LOOP_GUARD,
         "Empty loop normalizer", "loop(s)", "a Should Not Be Empty guard (signal: empty-loop-guard)",
     )
+
+
+# ---------------------------------------------------------------------------
+# One-element reads: `Get Text    ${products}    contains    X` above the loop
+# that looks for X in all of them. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+# The loop of a check "X is in the results", its cells joined by a tab: a flag, set when one row holds X, asserted below.
+_ANY_ROW_LOOP_RE = re.compile("\n".join((
+    r"[$@]\{(?P<rows>\w+)\} ?=?\tGet Elements\t[^\t\n]+",
+    r"\$\{(?P<found>\w+)\} ?=?\tSet Variable\t(?:\$\{False\}|False)",
+    r"FOR\t\$\{(?P<row>\w+)\}\tIN\t@\{(?P=rows)\}",
+    r"\$\{(?P<text>\w+)\} ?=?\tGet Text\t\$\{(?P=row)\}",
+    r"(?:Continue For Loop If\tlen\(\$(?P=text)\.strip\(\)\) == 0\n)?"
+    r"\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\tShould Contain\t\$\{(?P=text)\}\t[^\t\n]+(?:\tignore_case=True)?",
+    r"IF\t\$\{(?P=status)\}",
+    r"\$\{(?P=found)\} ?=?\tSet Variable\t(?:\$\{True\}|True)",
+    r"(?:BREAK\n)?END",
+    "END",
+    r"Should Be True\t(?:\$\{(?P=found)\}|\$(?P=found))(?:\tmsg=[^\t\n]+)?")))
+_ANY_ROW_LOOP_STEPS = range(10, 13)  # without and with the blank-row skip and the BREAK
+_ONE_ELEMENT_GUARD = ("Get Text", "Get Elements", "Set Variable", "Should Contain", "Should Be True")
+_QUOTED_IN_VALUE_RE = re.compile(r"""(["'])([^"'$\\]+)\1 in value""")
+# A locator that names one element by its form: there a read of one element is right.
+_ONE_BY_FORM_RE = re.compile(r"id=[^>]*|.*\bnth=-?\d+|.*\)\[\d+\]")
+_SIMPLE_SELECTOR = r"\[[^\[\]]*\]|[.#]?[\w-]++"
+_ONE_COMPOUND_RE = re.compile(rf"(?:{_SIMPLE_SELECTOR})++")
+_PLAIN_CSS_RE = re.compile(r"(?:\[[^\[\]]*\]|[\w.#>+~ -])+")
+
+
+def _any_row_check(suite: _Suite, test: _Test, i: int) -> int | None:
+    """The index of the `Should Contain` line when step `i` is the `Get Elements` of a loop that looks for one text in its
+    rows and the test fails unless a row holds it (`_ANY_ROW_LOOP_RE`, no other line between); else None."""
+    for count in _ANY_ROW_LOOP_STEPS:
+        steps = test.steps[i:i + count]
+        loop = _ANY_ROW_LOOP_RE.fullmatch("\n".join("\t".join(_line_cells(suite.lines[step.line_no])) for step in steps))
+        if not loop:
+            continue
+        if len({_canon_variable(name) for name in loop.groupdict().values()}) < len(loop.groupdict()):
+            return None  # one name for two things: a row's text in the flag makes the check pass
+        # A line Robot runs that the reader dropped, or a `...` line, changes what the loop does.
+        first, last = steps[0].line_no, steps[-1].line_no
+        shown = {step.line_no for step in steps}
+        if (any(line.strip() and not line.strip().startswith("#") and n not in shown
+                for n, line in enumerate(suite.lines[first:last], first)) or _is_continued_below(suite.lines, last)):
+            return None
+        at = next(n for n in range(i, i + count) if test.steps[n].keyword == "run keyword and return status")
+        return None if _names_an_argument(test.steps[at].args[2]) else at
+    return None
+
+
+def any_row_loops(robot_code: str) -> list[tuple[str, str, str]]:
+    """(flag, the loop's own locator, the text it looks for) of each loop _any_row_check accepts: two loops share the names
+    `${element}` and `${text}`, not their locators. [] for a file the reader refuses."""
+    suite = _parse_suite(robot_code)
+    return [(f"${{{test.steps[i + 1].assigns[0]}}}", test.steps[i].args[0], test.steps[at].args[2]) for test in (suite.tests if suite else ())
+            for i in range(len(test.steps)) if (at := _any_row_check(suite, test, i)) is not None]
+
+
+def _holds_every_row(wide: str, rows: str) -> bool:
+    """True when each element of the locator `rows` is one of `wide`: the same locator, or `wide` is one plain CSS part that
+    the last part of `rows` repeats (`.card`, `div > a.card`)."""
+    if _canon_locator(wide) == _canon_locator(rows):
+        return True
+    # Only the quotes around a value go: `[title="O'Reilly"]` is not `[title="OReilly"]`.
+    wide, rows = (re.sub(r"""=(["'])([^"']*)\1\]""", r"=\2]", locator.removeprefix("css=")) for locator in (wide, rows))
+    if not _ONE_COMPOUND_RE.fullmatch(wide) or not _PLAIN_CSS_RE.fullmatch(rows) or ">>>" in rows:  # another document
+        return False
+    last = re.split(r"[ >+~]+(?![^\[]*\])", rows)[-1]
+    return set(re.findall(_SIMPLE_SELECTOR, wide)) <= set(re.findall(_SIMPLE_SELECTOR, last))
+
+
+def _set_in_the_body(steps: list[_Step]) -> set[str]:
+    """The names the test body sets: each may have another value at each line (a branch, a loop)."""
+    return {name for step in steps for name in step.assigns} | {
+        _canon_variable(name) for step in steps if step.keyword in ("for", "if", "else if", "else", "except")
+        for name in _VARIABLE_REF_RE.findall(" ".join(step.args))}
+
+
+def _set_for_sure(steps: list[_Step]) -> set[str]:
+    """The names the test body sets once, outside every block: their value is known."""
+    set_by = Counter(name for step in steps for name in step.assigns)
+    set_by.update(_set_in_the_body([step for step in steps if not step.assigns]))  # a loop's, a one-line IF's
+    return {name for step, path in zip(steps, _block_paths(steps) or []) if not path for name in step.assigns if set_by[name] == 1}
+
+
+def _one_element_reads(suite: _Suite) -> dict[int, str]:
+    """line number of each read that the loop right below it makes needless -> the mark of a dropped line. Only where
+    add_value_waits gives that loop its wait: the read waited for the text."""
+    drop = {}
+    for test in suite.tests:
+        steps = test.steps
+        paths = None if _is_templated(test) else _block_paths(steps)
+        if paths is None:
+            continue
+        resolved = _follow(test, suite.variables)
+        set_here = _set_in_the_body(steps)
+        for i, step in enumerate(steps):
+            if (step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or step.assigns or len(step.args) != 3
+                    or paths[i] or _is_continued_below(suite.lines, step.line_no)
+                    or (at := _any_row_check(suite, test, i + 1)) is None or not _rows_wait_cells(suite, test, i + 1, resolved)):
+                continue
+            wide, operator, wanted = resolved[i]
+            if operator == "validate":
+                quoted = _QUOTED_IN_VALUE_RE.fullmatch(wanted or "")
+                wanted = quoted and quoted[2]
+            elif operator not in _CONTAINS_OPERATORS:
+                continue
+            rows, looked_for = resolved[i + 1][0], resolved[at][2]
+            cells = (step.args[0], step.args[2], steps[i + 1].args[0], steps[at].args[2])
+            if (wide and rows and wanted and wanted == looked_for and not _ONE_BY_FORM_RE.fullmatch(_canon_locator(wide))
+                    and _holds_every_row(wide, rows) and not any(_mentions_variable(cell, name) for cell in cells for name in set_here)):
+                drop[step.line_no] = "\0"
+    return drop
+
+
+def drop_one_element_reads(robot_code: str) -> str:
+    """Take away a read of ONE element that stands above the right loop over all of them.
+
+    `Get Text    ${products}    contains    Combination Pliers`, then `@{elements}=    Get Elements    ${products}` and a
+    loop that looks for the same text and fails the test when no row holds it. On a list the first line ends the test with a
+    strict mode violation. The loop makes the check; `add_value_waits` gives it the wait the line was good for.
+
+    Dropped only: a `Get Text` that keeps nothing, with `contains` / `*=` or `validate    "text" in value` and no message,
+    outside every block, right above the `Get Elements` of a loop written as `_ANY_ROW_LOOP_RE` (`ignore_case=True`, the
+    blank-row skip and the BREAK may be missing), with the same text and a locator that holds every row of the loop's
+    (_holds_every_row). The loop may ignore letter case, as every text check of the chain does.
+    Left alone: a locator that names one element by its form (`nth=`, `id=`, `(…)[1]`), a value the test body sets, any
+    other line between, a loop that gets no wait (_rows_wait_cells, a Robot timeout), templated tests, user keywords, and
+    files that catch errors, define one of `_ONE_ELEMENT_GUARD` or `_VALUE_WAIT_GUARD` or that the reader refuses. Idempotent.
+    """
+    squashed = _squash(robot_code or "")
+    if "getelements" not in squashed or "runkeywordandreturnstatus" not in squashed or "language:" in squashed:
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None or _sets_a_robot_timeout(suite):
+        return robot_code
+    done = _apply_rewrites(robot_code, suite, _one_element_reads(suite), (*_ONE_ELEMENT_GUARD, *_VALUE_WAIT_GUARD), "One-element reads",
+                           "read(s) of a list", "nothing: the loop below makes the check (signal: one-element-read)")
+    return "\n".join(line for line in done.split("\n") if line != "\0")
 
 
 # ---------------------------------------------------------------------------
@@ -3284,10 +3431,19 @@ def _counts_asked(steps: list[_Step], lines: list[str], paths: list[tuple[int, .
 
 
 def _rows_wait_cells(suite: _Suite, test: _Test, i: int, resolved: list[list[str | None]]) -> tuple[str, ...] | None:
-    """The cells of the wait above a `Get Elements` whose loop checks that every row holds a text: until no row on the
-    page lacks it, so that the loop does not read the list from before the search. None for any other step. The loop is
-    the one the empty-loop guard accepts (_empty_loop_line), read without that guard's own line."""
+    """The cells of the wait above a `Get Elements` whose loop checks that every row holds a text, or that one does: until
+    no row on the page lacks it, or until one has it, so that the loop does not read the list from before the search. None
+    for any other step. The loop is the one the empty-loop guard accepts (_empty_loop_line), read without that guard's own
+    line, or the one of _any_row_check."""
     steps, lines = test.steps, suite.lines
+    if (at := _any_row_check(suite, test, i)) is not None:
+        text = resolved[at][2]
+        quote = "'" if '"' in (text or "") else '"'
+        if (not text or quote in text or re.search(r"[\\{}]", text)
+                or any(_mentions_variable(steps[at].args[2], name) for name in _set_in_the_body(steps) - _set_for_sure(steps))):
+            return None
+        return (_IGNORE_ERROR, _WAIT_KEYWORD, _WAIT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD,
+                f"{steps[i].args[0]} >> css=:scope:has-text({quote}{text}{quote})", ">", "0")
     if i + 1 < len(steps) and steps[i + 1].keyword == "should not be empty" and steps[i + 1].args[1:] == [f"msg={_EMPTY_LOOP_MESSAGE}"]:
         guard = steps[i + 1].line_no
         suite = replace(suite, lines=[*lines[:guard], "", *lines[guard + 1:]])
@@ -3411,7 +3567,7 @@ def add_value_waits(robot_code: str, awaited=()) -> str:
     other one (`== 0`, `== 2`, `<`, `<=`, `!=`, a comparison with another variable, anything longer) twice, one second
     apart and on a loaded page, so neither the moment between two pages nor rows on their way pass. Several checks of
     one count are waited for together. A count kept for a later check (`$after == $before + 1`) waits up to 5s for the
-    first element. The rows of a checked list: until no row lacks the text.
+    first element. The rows of a checked list: until no row lacks the text, or until one has it, as the loop asks.
 
     Left alone: a count that is only logged, returned or asked in an IF, a count and check in different blocks (or, in a
     loop or a branch, not next to each other), a check that reads a variable set after the count, a check through

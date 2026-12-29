@@ -33,6 +33,10 @@ _BODIES = {
     "rows": _READ + "    @{rows}=    Get Elements    css=tr\n    FOR    ${row}    IN    @{rows}\n"
         "        ${text}=    Get Text    ${row}\n        Continue For Loop If    len(${text}.strip()) == 0\n"
         "        Should Contain    ${text}    a\n    END\n",
+    "a read of one row above the loop over all": _READ + "    Get Text    ${loc}    contains    Oak\n    @{rows}=    Get Elements    ${loc}\n"
+        "    ${found}=    Set Variable    ${False}\n    FOR    ${row}    IN    @{rows}\n        ${text}=    Get Text    ${row}\n"
+        "        ${ok}=    Run Keyword And Return Status    Should Contain    ${text}    Oak    ignore_case=True\n        IF    ${ok}\n"
+        "            ${found}=    Set Variable    ${True}\n        END\n    END\n    Should Be True    ${found}\n",
     "a row click": _READ + "    @{rows}=    Get Elements    css=tr\n    FOR    ${row}    IN    @{rows}\n"
         "        ${text}=    Get Text    ${row}\n        IF    'a' in '${text}'\n            Click    ${row}\n"
         "            BREAK\n        END\n    END\n",

@@ -50,6 +50,7 @@ from src.backend.crew_ai.robot_code_normalizer import (
     add_value_waits,
     check_unread_texts,
     drop_empty_names,
+    drop_one_element_reads,
     ensure_browser_timeout,
     insert_change_waits,
     link_secret_fields,
@@ -236,7 +237,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
             rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → make_upload_file → read_box_states → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_unread_texts → add_value_waits → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → drop_one_element_reads → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_unread_texts → add_value_waits → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -265,6 +266,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Then the empty-loop guard: a positive check inside a FOR over a Get Elements
     # list gets one Should Not Be Empty line. It runs after those so that, on generation,
     # the rewrites above see the code exactly as they did before it existed.
+    # Then a read of one element right above the loop that looks for the same text in all of them goes: on a list it can
+    # only stop the test.
     # Same place as the visibility rewrite, for the same reason: every repair
     # round passes through here too. After the empty-loop guard, a `Should Be True` on a bare
     # `$name` gets a `msg=` cell that shows the value it checked (Robot shows none for `$name`).
@@ -298,6 +301,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
                           ("read_short_numbers", read_short_numbers),
                           ("drop_empty_names", drop_empty_names),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
+                          ("drop_one_element_reads", drop_one_element_reads),
                           ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
                           ("rewrite_opening", rewrite_opening),

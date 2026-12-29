@@ -902,11 +902,13 @@ class TestExtractAndNormalize:
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
         ("check_unread_texts", _Q08_RAW,
          "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
+        ("drop_one_element_reads", _Q08_RAW,
+         "    ${selected_option}=    Get Selected Options    css=#dropdown    label\n"),
     ], ids=["select read rewrite raises", "typed value rewrite raises", "text check rewrite raises",
             "empty loop rewrite raises", "should-be-true message rewrite raises", "row click rewrite raises",
             "keyword name rewrite raises", "check expression rewrite raises", "opening rewrite raises", "secret fill rewrite raises",
             "value wait raises", "short number reader raises", "upload file raises", "dialog line rewrite raises",
-            "unread text check raises"])
+            "unread text check raises", "one-element read rewrite raises"])
     def test_a_read_rewrite_that_raises_leaves_the_code_to_the_rest_of_cleanup(
             self, caplog, failing, raw, still_rewritten):
         with (patch.object(ds, failing, side_effect=RuntimeError("unexpected")),
@@ -984,6 +986,28 @@ class TestExtractAndNormalize:
         assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out), (), plan) == out
         assert "Should Not Be Empty" not in ds.extract_and_normalize_robot_code(self._task_output(raw=raw))
 
+    def test_a_read_of_one_result_becomes_a_wait_for_the_loop_on_every_round(self):
+        """Run 45f42d29-dc57-4531-9da5-f7d085653dc0 (28 Dec 2026): red with a strict mode violation on 4 results."""
+        loop = ("    ${found}=    Set Variable    ${False}\n    FOR    ${element}    IN    @{elements}\n"
+                "        ${text}=    Get Text    ${element}\n        Continue For Loop If    len($text.strip()) == 0\n"
+                "        ${status}=    Run Keyword And Return Status    Should Contain    ${text}    Combination Pliers    ignore_case=True\n"
+                "        IF    ${status}\n            ${found}=    Set Variable    ${True}\n            BREAK\n        END\n    END\n"
+                "    Should Be True    ${found}")
+        raw = ("*** Settings ***\nLibrary    Browser\n\n*** Variables ***\n${names}    .name\n\n*** Test Cases ***\nT\n"
+               "    New Page    https://example.com\n    Click    id=go\n"
+               '    Get Text    ${names}    validate    "Combination Pliers" in value\n    @{elements}=    Get Elements    ${names}\n') + loop
+        plan = ({"keyword": "Get Text", "step_description": "Check that Combination Pliers is in the results", "found": True,
+                 "value": "Combination Pliers", "element_type": "collection", "locator": ".name"},)
+        out = ds.extract_and_normalize_robot_code(self._task_output(raw=raw), (), plan)
+        wait = ("    Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    Get Element Count    "
+                '${names} >> css=:scope:has-text("Combination Pliers")    >    0\n')
+        assert out.endswith("    Click    id=go\n" + wait + "    @{elements}=    Get Elements    ${names}\n" + loop)
+        assert ds.plan_misses(out, plan) == []
+        assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=out), (), plan) == out
+        handed = ds.remove_row_click_guard(out)  # what the repair model gets; its answer has the wait again
+        assert wait not in handed and "validate" not in handed
+        assert ds.extract_and_normalize_robot_code(self._task_output(pydantic=handed), (), plan) == out
+
     def test_the_secret_rewrite_runs_last_in_the_chain(self):
         calls = []
 
@@ -991,8 +1015,8 @@ class TestExtractAndNormalize:
             return lambda code, *plan: calls.append(name) or code
 
         names = ("rewrite_keyword_names", "make_upload_file", "rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
-                 "rewrite_check_expressions", "read_short_numbers", "rewrite_empty_loop_checks", "rewrite_should_be_true_messages",
-                 "rewrite_row_click_loops", "rewrite_opening", "rewrite_dialog_lines", "check_unread_texts",
+                 "rewrite_check_expressions", "read_short_numbers", "rewrite_empty_loop_checks", "drop_one_element_reads",
+                 "rewrite_should_be_true_messages", "rewrite_row_click_loops", "rewrite_opening", "rewrite_dialog_lines", "check_unread_texts",
                  "add_value_waits", "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
             ds.extract_and_normalize_robot_code(self._task_output(raw=self._SECRET_RAW))
