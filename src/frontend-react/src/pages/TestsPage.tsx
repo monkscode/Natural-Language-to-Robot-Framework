@@ -744,8 +744,9 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
   const testId = target?.testId ?? null
 
   useEffect(() => {
-    setDetail(null); setQuery(''); setRunAfter(true); setBusy(false); setStage(''); setError(''); setWarned(null); clearCopied()
+    // Closed: what it shows stays as it is while it fades out.
     if (!testId) return
+    setDetail(null); setQuery(''); setRunAfter(true); setBusy(false); setStage(''); setError(''); setWarned(null); clearCopied()
     let live = true
     // limit=1 is the route's own floor — it clamps limit to [1, 200] — and
     // the newest result is the one a P3 classifier would explain, which is
@@ -841,7 +842,8 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
 
   if (warned) {
     const { saved, warning } = warned
-    const finish = (run: boolean) => onFinished({ ...saved, run })
+    // Its buttons still take a click while it fades out: only the first one counts.
+    const finish = (run: boolean) => { if (target) onFinished({ ...saved, run }) }
     return (
       <Dialog open={!!target} onOpenChange={o => { if (!o) finish(false) }}>
         <DialogContent className="max-h-[85vh] gap-3 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-xl">
@@ -853,7 +855,7 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
             </DialogDescription>
           </DialogHeader>
           <div
-            role="status"
+            role="alert"
             className="flex flex-col gap-1.5 rounded-md border border-l-4 border-amber-200 border-l-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:border-amber-900 dark:border-l-amber-500 dark:bg-amber-950 dark:text-amber-400"
           >
             {warning.title && <p className="font-semibold">{warning.title}</p>}

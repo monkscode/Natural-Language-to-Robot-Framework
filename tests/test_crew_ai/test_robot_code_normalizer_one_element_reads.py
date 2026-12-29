@@ -55,6 +55,8 @@ _CARDS = _swap(_GET, "    @{elements}=    Get Elements    ${cards}")
     (_LINE, _swap(_CHECK, "    Should Be True    $found    msg=Expected 'Combination Pliers' in the results")),
     (_LINE, _swap(_LOOK, _LOOK.replace("Combination Pliers", "${wanted}"))),
     (_LINE + "\n\n    # look through all of them", _LOOP),
+    ("    Get Text    css=[data-test=product-name]    contains    Combination Pliers", _LOOP),
+    (_LINE.replace("Combination Pliers", '15.6" laptop'), _swap(_LOOK, _LOOK.replace("Combination Pliers", '15.6" laptop'))),
 ])
 @pytest.mark.parametrize("eol", ["\n", "\r\n"])
 def test_the_line_goes_and_the_loop_stays(line, loop, eol):
@@ -112,6 +114,14 @@ def test_the_line_goes_and_the_loop_stays(line, loop, eol):
     ["    FOR    ${i}    IN RANGE    2", f"    {_LINE}", *(f"    {line}" for line in _LOOP), "    END"],
     ["    TRY", f"    {_LINE}", *(f"    {line}" for line in _LOOP), "    EXCEPT", "        Log    a", "    END"],
     ["    [Template]    Log Many", _LINE, *_LOOP],
+    [_LINE, *[line.replace("${text}", "${found}").replace("$text", "$found") for line in _LOOP]],   # the row's text is the flag
+    [_LINE, *[line.replace("${status}", "${Fo_und}") for line in _LOOP]],
+    [_LINE.replace("Combination Pliers", "item=Oak"),
+     *_swap(_LOOK, _LOOK.replace("Combination Pliers", "item=Oak"))],                           # there an argument's name
+    ["""    Get Text    css=[title="O'Reilly"]    contains    Combination Pliers""",
+     *_swap(_GET, '    @{elements}=    Get Elements    css=[title="OReilly"]')],                 # two elements
+    [_LINE.replace("Combination Pliers", "\\{a}"), *_swap(_LOOK, _LOOK.replace("Combination Pliers", "\\{a}"))],  # no wait for it
+    ["    [Timeout]    2 minutes", _LINE, *_LOOP],                                              # nor in a test with a limit
 ])
 def test_all_else_stays(body):
     code = _test(*body)
@@ -147,8 +157,21 @@ def test_the_loop_waits_for_a_row_with_the_text(loop):
     assert remove_row_click_guard(after) == before  # what learning and the repair model get
 
 
+def test_a_text_set_once_above_the_loop_gets_its_wait():
+    loop = ["    ${mine}=    Set Variable    Combination Pliers", *_swap(_LOOK, _LOOK.replace("Combination Pliers", "${mine}"))]
+    assert _WAIT + '${names} >> css=:scope:has-text("Combination Pliers")    >    0\n' in add_value_waits(_test(*loop))
+
+
+def test_a_text_in_inches_gets_its_wait():
+    loop = _swap(_LOOK, _LOOK.replace("Combination Pliers", '15.6" laptop'))
+    assert """${names} >> css=:scope:has-text('15.6" laptop')    >    0\n""" in add_value_waits(_test(*loop))
+
+
 @pytest.mark.parametrize("loop", [
-    _swap(_LOOK, _LOOK.replace("Combination Pliers", '5" pipe')),       # a quote would end the locator's text
+    _swap(_LOOK, _LOOK.replace("Combination Pliers", "5\" O'Neill pipe")),  # one of the quotes would end the locator's text
+    _swap(_LOOK, _LOOK.replace("Combination Pliers", "item=Oak")),
+    ["    ${mine}=    Set Variable    A", "    IF    $x", "        ${mine}=    Set Variable    B", "    END",
+     *_swap(_LOOK, _LOOK.replace("Combination Pliers", "${mine}"))],     # A or B: only the run knows
     _swap(_LOOK, _LOOK.replace("Combination Pliers", "${unknown}")),
     _LOOP[:-1],
     _swap(_CHECK, "    Should Not Be True    ${found}"),
@@ -187,6 +210,41 @@ def test_a_second_loop_that_checks_nothing_is_a_miss_beside_a_right_one():
         assert [miss.kind for miss in misses] == ["missing check"] and "Bolt Cutters" in misses[0].text
     both = [*_LOOP, *second, "    Should Be True    ${also}"]
     assert plan_misses(_test(*both), plan) == []
+
+
+def test_two_loops_with_one_flag_need_a_check_each():
+    second = [line.replace("Combination Pliers", "Bolt Cutters") for line in _LOOP[:-1]]
+    plan = [*_PLAN, {**_PLAN[0], "value": "Bolt Cutters", "step_description": "Check that Bolt Cutters is in the results"}]
+    for loops in ([*_LOOP, *second], [*second, *_LOOP]):
+        misses = plan_misses(_test(*loops), plan)
+        assert [miss.kind for miss in misses] == ["missing check"]
+        assert "Bolt Cutters" in misses[0].text
+    assert plan_misses(_test(*_LOOP, *second, _CHECK), plan) == []
+
+
+@pytest.mark.parametrize("start, inside, missing", [
+    ("${True}", "${True}", ["missing check"]), ("True", "${True}", ["missing check"]), ("${False}", "${True}", [])])
+def test_an_if_that_sets_the_flag_to_what_it_was_checks_nothing(start, inside, missing):
+    body = ["    ${t}=    Get Text    ${names}", f"    ${{ok}}=    Set Variable    {start}", "    IF    'Combination Pliers' in $t",
+            f"        ${{ok}}=    Set Variable    {inside}", "    END", "    Should Be True    ${ok}"]
+    assert [miss.kind for miss in plan_misses(_test(*body), _PLAN)] == missing
+
+
+def test_the_second_of_two_ifs_that_set_one_flag_is_a_check_too():
+    body = ["    ${t}=    Get Text    ${names}", _FLAG, "    IF    'Long Nose' in $t", "        ${found}=    Set Variable    ${True}", "    END",
+            "    IF    'Combination Pliers' in $t", "        ${found}=    Set Variable    ${True}", "    END", _CHECK]
+    assert plan_misses(_test(*body), _PLAN) == []
+
+
+@pytest.mark.parametrize("above, condition, yes, no", [
+    ([], "'Combination Pliers' in $t", "${True}", "${False}"),
+    ([_FLAG], "'Combination Pliers' in $t", "${True}", "${False}"),
+    ([], "'Combination Pliers' not in $t", "${False}", "${True}"),
+])
+def test_an_if_with_an_else_is_the_check(above, condition, yes, no):
+    body = ["    ${t}=    Get Text    ${names}", *above, f"    IF    {condition}", f"        ${{found}}=    Set Variable    {yes}",
+            "    ELSE", f"        ${{found}}=    Set Variable    {no}", "    END", _CHECK]
+    assert plan_misses(_test(*body), _PLAN) == []
 
 
 def test_an_if_beside_the_flag_is_no_check_of_its_words():

@@ -1659,7 +1659,7 @@ describe('TestsPage — the Update dialog’s warnings', () => {
 
     const dialog = await press('Update this test', { untick })
 
-    const box = await within(dialog).findByRole('status')
+    const box = await within(dialog).findByRole('alert')
     // The notice without its tail: this page has no Generation Logs.
     expect(within(box).getByText('The test checks words the page showed')).toBeInTheDocument()
     // The first line says the title again, the last speaks of an editor this page has not.
@@ -1704,7 +1704,7 @@ describe('TestsPage — the Update dialog’s warnings', () => {
     renderPage()
 
     const dialog = await press('Update this test')
-    await within(dialog).findByRole('status')
+    await within(dialog).findByRole('alert')
     const before = listCalls().length
     close(dialog)
 
@@ -1719,7 +1719,7 @@ describe('TestsPage — the Update dialog’s warnings', () => {
     renderPage()
 
     const dialog = await press('Save as a new test')
-    await within(dialog).findByRole('status')
+    await within(dialog).findByRole('alert')
     expect(dialog).toHaveTextContent('Version 1 of search flipkart for shoes is saved. It has not run yet.')
     expect(detailCalls()).not.toContain('/api/tests/t-fail?limit=50&offset=0')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close, do not run' }))
@@ -1739,7 +1739,7 @@ describe('TestsPage — the Update dialog’s warnings', () => {
 
     const dialog = await press('Update this test')
 
-    expect(await within(dialog).findByRole('status')).toHaveTextContent(LINE)
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(LINE)
     expect(within(dialog).queryByText(/connection dropped/i)).not.toBeInTheDocument()
   })
 
@@ -1753,7 +1753,7 @@ describe('TestsPage — the Update dialog’s warnings', () => {
 
     const dialog = await press('Update this test', { untick: true })
     expect(await within(dialog).findByText('could not be confirmed')).toBeInTheDocument()
-    expect(within(dialog).queryByRole('status')).not.toBeInTheDocument()
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
 
     updateStream({ testId: 't-pass', n: 3, runId: 'wf-2' })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Update this test' }))
@@ -1771,8 +1771,27 @@ describe('TestsPage — the Update dialog’s warnings', () => {
 
     const next = await openUpdate('log in and open orders')
     await waitFor(() => expect(description(next).value).toBe('log in and open orders'))
-    expect(within(next).queryByRole('status')).not.toBeInTheDocument()
+    expect(within(next).queryByRole('alert')).not.toBeInTheDocument()
     expect(next).not.toHaveTextContent('NEW CODE')
+  })
+
+  it('shows the warning, not the empty form, while it fades out, and counts one click', async () => {
+    // jsdom runs no animation: with a name for one, Radix keeps the closed dialog until its end.
+    const style = document.head.appendChild(document.createElement('style'))
+    style.textContent = '[role=dialog][data-state=closed] { animation-name: out }'
+    setup()
+    const calls = updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: WARNED })
+    renderPage()
+
+    const dialog = await press('Update this test')
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Close, do not run' }))
+    await waitFor(() => expect(dialog).toHaveAttribute('data-state', 'closed'))
+
+    expect(dialog).toHaveTextContent(LINE)
+    expect(dialog.querySelector('textarea')).toBeNull()
+    fireEvent.click(within(dialog).getByText('Looks right, run it'))
+    expect(calls).toHaveLength(1)
+    style.remove()
   })
 
   it.each([[[]], ['not a list']])('closes and runs as before when the lines are %j', async lines => {

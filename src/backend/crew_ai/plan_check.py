@@ -323,24 +323,54 @@ def _checks_of(locators: set[str], checks: list[_Statement], statements: list[_S
     return [check for check in checks if filled & _used_variables(check.args) or names_it(check)]
 
 
-def _set_by_a_condition(statements: list[_Statement]) -> list[_Statement]:
+def _sets(line: _Statement) -> tuple[str, ...]:
+    """What the line gives its name, as text: `${True}` and `True` are one value."""
+    return (line.keyword, *(re.sub(r"[${}]", "", arg).casefold() for arg in line.args))
+
+
+def _is_asked_for(names: set[str], later: list[tuple], body: int, checks: list[_Statement]) -> bool:
+    """Does a check, a condition or another variable read one of the names before a line that always runs sets it anew?"""
+    for statement, _, maybe, _ in later:
+        if statement.body != body or not names:
+            return False
+        targets = _targets(statement)
+        if names & _used_variables(statement.args) and (targets or statement.keyword in ("if", "else if") or statement in checks):
+            return True
+        if not maybe:
+            names = names - {_var_key(cell) for cell in targets}
+    return False
+
+
+def _set_by_a_condition(statements: list[_Statement], checks: list[_Statement]) -> list[_Statement]:
     """For each line inside an IF that sets a name, the IF as the line that sets it: `${found}` is True because of the
     condition, not of the `Set Variable    ${True}`. A condition that is one name (`IF    ${status}`) stands for the line
-    above that set it: two loops share the name `${status}`, and the check of one is not the check of the other."""
-    found, blocks, body, last = [], [], None, {}
+    above that set it: two loops share the name `${status}`, and the check of one is not the check of the other.
+    Left out: a line that gives the name the value it had, and one whose name nothing asks for before it is set anew
+    (two loops share `${found}`, and only the first has its `Should Be True`)."""
+    rows, blocks, body, last, sure = [], [], None, {}, {}  # rows: the line, the IFs around it, may it be skipped, does it change a name
     for statement in statements:
         if statement.body != body:
-            blocks, body, last = [], statement.body, {}
+            blocks, body, last, sure = [], statement.body, {}, {}
         if statement.keyword in ("end", "else", "else if", "except", "finally"):
             blocks = blocks[:-1]
-        targets = _targets(statement)
-        found += [replace(block, targets=targets) for block in blocks if targets and block.keyword in ("if", "else if")]
+        targets = {_var_key(cell) for cell in _targets(statement)}
+        ifs = [block for block in blocks if block.keyword in ("if", "else if")]
+        maybe = any(block.keyword in ("if", "else if", "else", "except") for block in blocks)
+        changes = any(name not in sure or _sets(sure[name]) != _sets(statement) for name in targets)
+        rows.append((statement, ifs, maybe, changes))
+        for name in targets if changes else ():
+            if maybe:  # from here the value is not known: a second IF may set it to the same
+                sure.pop(name, None)
+            else:
+                sure[name] = statement
         if statement.keyword in ("for", "while", "try", "group", "else", "else if", "except", "finally") or (
                 statement.keyword == "if" and len(statement.args) == 1):
             setter = last.get(_var_key(statement.args[0])) if len(statement.args) == 1 and _WHOLE_NAME_RE.fullmatch(statement.args[0]) else None
             blocks = [*blocks, replace(statement, args=setter.args) if setter and not _is_page_read(setter) else statement]
-        last.update({_var_key(cell): statement for cell in targets})
-    return found
+        last.update(dict.fromkeys(targets, statement))
+    return [replace(block, targets=_targets(statement)) for at, (statement, ifs, _, changes) in enumerate(rows)
+            if ifs and changes and _is_asked_for({_var_key(cell) for cell in _targets(statement)}, rows[at + 1:], statement.body, checks)
+            for block in ifs]
 
 
 def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
@@ -360,7 +390,7 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     checks = _check_lines(statements, any(step.get("condition_type") or step.get("condition_value") for step in steps))
     states = [check for check in checks if check.keyword in _STATE_STEPS]
     texts = [check for check in checks if check not in states and check.keyword != "should not be empty"]
-    statements = statements + _set_by_a_condition(statements)
+    statements = statements + _set_by_a_condition(statements, checks)
     held = _checked_words(checks, statements, variables)
     planned = [(step, words, _step_keyword(step) in _STATE_STEPS and not words) for step in steps if step.get("found") is not False
                for words in [_wanted_words(step)]]
