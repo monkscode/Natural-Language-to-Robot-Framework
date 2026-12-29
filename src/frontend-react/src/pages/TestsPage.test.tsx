@@ -1804,6 +1804,96 @@ describe('TestsPage — the Update dialog’s warnings', () => {
     await closed()
     await waitFor(() => expect(calls).toHaveLength(2))
   })
+
+  const unverified = { dryrun_status: 'unverified' }
+  const NOT_CHECKED = 'This test was not checked. Run it to see whether it works.'
+  const shown = (box: HTMLElement) => [...box.children].map(p => p.textContent)
+
+  it.each([
+    ['unverified', false], ['unverified', true], ['skipped', false], ['skipped', true],
+  ])('holds the run of a test that was not checked and says so (%s, unticked: %s)', async (dryrun_status, untick) => {
+    setup()
+    const calls = updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: { dryrun_status, dryrun_message: 'runner-exec did not answer' } })
+    renderPage()
+
+    const dialog = await press('Update this test', { untick })
+
+    const box = await within(dialog).findByRole('alert')
+    expect(shown(box)).toEqual([NOT_CHECKED])
+    expect(box.firstElementChild).toHaveClass('font-semibold')
+    expect(calls).toHaveLength(1)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Looks right, run it' }))
+    await closed()
+    expect(calls.slice(1)).toEqual([['/execute-test', {
+      robot_code: 'NEW CODE', workflow_id: 'wf-1', user_query: 'search flipkart for shoes',
+    }]])
+  })
+
+  it('puts both kinds in one box, not checked last, each with its own title', async () => {
+    setup()
+    updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: { ...WARNED, ...unverified } })
+    renderPage()
+
+    const dialog = await press('Update this test')
+
+    const box = await within(dialog).findByRole('alert')
+    expect(shown(box)).toEqual(['The test checks words the page showed', LINE, NOT_CHECKED])
+    expect([...box.querySelectorAll('.font-semibold')].map(p => p.textContent))
+      .toEqual(['The test checks words the page showed', NOT_CHECKED])
+    expect(box).not.toHaveTextContent('edit the code')
+  })
+
+  it.each([['passed', false], ['passed', true], [undefined, true]])(
+    'closes as before when dryrun_status is %s (unticked: %s)', async (dryrun_status, untick) => {
+      setup()
+      const calls = updateStream({
+        testId: 't-pass', n: 3, runId: 'wf-1',
+        extra: { dryrun_status },
+      })
+      renderPage()
+
+      await press('Update this test', { untick })
+
+      await closed()
+      await waitFor(() => expect(calls).toHaveLength(untick ? 1 : 2))
+    })
+
+  it.each(['Update this test', 'Save as a new test'])('says one sentence and runs nothing when we could not finish the test (%s)', async button => {
+    const SENTENCE = 'We could not finish this test. Please try again.'
+    setup()
+    const calls: string[] = []
+    mockStreamSSE.mockImplementation(async (path, _body, onEvent) => {
+      calls.push(String(path))
+      onEvent({ status: 'running', message: '✍️ Writing the test again...' })
+      onEvent({ status: 'error', message: SENTENCE, workflow_id: 'wf-1', dryrun_status: 'failed' })
+    })
+    renderPage()
+
+    const dialog = await press(button) // "run it once saved" is ticked
+
+    expect(await within(dialog).findByText(SENTENCE)).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: 'Looks right, run it' })).not.toBeInTheDocument()
+    expect(description(dialog).value).toBe('search flipkart for shoes') // the form, ready for the next try
+    expect(calls).toEqual(['/api/tests/t-pass/versions'])
+  })
+
+  it('leaves no such line for the next update', async () => {
+    setup()
+    updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: unverified })
+    renderPage()
+
+    const first = await press('Update this test')
+    fireEvent.click(await within(first).findByRole('button', { name: 'Close, do not run' }))
+    await closed()
+
+    const calls = updateStream({ testId: 't-pass', n: 4, runId: 'wf-2' })
+    const next = await openUpdate()
+    expect(within(next).queryByRole('alert')).not.toBeInTheDocument()
+    await waitFor(() => expect(description(next).value).not.toBe(''))
+    fireEvent.click(within(next).getByRole('button', { name: 'Update this test' }))
+    await closed()
+    await waitFor(() => expect(calls).toHaveLength(2))
+  })
 })
 
 describe('TestsPage — Update from the drawer', () => {

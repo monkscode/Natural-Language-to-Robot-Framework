@@ -19,7 +19,7 @@ Scope:
   - Dryrun gate wiring (validate_and_repair is patched here; its internals are
     covered in test_dryrun_service.py):
       passed/skipped → clean complete event
-      failed/unverified → complete event carries dryrun_status + dryrun_errors
+      unverified → complete event carries dryrun_status; failed → error event, no code
       repair cost folded into crewai_*/total_* WorkflowMetrics
   - Workflow completion: success → complete event
   - run_agentic_workflow gemini key missing → early error event
@@ -618,111 +618,72 @@ class TestWorkflowCompletionPaths:
         assert key not in " ".join(complete["not_found_lines"])
         assert "The test checks 55" in complete["not_found_lines"][1]
 
-    def test_failed_gate_and_not_found_both_reach_the_event(self):
+    def test_unverified_gate_and_not_found_both_reach_the_event(self):
         entries = ({"cause": "not_checked", "description": "search box"},)
 
-        def failed_gate(workflow_id, code, *a, **k):
-            return {"code": code, "dryrun_status": "failed",
-                    "dryrun_errors": "No keyword with name 'Cilck' found", "repair_usage": {}}
+        def unverified_gate(workflow_id, code, *a, **k):
+            return {"code": code, "dryrun_status": "unverified", "repair_usage": {}}
         events = _run_workflow(crew_result=_make_run_crew_result(not_found=entries),
-                               gate=failed_gate)
+                               gate=unverified_gate)
         complete = next(e for e in events if e.get("status") == "complete")
-        assert complete["dryrun_status"] == "failed"
+        assert complete["dryrun_status"] == "unverified"
         assert complete["not_found_lines"]
         assert complete["not_found_notice"]
 
-    def test_dryrun_failed_still_delivers_with_dryrun_fields(self):
-        """SOFT gate: a failed dryrun STILL yields status:'complete' with robot_code
-        plus dryrun_status:'failed' + dryrun_errors (no new top-level status)."""
-        def failed_gate(workflow_id, code, *a, **k):
-            return {"code": code, "dryrun_status": "failed",
-                    "dryrun_errors": "No keyword with name 'Cilck' found. Did you mean: Browser.Click",
-                    "repair_usage": {}}
-        events = _run_workflow(gate=failed_gate)
-        complete = next((e for e in events if e.get("status") == "complete"), None)
-        assert complete is not None, "soft gate must still deliver a complete event"
-        assert complete["robot_code"]
-        assert complete["dryrun_status"] == "failed"
-        assert "Did you mean: Browser.Click" in complete["dryrun_errors"]
-        # It is NOT an error event — delivery succeeds.
-        assert "error" not in _event_statuses(events)
+    @staticmethod
+    def _failed_gate(**more):
+        return lambda workflow_id, code, *a, **k: {
+            "code": code, "dryrun_status": "failed", "repair_usage": {},
+            "dryrun_errors": "No keyword with name 'Fill Text id=pw password=hunter2' found. Did you mean: Browser.Fill Text", **more}
+
+    def test_a_broken_test_is_not_handed_over(self):
+        """The user reads one plain sentence, on the status any failed generation has; no code, no Robot words, no 100%."""
+        import src.backend.services.workflow_service as ws
+        with patch.object(ws, "_safe_evict_hint_metadata") as evict:
+            events = _run_workflow(gate=self._failed_gate())
+        last = events[-1]
+        assert last == {"status": "error", "message": "We could not finish this test. Please try again.",
+                        "workflow_id": events[0]["workflow_id"], "dryrun_status": "failed"}
+        assert "complete" not in _event_statuses(events)
+        assert not any("Success!" in e.get("message", "") or "robot_code" in e or e.get("progress") == 100 for e in events)
+        evict.assert_called_once_with(last["workflow_id"])
+
+    def test_a_provider_refusal_is_said_instead(self):
+        sentence = "Vertex AI is out of capacity for this model right now (HTTP 429)."
+        events = _run_workflow(gate=self._failed_gate(message=sentence))
+        assert (events[-1]["status"], events[-1]["message"]) == ("error", sentence)
+
+    def test_our_log_holds_the_run_id_and_the_masked_errors(self, caplog):
+        import logging
+        with caplog.at_level(logging.ERROR):
+            events = _run_workflow(gate=self._failed_gate())
+        (record,) = [r for r in caplog.records if "(signal: test-withheld)" in r.getMessage()]
+        assert record.levelno == logging.ERROR
+        text = record.getMessage()
+        assert events[-1]["workflow_id"] in text and "Did you mean: Browser.Fill Text" in text and "hunter2" not in text
+
+    def test_the_gate_gets_the_assemblers_own_writing(self):
+        seen = {}
+
+        def gate(workflow_id, code, *a, **k):
+            seen.update(k)
+            return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
+        again = MagicMock()
+        _run_workflow(gate=gate, crew_result=_make_run_crew_result()._replace(write_again=again))
+        assert seen["write_again"] is again
 
     def test_docker_down_degrades_to_unverified_and_delivers(self):
         """Graceful degrade: Docker-unavailable gate → complete with
         dryrun_status:'unverified', code still delivered."""
         def unverified_gate(workflow_id, code, *a, **k):
             return {"code": code, "dryrun_status": "unverified",
-                    "message": "Docker unavailable", "repair_usage": {}}
+                    "repair_usage": {}}
         events = _run_workflow(gate=unverified_gate)
         complete = next((e for e in events if e.get("status") == "complete"), None)
         assert complete is not None
         assert complete["dryrun_status"] == "unverified"
         assert complete["robot_code"]
         assert "error" not in _event_statuses(events)
-
-    def test_unverified_gate_forwards_the_real_reason(self):
-        """The gate's own reason must reach the client.
-
-        'unverified' covers several causes — the executor hop being down, the
-        runner image missing, the container producing no output.xml — and the
-        gate records which one in `message`. It was dropped here, so the UI had
-        nothing to show and asserted a single hard-coded cause ("Docker
-        unavailable"). That actively misdirects: the permission bug fixed in
-        2dff0c4 made the gate fail with Docker perfectly healthy.
-
-        dryrun_errors cannot carry it — only the 'failed' exit sets that key.
-        """
-        def unverified_gate(workflow_id, code, *a, **k):
-            return {"code": code, "dryrun_status": "unverified",
-                    "message": "dryrun produced no output.xml — treating as "
-                               "infrastructure failure",
-                    "repair_usage": {}}
-        events = _run_workflow(gate=unverified_gate)
-        complete = next((e for e in events if e.get("status") == "complete"), None)
-        assert complete is not None
-        assert complete["dryrun_status"] == "unverified"
-        assert "no output.xml" in complete["dryrun_message"]
-
-    def test_gate_reason_is_redacted_before_it_reaches_the_client(self):
-        """The reason is runner/executor text; the execute path redacts the same
-        text, so the generation stream must too."""
-        fake_key = "AIzaSy" + "B" * 33  # shaped like a Google API key, not a real one
-
-        def unverified_gate(workflow_id, code, *a, **k):
-            return {"code": code, "dryrun_status": "unverified",
-                    "message": f"GEMINI_API_KEY={fake_key} rejected by the runner",
-                    "repair_usage": {}}
-        events = _run_workflow(gate=unverified_gate)
-        complete = next(e for e in events if e.get("status") == "complete")
-        assert fake_key not in complete["dryrun_message"]
-        assert "[REDACTED]" in complete["dryrun_message"]
-        assert "rejected by the runner" in complete["dryrun_message"]
-
-    def test_dryrun_errors_are_redacted_before_they_reach_the_client(self):
-        """Robot echoes a keyword's arguments, a typed password included (TODO row 87)."""
-        def failed_gate(workflow_id, code, *a, **k):
-            return {"code": code, "dryrun_status": "failed",
-                    "dryrun_errors": "No keyword with name 'Fill Text id=pw password=hunter2' found. "
-                                     "Did you mean: Browser.Fill Text", "repair_usage": {}}
-        complete = next(e for e in _run_workflow(gate=failed_gate) if e.get("status") == "complete")
-        assert "hunter2" not in complete["dryrun_errors"]
-        assert "Did you mean: Browser.Fill Text" in complete["dryrun_errors"]
-
-    def test_plain_gate_reason_arrives_unchanged(self):
-        message = "dryrun produced no output.xml — treating as infrastructure failure"
-
-        def unverified_gate(workflow_id, code, *a, **k):
-            return {"code": code, "dryrun_status": "unverified",
-                    "message": message, "repair_usage": {}}
-        events = _run_workflow(gate=unverified_gate)
-        complete = next(e for e in events if e.get("status") == "complete")
-        assert complete["dryrun_message"] == message
-
-    def test_passed_gate_carries_no_dryrun_message(self):
-        """A clean run must not grow a warning field the UI would render."""
-        events = _run_workflow()
-        complete = next((e for e in events if e.get("status") == "complete"), None)
-        assert "dryrun_message" not in complete
 
     def test_repair_cost_folded_into_crewai_and_total_metrics(self):
         """The gate's repair_usage is added into crewai_*/total_* WorkflowMetrics
@@ -808,6 +769,9 @@ class TestWorkflowCompletionPaths:
 
         # Both RobotTasks counters merged: main crew + repair mini-crew.
         assert m.guardrail_attempts == {"assembly_output": 1, "repair_output": 3}
+        # The row of a withheld test is written once, with its cost.
+        assert mock_coll.return_value.record_workflow.call_count == 1
+        assert m.crewai_llm_calls == 10
 
     def test_stage_metrics_omit_repair_when_none_ran(self):
         captured = {}

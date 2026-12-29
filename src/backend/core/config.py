@@ -72,9 +72,9 @@ class Settings(BaseSettings):
 
     # Dryrun Validation Gate Configuration
     # Replaces the old CrewAI LLM validator agent with a deterministic
-    # `robot --dryrun` gate plus a bounded Assembler repair loop. The gate is a
-    # SOFT gate — Docker unavailable / any error degrades to dryrun_status:'unverified'
-    # and still delivers the generated code.
+    # `robot --dryrun` gate plus a bounded Assembler repair loop, then one new writing of the
+    # test. Robot itself still fails it: it is withheld. Docker unavailable / any error degrades to
+    # dryrun_status:'unverified' and still delivers the generated code.
     MAX_DRYRUN_FIXES: int = Field(
         default=2,
         description="Max Assembler repair attempts when robot --dryrun fails (0 = disabled).",

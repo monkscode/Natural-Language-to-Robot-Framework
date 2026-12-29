@@ -118,6 +118,28 @@ class TestMidStreamFailureQueuesDetachment:
         assert captured == [WF] and detached == [WF]
 
 
+    def test_a_withheld_test_is_a_failure_that_keeps_its_cost(self):
+        """Its metrics row exists, unlike any other failed generation's: a blank cost would hide a paid run."""
+        def withheld(base_url, query, token, sink=None):
+            sink.append((1.0, {"stage": "generation", "status": "error", "workflow_id": WF, "dryrun_status": "failed",
+                               "message": "We could not finish this test. Please try again."}))
+
+        with patch("bench.run_bench.fetch_metrics_data", return_value={"crewai_tokens": 9, "total_cost": 0.02}) as fetch:
+            row, captured, detached, pending = self._run(withheld)
+        assert (row["generation_status"], row["test_status"], row["dryrun_status"]) == ("error", "", "failed")
+        assert fetch.call_count == 1 and row["llm_cost_usd"] == 0.02
+        assert captured == [WF] and detached == [WF] and pending == []
+
+    def test_any_other_failed_generation_is_not_waited_for(self):
+        def failed(base_url, query, token, sink=None):
+            sink.append((1.0, {"stage": "generation", "status": "error", "workflow_id": WF, "message": "boom"}))
+
+        with patch("bench.run_bench.fetch_metrics_data") as fetch:
+            row, *_ = self._run(failed)
+        assert row["generation_status"] == "error"
+        fetch.assert_not_called()
+
+
 class TestDrainingTheQueue:
     """What the sweep does with the queue once every run is over."""
 

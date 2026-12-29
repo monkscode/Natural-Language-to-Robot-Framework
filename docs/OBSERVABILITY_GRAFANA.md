@@ -229,7 +229,8 @@ GROUP BY 1
 ORDER BY runs DESC;
 ```
 
-Four values are possible: `passed`, `failed`, `skipped` (gate disabled or empty code) and
+Four values are possible: `passed` (also a test Robot passes and only our own rule on its error
+list refuses; log signal `own-rule-overruled`), `failed`, `skipped` (gate disabled or empty code) and
 `unverified` (Docker or the executor was unavailable — the code was still delivered).
 `unverified` is an infrastructure signal, not a quality one; keep it out of pass-rate
 numerators and denominators alike.
@@ -302,8 +303,9 @@ real rate.
 ## Failures, and what the user asked for
 
 Failed generations write **no** `workflow_metrics` row — the metrics block runs after the
-dryrun gate, which a failed run never reaches. They are recorded in `test_runs` instead, at
-`status = 'error'`. That status is not generation-only, though: an execution can also end
+dryrun gate, which a failed run never reaches. One kind does reach it and has a row: a test that
+stayed broken and was withheld (`dryrun_status = 'failed'`; log signal `test-withheld`). All are
+recorded in `test_runs`, at `status = 'error'`. That status is not generation-only, though: an execution can also end
 at `'error'` (the test file failed to save, or the runner/container itself errored), and
 `error_message` now carries that text too. The two are told apart by `robot_code` — a
 generation failure's row never gets one (nothing was ever generated to store), while an

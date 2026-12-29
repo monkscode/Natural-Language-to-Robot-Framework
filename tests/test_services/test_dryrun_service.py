@@ -386,10 +386,9 @@ class TestValidateAndRepair:
         assert out["code"] == "code"  # unchanged — repair never produced new code
         assert "message" not in out  # an unrecognised crash gets no provider sentence
 
-    def test_rate_limited_repair_still_delivers_and_says_rate_limited(self):
-        # A 429 in the repair call is the provider's, not the test's: the code
-        # still ships as failed, and the gate's message carries the same
-        # sentence a 429 elsewhere in the run would get.
+    def test_rate_limited_repair_says_rate_limited(self):
+        # A 429 in the repair call is the provider's, not the test's: the gate's
+        # message carries the same sentence a 429 elsewhere in the run would get.
         import litellm
         from src.backend.core.provider_errors import friendly_setup_error
         err = litellm.RateLimitError(message='VertexAIException - {"error": {"code": 429}}',
@@ -407,7 +406,7 @@ class TestValidateAndRepair:
         assert expected and "429" in expected  # the rule matched: a real sentence, not None
         assert out["message"] == expected
 
-    def test_a_repair_whose_answer_was_cut_still_delivers_and_says_so(self):
+    def test_a_repair_whose_answer_was_cut_is_no_refusal_of_the_provider(self):
         from src.backend.crew_ai.provider_retry import cut_answer_error
         with patch.object(ds, "settings", self._settings(max_fixes=2)), \
              patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
@@ -417,7 +416,7 @@ class TestValidateAndRepair:
             out = ds.validate_and_repair("rid", "code", "vertex", "m", None)
         assert repair.call_count == 1
         assert (out["dryrun_status"], out["code"], out["dryrun_errors"]) == ("failed", "code", "bad kw")
-        assert out["message"].startswith("The AI model stopped in the middle of its answer")
+        assert "message" not in out
 
     def test_dryrun_infra_error_midloop_degrades_to_unverified(self):
         with patch.object(ds, "settings", self._settings()), \
@@ -459,6 +458,201 @@ class TestValidateAndRepair:
             msgs.append(q.get_nowait())
         # at least the "Verifying generated test..." push (progress 88)
         assert any(m.get("progress") == 88 for m in msgs)
+
+
+class TestWrittenOnceMore:
+    """A test no repair could mend is written once more by the assembler, and by nothing else; no repair after it."""
+
+    _FAIL = {"passed": False, "errors": "bad kw", "exit_code": 1}
+    _PASS = {"passed": True, "errors": "", "exit_code": 0}
+    # _CW_HEAD lacks this step; with _LINE it has it.
+    _PLAN = ({"keyword": "Fill Text", "step_description": "Type the name", "value": "Ann", "locator": "id=name", "found": True},)
+    _LINE = "    Fill Text    id=name    Ann\n"
+
+    def _gate(self, dryruns, repair=None, again="new test", max_fixes=2, queue=None, code="v0", **kwargs):
+        """Repair n gives `v<n>` unless `repair` says otherwise; `again` is what the new writing gives, or raises."""
+        n = iter(range(1, 99))
+        written = MagicMock(side_effect=[again])
+        settings = MagicMock(DRYRUN_ENABLED=True, MAX_DRYRUN_FIXES=max_fixes, DRYRUN_TIMEOUT=120)
+        with patch.object(ds, "settings", settings), \
+             patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc, \
+             patch.object(ds, "repair_robot_code",
+                          side_effect=repair or (lambda *a, **k: (f"v{next(n)}", {"llm_calls": 1, "cost": 0.001}, {}))) as repaired, \
+             patch.object(ds, "extract_and_normalize_robot_code", side_effect=lambda output, *_fields: output):
+            mock_rc.ensure_image.return_value = {"status": "ready"}
+            mock_rc.dryrun.side_effect = dryruns
+            out = ds.validate_and_repair("rid", code, "vertex", "m", queue, write_again=written, **kwargs)
+        assert mock_rc.dryrun.call_count == out["dryrun_attempts"]
+        self.checked = [call.args[1] for call in mock_rc.dryrun.call_args_list]
+        return out, written, repaired
+
+    def test_both_repairs_failed_and_the_new_writing_passes(self):
+        out, written, repaired = self._gate([self._FAIL] * 3 + [self._PASS])
+        assert (out["dryrun_status"], out["code"]) == ("passed", "new test")
+        assert self.checked == ["v0", "v1", "v2", "new test"]
+        assert (written.call_count, repaired.call_count, out["dryrun_repairs"]) == (1, 2, 2)
+        assert "dryrun_errors" not in out
+
+    def test_no_repair_after_the_new_writing(self):
+        out, written, repaired = self._gate([self._FAIL] * 3 + [{**self._FAIL, "errors": "another kw"}])
+        assert (out["dryrun_status"], out["dryrun_errors"]) == ("failed", "another kw")
+        assert (written.call_count, repaired.call_count) == (1, 2)
+        assert "message" not in out
+
+    @pytest.mark.parametrize("repair", [
+        lambda *a, **k: ("v0", {}, {}), lambda *a, **k: ("  \n", {}, {}), RuntimeError("our bug")],
+        ids=["changed nothing", "came back empty", "crashed"])
+    def test_a_repair_that_stops_the_loop_leads_to_the_new_writing(self, repair):
+        out, written, repaired = self._gate([self._FAIL, self._PASS], repair=repair)
+        assert (out["dryrun_status"], out["code"]) == ("passed", "new test")
+        assert (written.call_count, repaired.call_count) == (1, 1)
+
+    def test_a_cut_repair_leads_to_the_new_writing(self):
+        from src.backend.crew_ai.provider_retry import cut_answer_error
+        out, written, _ = self._gate([self._FAIL, self._PASS], repair=cut_answer_error("m"))
+        assert (out["dryrun_status"], written.call_count) == ("passed", 1)
+
+    @staticmethod
+    def _refusals():
+        import litellm
+        return [litellm.RateLimitError(message='VertexAIException - {"error": {"code": 429}}', llm_provider="vertex_ai", model="m"),
+                litellm.ServiceUnavailableError(message="503", llm_provider="vertex_ai", model="m"),
+                litellm.Timeout(message="timed out", llm_provider="vertex_ai", model="m"),
+                RuntimeError("This API method requires billing to be enabled")]
+
+    @pytest.mark.parametrize("which", range(4), ids=["429", "503", "timeout", "billing"])
+    def test_a_refusal_is_said_and_asks_the_provider_nothing_more(self, which):
+        from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
+        refusal = self._refusals()[which]
+        sentence = friendly_setup_error(refusal, "vertex") or friendly_provider_error(refusal)
+        assert sentence
+        out, written, _ = self._gate([self._FAIL], repair=refusal)
+        assert (out["dryrun_status"], out["message"], written.call_count) == ("failed", sentence, 0)
+        out, written, _ = self._gate([self._FAIL] * 3, again=refusal)
+        assert (out["dryrun_status"], out["message"], written.call_count) == ("failed", sentence, 1)
+
+    @pytest.mark.parametrize("again", ["", " \n", RuntimeError("our bug"), ValueError("Assembler output contained no code")])
+    def test_a_new_writing_without_a_test_is_no_test(self, again):
+        """An empty file never reaches the runner: it writes no output.xml, which would read as `unverified`."""
+        out, written, _ = self._gate([self._FAIL] * 3, again=again)
+        assert (out["dryrun_status"], out["dryrun_errors"], written.call_count) == ("failed", "bad kw", 1)
+        assert "message" not in out
+
+    def test_a_cut_new_writing_gets_no_provider_sentence(self):
+        from src.backend.crew_ai.provider_retry import cut_answer_error
+        out, _, _ = self._gate([self._FAIL] * 3, again=cut_answer_error("m"))
+        assert out["dryrun_status"] == "failed" and "message" not in out
+
+    def test_a_new_writing_the_runner_cannot_check_is_handed_over_unverified(self):
+        out, _, _ = self._gate([self._FAIL] * 3 + [RuntimeError("no output.xml")])
+        assert (out["dryrun_status"], out["code"]) == ("unverified", "new test")
+
+    @pytest.mark.parametrize("dryruns, status", [([_PASS], "passed"), ([_FAIL, _PASS], "passed"),
+                                                 ([RuntimeError("no output.xml")], "unverified"),
+                                                 ([_FAIL, RuntimeError("no output.xml")], "unverified")])
+    def test_no_new_writing_when_a_test_can_be_handed_over(self, dryruns, status):
+        out, written, _ = self._gate(dryruns)
+        assert out["dryrun_status"] == status
+        written.assert_not_called()
+
+    def test_no_new_writing_when_an_earlier_test_passed(self):
+        repair = [(_CW_HEAD + self._LINE + f"    Log    {n}\n", {}, {}) for n in range(2)]
+        out, written, _ = self._gate([self._PASS, self._FAIL, self._FAIL], repair, code=_CW_HEAD, plan_steps=self._PLAN)
+        assert (out["dryrun_status"], out["code"], out["dryrun_attempts"]) == ("passed", _CW_HEAD, 3)
+        written.assert_not_called()
+
+    def test_without_repairs_it_is_still_written_once_more(self):
+        out, written, repaired = self._gate([self._FAIL, self._PASS], max_fixes=0)
+        assert (out["dryrun_status"], written.call_count, repaired.call_count) == ("passed", 1, 0)
+
+    def test_the_new_writing_goes_through_the_chain_the_waits_and_the_option_check(self):
+        inserted = _cw_inserted(_CW_BASE)
+        assert inserted != _CW_BASE
+        with patch.object(ds, "warn_missing_option_locators") as warned:
+            out, _, _ = self._gate([self._FAIL, self._PASS], again=_CW_BASE, max_fixes=0, change_waits=_CW_WAITS,
+                                   option_cells=("css=li",))
+        assert out["code"] == inserted == self.checked[-1]
+        warned.assert_called_once_with(inserted, ("css=li",))
+
+    def test_the_bar_holds_and_the_bench_counts_no_repair(self):
+        from queue import Queue
+        queue = Queue()
+        self._gate([self._FAIL] * 4, queue=queue)
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        bar = [e["progress"] for e in events if "progress" in e]
+        assert bar == sorted(bar) and bar[-1] == 92
+        new = [e["message"] for e in events].index("✍️ Writing the test again...")
+        assert all("progress" not in e for e in events[new:])
+        assert sum("🔧 Fixing test code..." in e["message"] for e in events) == 2
+
+    def test_the_log_names_the_run_and_masks_the_errors(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            self._gate([{**self._FAIL, "errors": "No keyword 'Fill Text id=pw password=hunter2' found"}, self._PASS], max_fixes=0)
+        (line,) = [m for m in caplog.messages if "(signal: test-written-again)" in m]
+        assert "run_id=rid" in line and "No keyword" in line and "hunter2" not in line
+
+    # Robot itself passes (exit 0), only our own rule on <errors> objects.
+    _OURS = {"passed": False, "errors": "Setting variable 'html > body' failed", "exit_code": 0}
+
+    def test_our_own_objection_is_repaired_and_written_again_then_the_test_is_handed_over(self):
+        out, written, repaired = self._gate([self._OURS] * 4)
+        assert (out["dryrun_status"], out["code"]) == ("passed", "new test")
+        assert (written.call_count, repaired.call_count) == (1, 2)
+        assert repaired.call_args_list[0].args[2] == self._OURS["errors"]
+        assert "message" not in out and "dryrun_errors" not in out
+
+    @pytest.mark.parametrize("dryruns, delivered", [
+        ([_OURS, _FAIL, _FAIL, _FAIL], "v0"), ([_FAIL, _OURS, _FAIL, _FAIL], "v1"), ([_FAIL, _FAIL, _FAIL, _OURS], "new test"),
+        ([_OURS, _PASS], "v1"), ([_OURS, _OURS, _OURS, _PASS], "new test")])
+    def test_the_best_test_is_handed_over_never_one_robot_fails(self, dryruns, delivered):
+        out, _, _ = self._gate(dryruns)
+        assert (out["dryrun_status"], out["code"]) == ("passed", delivered)
+
+    def test_of_two_tests_we_object_to_the_one_that_lacks_less_of_the_plan_is_handed_over(self):
+        whole = _CW_HEAD + self._LINE
+        assert not ds.plan_misses(whole, self._PLAN) and ds.plan_misses(_CW_HEAD, self._PLAN)
+        for first, again in ((whole, _CW_HEAD), (_CW_HEAD, whole)):
+            out, _, _ = self._gate([self._OURS] * 2, code=first, again=again, max_fixes=0, plan_steps=self._PLAN)
+            assert (out["dryrun_status"], out["code"]) == ("passed", whole)
+
+    def test_a_test_without_an_objection_goes_before_one_with(self):
+        repair = [(_CW_HEAD + self._LINE + f"    Log    {n}\n", {}, {}) for n in range(2)]
+        out, written, _ = self._gate([self._PASS, self._OURS, self._OURS], repair, code=_CW_HEAD, plan_steps=self._PLAN)
+        assert (out["dryrun_status"], out["code"], out["dryrun_attempts"]) == ("passed", _CW_HEAD, 3)
+        written.assert_not_called()
+
+    def test_a_refusal_or_a_dead_runner_does_not_cost_the_user_the_test_robot_passed(self):
+        refusal, dead = self._refusals()[0], RuntimeError("no output.xml")
+        for dryruns, kwargs, delivered, asked in (
+                ([self._OURS], {"repair": refusal}, "v0", 0), ([self._OURS] * 3, {"again": refusal}, "v2", 1),
+                ([self._OURS] * 3, {"again": ""}, "v2", 1), ([self._OURS, dead], {}, "v0", 0), ([self._OURS] * 3 + [dead], {}, "v2", 1)):
+            out, written, _ = self._gate(dryruns, **kwargs)
+            assert (out["dryrun_status"], out["code"], written.call_count) == ("passed", delivered, asked)
+            assert "message" not in out
+
+    def test_without_robots_own_word_the_test_is_withheld(self):
+        silent = {"passed": False, "errors": "bad kw"}  # an answer without an exit code
+        assert self._gate([silent] * 4)[0]["dryrun_status"] == "failed"
+
+    def test_the_log_names_the_run_we_were_overruled_in_and_masks_the_errors(self, caplog):
+        errors = "Error in file: 'Fill Text id=pw password=hunter2'"
+        with caplog.at_level(logging.WARNING):
+            self._gate([{**self._OURS, "errors": errors}] * 2, max_fixes=0)
+            self._gate([self._FAIL] * 2, max_fixes=0)
+        (line,) = [m for m in caplog.messages if "(signal: own-rule-overruled)" in m]
+        assert "run_id=rid" in line and "Error in file" in line and "hunter2" not in line
+
+    @pytest.mark.parametrize("dryruns", [[RuntimeError("no output.xml")], [_FAIL] * 3 + [RuntimeError("no output.xml")], None])
+    def test_why_a_test_was_not_checked_is_said_in_our_log_only(self, caplog, dryruns):
+        with caplog.at_level(logging.WARNING):
+            if dryruns:
+                out, _, _ = self._gate(dryruns)
+            else:
+                with patch("src.backend.services.dryrun_service.runner_exec_client") as mock_rc:
+                    mock_rc.ensure_image.side_effect = ds.RunnerExecUnavailable("no output.xml")
+                    out = ds.validate_and_repair("rid", "v0", "gemini", "m", None)
+        assert out["dryrun_status"] == "unverified" and "message" not in out
+        assert [m for m in caplog.messages if "run_id=rid" in m and "delivering unverified" in m and "no output.xml" in m]
 
 
 class TestGateCounters:

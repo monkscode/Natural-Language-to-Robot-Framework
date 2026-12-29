@@ -18,7 +18,7 @@ Provider misses. A run that ended because the model provider did not answer is
 not a framework failure. It is classified ONLY from the generation error the run
 recorded in `bench/runs/<id>/test_runs.json` (`error_message`) — never from W5's
 counters, because a failed generation writes NO workflow_metrics row
-(9c983e90-4b50-48a0-b255-fefdde5f584f has an empty list). Only a TEMPORARY
+(9c983e90-4b50-48a0-b255-fefdde5f584f has an empty list; a test the dryrun gate withheld has one). Only a TEMPORARY
 provider failure is a miss (owner, 2026-09-28): 429, 5xx / ServiceUnavailable, a
 timeout or a connection error. A miss is a row whose generation_status is "error"
 and whose message starts with one of PROVIDER_MISS_PREFIXES (the W5 / W5.1

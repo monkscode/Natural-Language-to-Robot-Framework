@@ -145,12 +145,12 @@ class TestRunCrewReturnShape:
     assertion below still holds.
     """
 
-    def test_returns_seventeen_member_tuple(self):
-        """Success path: a 17-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps
-        the 13th, page_counts the 14th, page_error the 15th, idle_enters the 16th, dialogs the 17th)."""
+    def test_returns_eighteen_member_tuple(self):
+        """Success path: an 18-member tuple (not_found the 10th, secret_fields the 11th, option_cells the 12th, plan_steps
+        the 13th, page_counts the 14th, page_error the 15th, idle_enters the 16th, dialogs the 17th, write_again the 18th)."""
         result, _ = _run_crew_with_mocks()
         assert isinstance(result, tuple)
-        assert len(result) == 17
+        assert len(result) == 18
         assert result.secret_fields is result[10]
         assert result.option_cells is result[11]
         assert result.plan_steps is result[12]
@@ -159,6 +159,7 @@ class TestRunCrewReturnShape:
         assert result.page_error is result[14] is None
         assert result.idle_enters is result[15] and result.idle_enters == ()
         assert result.dialogs is result[16] and result.dialogs == ()
+        assert result.write_again is result[17]
 
     def test_named_access_matches_positional(self):
         """It is a NamedTuple: names and indices address the same members."""
@@ -220,6 +221,20 @@ class TestRunCrewReturnShape:
         _, mocks = _run_crew_with_mocks()
         assert mocks["crew_cls"].call_count == 2
         assert mocks["crew_cls"].return_value.kickoff.call_count == 2
+
+    def test_writing_again_is_the_assemblers_call_and_nothing_else(self):
+        """The same steps to a new assembler task: no planner call, no browser call, no second set of agents."""
+        result, mocks = _run_crew_with_mocks()
+        tasks = mocks["tasks"]
+        with patch("src.backend.crew_ai.crew.Crew", mocks["crew_cls"]):
+            output = result.write_again()
+        assert output is mocks["crew_cls"].return_value.tasks[-1].output
+        first, second = tasks.assemble_code_task.call_args_list
+        assert first == second
+        assert mocks["crew_cls"].call_args.kwargs["tasks"] == [mocks["assemble_task"]]
+        assert mocks["crew_cls"].call_count == 3
+        assert (tasks.plan_steps_task.call_count, mocks["identify"].call_count, mocks["agents_cls"].call_count) == (1, 1, 1)
+        assert result.guardrail_attempts is tasks.guardrail_attempts  # read after the gate, so it holds the new writing's too
 
     def test_planner_crew_has_single_planner_task(self):
         _, mocks = _run_crew_with_mocks()

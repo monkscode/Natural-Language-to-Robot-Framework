@@ -302,38 +302,40 @@ describe('GeneratePage — a completed generation', () => {
     expect(row).not.toHaveClass('last:border-0')
   })
 
-  it('flags a delivered-but-unverified dryrun without inventing a cause', async () => {
+  it.each(['unverified', 'skipped'])('says in plain words that a test was not checked (%s)', async dryrun_status => {
     mockStreamSSE.mockImplementation(async (_path, _body, onEvent) => {
-      onEvent({
-        status: 'complete', robot_code: CODE, workflow_id: 'wf-1',
-        dryrun_status: 'unverified', dryrun_message: 'Docker health check timed out',
-      })
+      onEvent({ status: 'complete', robot_code: CODE, workflow_id: 'wf-1', dryrun_status, dryrun_message: 'runner-exec did not answer' })
     })
     renderPage()
     typeQuery()
 
     fireEvent.click(screen.getByRole('button', { name: /Generate Test/ }))
 
-    expect(await screen.findByText('Delivered — this test was NOT verified, because the dryrun could not run')).toBeInTheDocument()
-    expect(screen.getByText('Docker health check timed out')).toBeInTheDocument()
+    const line = await screen.findByText('This test was not checked. Run it to see whether it works.')
+    // Error-kind log lines get their own left-border color too.
+    expect(line.parentElement).toHaveClass('border-l-destructive')
+    expect(screen.queryByText(/runner-exec/)).toBeNull()
+    expect(screen.queryByText(/Generated test\.robot/)).toBeNull()
+    // Handed over all the same.
+    expect(screen.getByRole('button', { name: /^Run Test/ })).toBeInTheDocument()
   })
 
-  it('flags a failed dryrun with the backend’s own message', async () => {
+  it('shows a test we could not finish as any failed generation: one sentence, no code, no Run button', async () => {
+    const SENTENCE = 'We could not finish this test. Please try again.'
     mockStreamSSE.mockImplementation(async (_path, _body, onEvent) => {
-      onEvent({
-        status: 'complete', robot_code: CODE, workflow_id: 'wf-1',
-        dryrun_status: 'failed', dryrun_message: 'Keyword not found: Click Buttonn',
-      })
+      onEvent({ status: 'running', progress: 92, message: '🔧 Fixing test code...' })
+      onEvent({ status: 'running', message: '✍️ Writing the test again...' })
+      onEvent({ status: 'error', message: SENTENCE, workflow_id: 'wf-1', dryrun_status: 'failed' })
     })
     renderPage()
     typeQuery()
 
     fireEvent.click(screen.getByRole('button', { name: /Generate Test/ }))
 
-    expect(await screen.findByText('Delivered — dryrun found issues you may want to review')).toBeInTheDocument()
-    expect(screen.getByText('Keyword not found: Click Buttonn')).toBeInTheDocument()
-    // Error-kind log lines get their own left-border color too.
-    expect(screen.getByText('Keyword not found: Click Buttonn').parentElement).toHaveClass('border-l-destructive')
+    // The banner and the generation log.
+    await waitFor(() => expect(screen.getAllByText(SENTENCE)).toHaveLength(2))
+    expect(screen.queryByRole('button', { name: /^Run Test/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /Generate Test/ })).not.toBeDisabled()
   })
 
   describe('with elements not found', () => {
@@ -368,16 +370,16 @@ describe('GeneratePage — a completed generation', () => {
       expect(screen.queryByText(/Generated test\.robot/)).toBeNull()
     })
 
-    it('failed dryrun, then the not-found lines', async () => {
+    it('not checked, then the not-found lines', async () => {
       streamComplete({
-        dryrun_status: 'failed', dryrun_message: 'Keyword not found: Click Buttonn',
+        dryrun_status: 'unverified',
         not_found_lines: NOT_FOUND_LINES, not_found_notice: NOTICE,
       })
       renderPage()
       typeQuery()
       fireEvent.click(screen.getByRole('button', { name: /Generate Test/ }))
 
-      const error = await screen.findByText('Keyword not found: Click Buttonn')
+      const error = await screen.findByText('This test was not checked. Run it to see whether it works.')
       const firstAmber = screen.getByText(NOT_FOUND_LINES[0])
       expect(error.compareDocumentPosition(firstAmber) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     })
