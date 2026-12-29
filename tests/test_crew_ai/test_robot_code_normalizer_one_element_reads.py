@@ -233,6 +233,26 @@ def test_a_second_loop_over_another_list_needs_its_own_check():
     assert plan_misses(_test(*_LOOP, *second, "    Should Be True    ${also}"), plan) == []
 
 
+def test_the_words_of_the_loops_locator_are_not_checked_text():
+    """`css=.tools` holds the word Tools: a loop that looks for another text there does not check "Tools"."""
+    plan = [{**_PLAN[0], "locator": "css=.tools", "value": value, "step_description": f"Check that {value} is in the results"}
+            for value in ("Combination Pliers", "Tools")]
+    for loop, missing in ((_LOOP, "Tools"), ([line.replace("Combination Pliers", "Tools") for line in _LOOP], "Combination Pliers")):
+        (miss,) = plan_misses(_test(*[line.replace("${names}", "css=.tools") for line in loop]), plan)
+        assert miss.kind == "missing check" and missing in miss.text
+
+
+@pytest.mark.parametrize("above", [_FLAG, _FOUND[0]])
+def test_a_line_of_one_cell_between_makes_it_another_loop(above):
+    """The line is no part of the cell before it, and the other findings of the file stay."""
+    shorter = [line.replace("    ignore_case=True", "") for line in _LOOP if line != _SKIP]
+    at = shorter.index(above)
+    loop = [*shorter[:at], "    No Operation", *shorter[at:]]
+    code = _test(*loop, "    Log    ${unset}")
+    assert {miss.kind for miss in plan_misses(code, _PLAN)} == {"name without a value", "missing check"}
+    assert drop_one_element_reads(_test(_LINE, *loop)) == _test(_LINE, *loop)
+
+
 _TRUE, _FALSE = "        ${found}=    Set Variable    ${True}", "        ${found}=    Set Variable    ${False}"
 
 

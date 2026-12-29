@@ -323,10 +323,12 @@ def _checks_of(locators: set[str], checks: list[_Statement], statements: list[_S
 
 
 def _row_loops(robot_code: str) -> list[_Statement]:
-    """For each loop that looks for one text in all rows and is asserted below (any_row_loops), its flag as a line filled by
-    the comparison: `${found}` is True because of the `Should Contain`, not of the `Set Variable    ${True}`. No other
-    flag is followed through an IF: which condition decides it takes a run to know."""
-    return [_Statement((), "should contain", args, targets=(flag,)) for flag, args in any_row_loops(robot_code)]
+    """For each loop that looks for one text in all rows and is asserted below (any_row_loops), its flag as filled by the
+    comparison and by the read of the rows: `${found}` is True because of the `Should Contain`, not of the
+    `Set Variable    ${True}`. Two lines, because the words of the locator are no checked text. No other flag is followed
+    through an IF: which condition decides it takes a run to know."""
+    return [_Statement((), keyword, (arg,), targets=(flag,)) for flag, locator, text in any_row_loops(robot_code)
+            for keyword, arg in (("should contain", text), ("get elements", locator))]
 
 
 def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:

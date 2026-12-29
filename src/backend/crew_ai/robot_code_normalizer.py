@@ -2461,17 +2461,17 @@ def rewrite_empty_loop_checks(robot_code: str) -> str:
 
 # The loop of a check "X is in the results", its cells joined by a tab: a flag, set when one row holds X, asserted below.
 _ANY_ROW_LOOP_RE = re.compile("\n".join((
-    r"[$@]\{(?P<rows>\w+)\} ?=?\tGet Elements\t[^\t]+",
+    r"[$@]\{(?P<rows>\w+)\} ?=?\tGet Elements\t[^\t\n]+",
     r"\$\{(?P<found>\w+)\} ?=?\tSet Variable\t(?:\$\{False\}|False)",
     r"FOR\t\$\{(?P<row>\w+)\}\tIN\t@\{(?P=rows)\}",
     r"\$\{(?P<text>\w+)\} ?=?\tGet Text\t\$\{(?P=row)\}",
     r"(?:Continue For Loop If\tlen\(\$(?P=text)\.strip\(\)\) == 0\n)?"
-    r"\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\tShould Contain\t\$\{(?P=text)\}\t[^\t]+(?:\tignore_case=True)?",
+    r"\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\tShould Contain\t\$\{(?P=text)\}\t[^\t\n]+(?:\tignore_case=True)?",
     r"IF\t\$\{(?P=status)\}",
     r"\$\{(?P=found)\} ?=?\tSet Variable\t(?:\$\{True\}|True)",
     r"(?:BREAK\n)?END",
     "END",
-    r"Should Be True\t(?:\$\{(?P=found)\}|\$(?P=found))(?:\tmsg=[^\t]+)?")))
+    r"Should Be True\t(?:\$\{(?P=found)\}|\$(?P=found))(?:\tmsg=[^\t\n]+)?")))
 _ANY_ROW_LOOP_STEPS = range(10, 13)  # without and with the blank-row skip and the BREAK
 _ONE_ELEMENT_GUARD = ("Get Text", "Get Elements", "Set Variable", "Should Contain", "Should Be True")
 _QUOTED_IN_VALUE_RE = re.compile(r"""(["'])([^"'$\\]+)\1 in value""")
@@ -2503,11 +2503,11 @@ def _any_row_check(suite: _Suite, test: _Test, i: int) -> int | None:
     return None
 
 
-def any_row_loops(robot_code: str) -> list[tuple[str, tuple[str, ...]]]:
-    """(flag, the loop's own locator and the text it looks for) of each loop _any_row_check accepts: two loops share the names
+def any_row_loops(robot_code: str) -> list[tuple[str, str, str]]:
+    """(flag, the loop's own locator, the text it looks for) of each loop _any_row_check accepts: two loops share the names
     `${element}` and `${text}`, not their locators. [] for a file the reader refuses."""
     suite = _parse_suite(robot_code)
-    return [(f"${{{test.steps[i + 1].assigns[0]}}}", (test.steps[i].args[0], *test.steps[at].args[2:])) for test in (suite.tests if suite else ())
+    return [(f"${{{test.steps[i + 1].assigns[0]}}}", test.steps[i].args[0], test.steps[at].args[2]) for test in (suite.tests if suite else ())
             for i in range(len(test.steps)) if (at := _any_row_check(suite, test, i)) is not None]
 
 
