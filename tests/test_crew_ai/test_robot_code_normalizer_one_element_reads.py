@@ -222,29 +222,30 @@ def test_two_loops_with_one_flag_need_a_check_each():
     assert plan_misses(_test(*_LOOP, *second, _CHECK), plan) == []
 
 
-@pytest.mark.parametrize("start, inside, missing", [
-    ("${True}", "${True}", ["missing check"]), ("True", "${True}", ["missing check"]), ("${False}", "${True}", [])])
-def test_an_if_that_sets_the_flag_to_what_it_was_checks_nothing(start, inside, missing):
-    body = ["    ${t}=    Get Text    ${names}", f"    ${{ok}}=    Set Variable    {start}", "    IF    'Combination Pliers' in $t",
-            f"        ${{ok}}=    Set Variable    {inside}", "    END", "    Should Be True    ${ok}"]
-    assert [miss.kind for miss in plan_misses(_test(*body), _PLAN)] == missing
+def test_a_second_loop_over_another_list_needs_its_own_check():
+    """Both loops call their row `${element}` and its text `${text}`."""
+    second = [line.replace("${names}", "css=.tag").replace("${found}", "${also}").replace("Combination Pliers", "Tools") for line in _LOOP[:-1]]
+    plan = [*_PLAN, {**_PLAN[0], "value": "Tools", "step_description": "Check that Tools is in the tags", "element_description": "tags",
+                     "locator": "css=.tag"}]
+    misses = plan_misses(_test(*_LOOP, *second), plan)
+    assert [miss.kind for miss in misses] == ["missing check"]
+    assert "Tools" in misses[0].text
+    assert plan_misses(_test(*_LOOP, *second, "    Should Be True    ${also}"), plan) == []
 
 
-def test_the_second_of_two_ifs_that_set_one_flag_is_a_check_too():
-    body = ["    ${t}=    Get Text    ${names}", _FLAG, "    IF    'Long Nose' in $t", "        ${found}=    Set Variable    ${True}", "    END",
-            "    IF    'Combination Pliers' in $t", "        ${found}=    Set Variable    ${True}", "    END", _CHECK]
-    assert plan_misses(_test(*body), _PLAN) == []
+_TRUE, _FALSE = "        ${found}=    Set Variable    ${True}", "        ${found}=    Set Variable    ${False}"
 
 
-@pytest.mark.parametrize("above, condition, yes, no", [
-    ([], "'Combination Pliers' in $t", "${True}", "${False}"),
-    ([_FLAG], "'Combination Pliers' in $t", "${True}", "${False}"),
-    ([], "'Combination Pliers' not in $t", "${False}", "${True}"),
+@pytest.mark.parametrize("lines", [
+    [_FLAG, "    IF    'Combination Pliers' in $t", _TRUE, "    END"],
+    ["    IF    'Combination Pliers' in $t", _TRUE, "    ELSE", _FALSE, "    END"],
+    ["    ${found}=    Set Variable    ${True}", "    IF    'Combination Pliers' in $t", _TRUE, "    END"],     # checks nothing
+    [_FLAG, "    IF    'Combination Pliers' in $t", _TRUE, "    END", "    IF    'Bolt Cutters' in $t", _TRUE, "    END"],  # one is enough
 ])
-def test_an_if_with_an_else_is_the_check(above, condition, yes, no):
-    body = ["    ${t}=    Get Text    ${names}", *above, f"    IF    {condition}", f"        ${{found}}=    Set Variable    {yes}",
-            "    ELSE", f"        ${{found}}=    Set Variable    {no}", "    END", _CHECK]
-    assert plan_misses(_test(*body), _PLAN) == []
+def test_no_other_flag_is_followed_through_an_if(lines):
+    """Some of them are right checks: which, takes a run to know. The writer is asked for the check in plain words."""
+    body = ["    ${t}=    Get Text    ${names}", *lines, _CHECK]
+    assert [miss.kind for miss in plan_misses(_test(*body), _PLAN)] == ["missing check"]
 
 
 def test_an_if_beside_the_flag_is_no_check_of_its_words():

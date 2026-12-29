@@ -2503,6 +2503,14 @@ def _any_row_check(suite: _Suite, test: _Test, i: int) -> int | None:
     return None
 
 
+def any_row_loops(robot_code: str) -> list[tuple[str, tuple[str, ...]]]:
+    """(flag, the loop's own locator and the text it looks for) of each loop _any_row_check accepts: two loops share the names
+    `${element}` and `${text}`, not their locators. [] for a file the reader refuses."""
+    suite = _parse_suite(robot_code)
+    return [(f"${{{test.steps[i + 1].assigns[0]}}}", (test.steps[i].args[0], *test.steps[at].args[2:])) for test in (suite.tests if suite else ())
+            for i in range(len(test.steps)) if (at := _any_row_check(suite, test, i)) is not None]
+
+
 def _holds_every_row(wide: str, rows: str) -> bool:
     """True when each element of the locator `rows` is one of `wide`: the same locator, or `wide` is one plain CSS part that
     the last part of `rows` repeats (`.card`, `div > a.card`)."""
