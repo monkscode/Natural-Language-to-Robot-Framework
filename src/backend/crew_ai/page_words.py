@@ -109,4 +109,5 @@ def steady_words(text: str, typed: Iterable[str], said: str, request: str = "") 
 def message_line(description: str, words: str) -> str:
     """What the user reads about one message whose words the test took from the page."""
     return (f"Your request asks to check “{description}” but does not say its words. The page showed “{words}”, and the test "
-            "checks these words: please check that they are right.")
+            "checks these words: please check that they are right. If they are not right, write the right words in your request "
+            "and generate again.")

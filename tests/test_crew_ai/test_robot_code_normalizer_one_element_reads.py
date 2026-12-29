@@ -1,0 +1,195 @@
+"""Tests for drop_one_element_reads (robot_code_normalizer), the wait its loop gets from add_value_waits, and the plan check of it.
+
+"Search for pliers and check that Combination Pliers is in the results": the test looped over the results and looked for
+the text, which is right, and above the loop stood `Get Text    ${products}    contains    Combination Pliers`. That
+keyword reads one element: on 4 results the test ended there with a strict mode violation (28 Dec 2026, 4 runs).
+Every case is written in the shape of those runs.
+"""
+
+import logging
+
+import pytest
+
+from src.backend.core.pass_quality import check_pass_quality
+from src.backend.crew_ai.plan_check import plan_misses
+from src.backend.crew_ai.robot_code_normalizer import add_value_waits, drop_one_element_reads, remove_row_click_guard
+
+_HEAD = ("*** Settings ***\nLibrary    Browser    timeout=30s\nLibrary    Collections\n\n*** Variables ***\n"
+         "${names}    css=[data-test='product-name']\n${cards}    css=div > a.card\n${first}    css=.card >> nth=0\n"
+         "${wanted}    Combination Pliers\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n    Click    id=go\n")
+_LINE = "    Get Text    ${names}    contains    Combination Pliers"
+_GET = "    @{elements}=    Get Elements    ${names}"
+_FLAG = "    ${found}=    Set Variable    ${False}"
+_FOR = "    FOR    ${element}    IN    @{elements}"
+_READ = "        ${text}=    Get Text    ${element}"
+_SKIP = "        Continue For Loop If    len($text.strip()) == 0"
+_LOOK = "        ${status}=    Run Keyword And Return Status    Should Contain    ${text}    Combination Pliers    ignore_case=True"
+_FOUND = ["        IF    ${status}", "            ${found}=    Set Variable    ${True}"]
+_BREAK = "            BREAK"
+_ENDS = ["        END", "    END"]
+_CHECK = "    Should Be True    ${found}"
+_LOOP = [_GET, _FLAG, _FOR, _READ, _SKIP, _LOOK, *_FOUND, _BREAK, *_ENDS, _CHECK]
+_WAIT = "    Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    Get Element Count    "
+
+
+def _test(*body: str) -> str:
+    return _HEAD + "\n".join(body)
+
+
+def _swap(old: str, new: str) -> list[str]:
+    assert old in _LOOP
+    return [new if line == old else line for line in _LOOP]
+
+
+_CARDS = _swap(_GET, "    @{elements}=    Get Elements    ${cards}")
+
+
+@pytest.mark.parametrize("line, loop", [
+    (_LINE, _LOOP),                                                                      # proof2
+    ('    Get Text    ${names}    validate    "Combination Pliers" in value', _LOOP),    # proof3
+    ("    Get Text    css=.card    *=    Combination Pliers", _CARDS),                   # s07e: each `a.card` is a `.card`
+    ("    Get Text    ${cards}    contains    Combination Pliers", _CARDS),
+    ('    Get Text    [data-test="product-name"]    contains    ${wanted}', _LOOP),
+    ("    Browser.Get Text    ${names}    contains    Combination Pliers    # the results", _LOOP),
+    (_LINE, [line for line in _LOOP if line not in (_SKIP, _BREAK)]),
+    (_LINE, _swap(_CHECK, "    Should Be True    $found    msg=Expected 'Combination Pliers' in the results")),
+    (_LINE, _swap(_LOOK, _LOOK.replace("Combination Pliers", "${wanted}"))),
+    (_LINE + "\n\n    # look through all of them", _LOOP),
+])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_the_line_goes_and_the_loop_stays(line, loop, eol):
+    before = _test(line, *loop, "    Close Browser").replace("\n", eol)
+    after = drop_one_element_reads(before)
+    dropped = line.split("\n")[0] + eol
+    assert dropped in before and after == before.replace(dropped, "", 1)
+    assert drop_one_element_reads(after) == after
+    for query in (None, "Search for pliers and check that Combination Pliers is in the results", "Get the first name"):
+        assert check_pass_quality(after, query) == check_pass_quality(before, query)
+
+
+@pytest.mark.parametrize("body", [
+    [_LINE, *_swap(_LOOK, _LOOK.replace("Combination", "Long Nose"))],                          # another text
+    [_LINE.replace("Combination", "combination"), *_LOOP],
+    ["    Get Text    text=Combination Pliers    contains    Combination Pliers", *_LOOP],      # green, proof-d1
+    ["    Get Text    css=.title    contains    Combination Pliers", *_CARDS],                  # another element
+    ["    Get Text    css=b.card    contains    Combination Pliers", *_CARDS],
+    ["    Get Text    css=div    contains    Combination Pliers", *_CARDS],                     # the box around the rows
+    ["    Get Text    css=.card    contains    Combination Pliers",
+     *_swap(_GET, "    @{elements}=    Get Elements    css=h5, .card")],                        # an h5 is no `.card`
+    ["    Get Text    css=.card    contains    Combination Pliers",
+     *_swap(_GET, "    @{elements}=    Get Elements    text=a .card")],
+    ["    Get Text    css=.card    contains    Combination Pliers",
+     *_swap(_GET, "    @{elements}=    Get Elements    css=.card >> h5")],
+    ["    Get Text    ${first}    contains    Combination Pliers",
+     *_swap(_GET, "    @{elements}=    Get Elements    ${first}")],                             # one element by its form
+    ["    Get Text    id=list    contains    Combination Pliers", *_swap(_GET, "    @{elements}=    Get Elements    id=list")],
+    ["    Get Text    xpath=(//h5)[1]    contains    Combination Pliers",
+     *_swap(_GET, "    @{elements}=    Get Elements    xpath=(//h5)[1]")],
+    ["    ${shown}=    Get Text    ${names}    contains    Combination Pliers", *_LOOP],        # its text is kept
+    [_LINE, "    ${names}=    Set Variable    css=h5", *_LOOP],                                 # a variable set in between
+    ["    ${wanted}=    Get Text    id=q", "    Get Text    ${names}    contains    ${wanted}",
+     *_swap(_LOOK, _LOOK.replace("Combination Pliers", "${wanted}"))],
+    ["    IF    $x", "        ${names}=    Set Variable    css=h5", "    END", _LINE, *_LOOP],
+    ["    FOR    ${names}    IN    css=h5    css=h4", "        Log    ${names}", "    END", _LINE, *_LOOP],
+    [_LINE, "    Click    id=more", *_LOOP],                                                    # a step in between
+    [_LINE, "    ...    message=not there", *_LOOP],
+    [_LINE + "    message=not there", *_LOOP],
+    [_LINE.replace("contains", "=="), *_LOOP],
+    [_LINE.replace("contains", "not contains"), *_LOOP],
+    ['    Get Text    ${names}    validate    "Combination Pliers" not in value', *_LOOP],
+    [_LINE],
+    [_LINE, *_LOOP[:-1]],                                                                       # nothing asks for ${found}
+    [_LINE, *_swap(_CHECK, "    Should Be True    ${other}")],
+    [_LINE, *_swap(_CHECK, "    Should Not Be True    ${found}")],
+    [_LINE, *_swap(_FLAG, "    ${found}=    Set Variable    ${True}")],                         # cannot fail
+    [_LINE, *_swap(_READ, "        ${text}=    Get Text    id=other")],
+    ["    Get Text    css=.card    contains    Combination Pliers",
+     *_swap(_GET, "    @{elements}=    Get Elements    iframe >>> .card")],                      # another document
+    [_LINE, *_swap(_LOOK, _LOOK.replace("Should Contain", "Should Not Contain"))],
+    [_LINE, *_swap(_BREAK, "            ${found: str}=    Set Variable    ${False}")],          # a line the reader drops
+    [_LINE, *_LOOP, "    ...    ${EMPTY}"],
+    ["    IF    $x", f"    {_LINE}", *(f"    {line}" for line in _LOOP), "    END"],
+    ["    FOR    ${i}    IN RANGE    2", f"    {_LINE}", *(f"    {line}" for line in _LOOP), "    END"],
+    ["    TRY", f"    {_LINE}", *(f"    {line}" for line in _LOOP), "    EXCEPT", "        Log    a", "    END"],
+    ["    [Template]    Log Many", _LINE, *_LOOP],
+])
+def test_all_else_stays(body):
+    code = _test(*body)
+    assert drop_one_element_reads(code) == code
+
+
+@pytest.mark.parametrize("extra", ["\n*** Keywords ***\nGet Text\n    [Arguments]    @{a}\n    Log    a\n",
+                                   "\n*** Keywords ***\nBuy\n    Log    a\n"])
+def test_a_file_with_its_own_keywords_stays(extra):
+    code = _test(_LINE, *_LOOP) + extra
+    assert drop_one_element_reads(code) == code
+
+
+@pytest.mark.parametrize("code", ["", None, "Log    a"])
+def test_no_test_stays(code):
+    assert drop_one_element_reads(code) == code
+
+
+def test_one_log_line_says_so(caplog):
+    with caplog.at_level(logging.INFO, logger="src.backend.crew_ai.robot_code_normalizer"):
+        drop_one_element_reads(_test(_LINE, *_LOOP))
+    assert "signal: one-element-read" in caplog.text
+
+
+# --- the wait of the loop -----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("loop", [_LOOP, _swap(_LOOK, _LOOK.replace("Combination Pliers", "${wanted}"))])
+def test_the_loop_waits_for_a_row_with_the_text(loop):
+    before = _test(*loop)
+    after = add_value_waits(before)
+    assert after == before.replace(_GET, _WAIT + '${names} >> css=:scope:has-text("Combination Pliers")    >    0\n' + _GET)
+    assert add_value_waits(after) == after
+    assert remove_row_click_guard(after) == before  # what learning and the repair model get
+
+
+@pytest.mark.parametrize("loop", [
+    _swap(_LOOK, _LOOK.replace("Combination Pliers", '5" pipe')),       # a quote would end the locator's text
+    _swap(_LOOK, _LOOK.replace("Combination Pliers", "${unknown}")),
+    _LOOP[:-1],
+    _swap(_CHECK, "    Should Not Be True    ${found}"),
+])
+def test_another_loop_gets_no_wait(loop):
+    assert add_value_waits(_test(*loop)) == _test(*loop)
+
+
+# --- the plan check -----------------------------------------------------------------------------------------------------
+
+_PLAN = [{"keyword": "Get Text", "step_description": "Check that Combination Pliers is in the results", "value": "Combination Pliers",
+          "element_description": "results", "element_type": "collection", "locator": "css=[data-test='product-name']", "found": True}]
+
+
+def test_the_loop_is_the_check_the_plan_asked_for():
+    """Without the line the plan check asked the model for "the missing check", and the model wrote the line."""
+    assert plan_misses(_test(*_LOOP), _PLAN) == []
+
+
+@pytest.mark.parametrize("loop", [
+    _LOOP[:-1],                                                                        # nothing can fail
+    _swap(_CHECK, "    Should Be True    ${other}"),
+    [line for line in _LOOP if line not in (*_FOUND, _BREAK, _ENDS[0])],               # the status never reaches the flag
+])
+def test_a_loop_that_checks_nothing_is_still_a_miss(loop):
+    code = _test("    ${other}=    Set Variable    ${True}", *loop)
+    assert [miss.kind for miss in plan_misses(code, _PLAN)] == ["missing check"]
+
+
+def test_a_second_loop_that_checks_nothing_is_a_miss_beside_a_right_one():
+    """Both loops call their status `${status}`, as the model does: the first one's check is not the second one's."""
+    second = [line.replace("${found}", "${also}").replace("Combination Pliers", "Bolt Cutters") for line in _LOOP[:-1]]
+    plan = [*_PLAN, {**_PLAN[0], "value": "Bolt Cutters", "step_description": "Check that Bolt Cutters is in the results"}]
+    for loops in ([*_LOOP, *second], [*second, *_LOOP]):
+        misses = plan_misses(_test(*loops), plan)
+        assert [miss.kind for miss in misses] == ["missing check"] and "Bolt Cutters" in misses[0].text
+    both = [*_LOOP, *second, "    Should Be True    ${also}"]
+    assert plan_misses(_test(*both), plan) == []
+
+
+def test_an_if_beside_the_flag_is_no_check_of_its_words():
+    body = ["    ${t}=    Get Text    ${names}", "    IF    'Combination Pliers' in $t", "        Log    a", "    END",
+            "    ${ok}=    Set Variable    ${True}", "    Should Be True    ${ok}"]
+    assert [miss.kind for miss in plan_misses(_test(*body), _PLAN)] == ["missing check"]

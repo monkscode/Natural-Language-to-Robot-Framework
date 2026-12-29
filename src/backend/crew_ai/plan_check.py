@@ -21,6 +21,7 @@ import ast
 import logging
 import re
 from collections import Counter
+from dataclasses import replace
 from typing import NamedTuple
 
 from src.backend.core.pass_quality import (
@@ -322,6 +323,26 @@ def _checks_of(locators: set[str], checks: list[_Statement], statements: list[_S
     return [check for check in checks if filled & _used_variables(check.args) or names_it(check)]
 
 
+def _set_by_a_condition(statements: list[_Statement]) -> list[_Statement]:
+    """For each line inside an IF that sets a name, the IF as the line that sets it: `${found}` is True because of the
+    condition, not of the `Set Variable    ${True}`. A condition that is one name (`IF    ${status}`) stands for the line
+    above that set it: two loops share the name `${status}`, and the check of one is not the check of the other."""
+    found, blocks, body, last = [], [], None, {}
+    for statement in statements:
+        if statement.body != body:
+            blocks, body, last = [], statement.body, {}
+        if statement.keyword in ("end", "else", "else if", "except", "finally"):
+            blocks = blocks[:-1]
+        targets = _targets(statement)
+        found += [replace(block, targets=targets) for block in blocks if targets and block.keyword in ("if", "else if")]
+        if statement.keyword in ("for", "while", "try", "group", "else", "else if", "except", "finally") or (
+                statement.keyword == "if" and len(statement.args) == 1):
+            setter = last.get(_var_key(statement.args[0])) if len(statement.args) == 1 and _WHOLE_NAME_RE.fullmatch(statement.args[0]) else None
+            blocks = [*blocks, replace(statement, args=setter.args) if setter and not _is_page_read(setter) else statement]
+        last.update({_var_key(cell): statement for cell in targets})
+    return found
+
+
 def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     """The plan steps whose check the test left out.
 
@@ -339,6 +360,7 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     checks = _check_lines(statements, any(step.get("condition_type") or step.get("condition_value") for step in steps))
     states = [check for check in checks if check.keyword in _STATE_STEPS]
     texts = [check for check in checks if check not in states and check.keyword != "should not be empty"]
+    statements = statements + _set_by_a_condition(statements)
     held = _checked_words(checks, statements, variables)
     planned = [(step, words, _step_keyword(step) in _STATE_STEPS and not words) for step in steps if step.get("found") is not False
                for words in [_wanted_words(step)]]

@@ -346,7 +346,7 @@ def test_the_line_and_the_subtitle():
     assert lines == [
         "Delivered — the test checks words the page showed, not your request",
         f"Your request asks to check “{BOX}” but does not say its words. The page showed “{SAID}”, and the test checks these "
-        "words: please check that they are right.",
+        "words: please check that they are right. If they are not right, write the right words in your request and generate again.",
         "You can still edit the code or run the test."]
     assert not_found_notice(0, page_words=True) == "The test checks words the page showed — details in Generation Logs below"
     assert not_found_lines([], idle_enters=["search"], texts=[{"description": BOX, "words": SAID}])[0].startswith("Delivered — pressing Enter")

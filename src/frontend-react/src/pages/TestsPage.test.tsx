@@ -1399,15 +1399,18 @@ describe('TestsPage — the Update dialog', () => {
 
 /** Answers the /versions stream with a generation that produced `code` and
  *  then the terminal version event the route builds from its read-back;
- *  every other stream (the follow-up run) gets one execution event. Records
- *  [path, body] per call, in order. */
-function updateStream(opts: { testId: string; n: number; runId: string; code?: string | null }) {
+ *  every other stream (the follow-up run) gets one execution event. `extra`
+ *  rides the generation's complete event. Records [path, body] per call, in
+ *  order. */
+function updateStream(opts: {
+  testId: string; n: number; runId: string; code?: string | null; extra?: Record<string, unknown>
+}) {
   const calls: Array<[string, unknown]> = []
   mockStreamSSE.mockImplementation(async (path, body, onEvent) => {
     calls.push([String(path), body])
     if (String(path).endsWith('/versions')) {
       if (opts.code !== null) {
-        onEvent({ status: 'complete', robot_code: opts.code ?? 'NEW CODE', workflow_id: opts.runId })
+        onEvent({ status: 'complete', robot_code: opts.code ?? 'NEW CODE', workflow_id: opts.runId, ...opts.extra })
       }
       onEvent({ stage: 'version', status: 'complete', test_id: opts.testId, n: opts.n, run_id: opts.runId })
       return
@@ -1627,6 +1630,160 @@ describe('TestsPage — the Update dialog’s first run', () => {
     // This run never reached an event carrying its id, so the refresh made
     // when the stream ends is the only one there is.
     await waitFor(() => expect(listCalls().length).toBeGreaterThan(before))
+  })
+})
+
+describe('TestsPage — the Update dialog’s warnings', () => {
+  const LINE = 'Your request asks to check “success message” but does not say its words.'
+  const WARNED = {
+    not_found_lines: ['Delivered — the test checks words the page showed, not your request', LINE,
+      'You can still edit the code or run the test.'],
+    not_found_notice: 'The test checks words the page showed — details in Generation Logs below',
+  }
+  const press = async (button: string, opts: { untick?: boolean; name?: string } = {}) => {
+    const dialog = await openUpdate(opts.name)
+    await waitFor(() => expect(description(dialog).value).not.toBe(''))
+    if (opts.untick) fireEvent.click(runAfter(dialog))
+    fireEvent.click(within(dialog).getByRole('button', { name: button }))
+    return dialog
+  }
+  const closed = () => waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Update test' })).not.toBeInTheDocument())
+
+  it.each([false, true])('stays open on the saved version, refreshes the list and runs nothing (unticked: %s)', async untick => {
+    const spies = setup()
+    const calls = updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: WARNED })
+    renderPage()
+    await screen.findByRole('button', { name: 'Update search flipkart for shoes' })
+    const before = listCalls().length
+
+    const dialog = await press('Update this test', { untick })
+
+    const box = await within(dialog).findByRole('status')
+    // The notice without its tail: this page has no Generation Logs.
+    expect(within(box).getByText('The test checks words the page showed')).toBeInTheDocument()
+    // The first line says the title again, the last speaks of an editor this page has not.
+    expect([...box.children].map(p => p.textContent)).toEqual(['The test checks words the page showed', LINE])
+    expect(box).toHaveClass('border-l-amber-500', 'text-amber-700', 'dark:text-amber-400')
+    expect(dialog).toHaveTextContent('Version 3 of search flipkart for shoes is saved. It has not run yet.')
+    // The NEW code, not the version the dialog was opened on.
+    expect(within(dialog).getByRole('region', { name: 'Robot code' })).toHaveTextContent('NEW CODE')
+    expect(within(dialog).queryByRole('textbox')).not.toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Close, do not run' })).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Looks right, run it' })).toBeInTheDocument()
+    await waitFor(() => expect(listCalls().length).toBeGreaterThan(before))
+    expect(spies.refresh).toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
+  it.each([false, true])('runs once, as an unwarned update does, when the reader says so (unticked: %s)', async untick => {
+    setup()
+    const calls = updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: WARNED })
+    renderPage()
+
+    const dialog = await press('Update this test', { untick })
+    const run = await within(dialog).findByRole('button', { name: 'Looks right, run it' })
+    fireEvent.click(run)
+    fireEvent.click(run)
+
+    await closed()
+    expect(calls.slice(1)).toEqual([['/execute-test', {
+      robot_code: 'NEW CODE', workflow_id: 'wf-1', user_query: 'search flipkart for shoes',
+    }]])
+  })
+
+  it.each([
+    ['the button', (d: HTMLElement) => fireEvent.click(within(d).getByRole('button', { name: 'Close, do not run' }))],
+    ['the X', (d: HTMLElement) => fireEvent.click(within(d).getByRole('button', { name: 'Close' }))],
+    ['Escape', (d: HTMLElement) => fireEvent.keyDown(d, { key: 'Escape' })],
+    // Radix hears a click outside as a pointerdown on the document.
+    ['a click outside', () => pointerDown(document.body)],
+  ])('runs nothing and refreshes when closed by %s', async (_how, close) => {
+    setup()
+    const calls = updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: WARNED })
+    renderPage()
+
+    const dialog = await press('Update this test')
+    await within(dialog).findByRole('status')
+    const before = listCalls().length
+    close(dialog)
+
+    await closed()
+    await waitFor(() => expect(listCalls().length).toBeGreaterThan(before))
+    expect(calls).toHaveLength(1)
+  })
+
+  it('holds a new test the same way, and opens it once closed', async () => {
+    setup()
+    const calls = updateStream({ testId: 't-fail', n: 1, runId: 'wf-2', extra: WARNED })
+    renderPage()
+
+    const dialog = await press('Save as a new test')
+    await within(dialog).findByRole('status')
+    expect(dialog).toHaveTextContent('Version 1 of search flipkart for shoes is saved. It has not run yet.')
+    expect(detailCalls()).not.toContain('/api/tests/t-fail?limit=50&offset=0')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close, do not run' }))
+
+    await waitFor(() => expect(detailCalls()).toContain('/api/tests/t-fail?limit=50&offset=0'))
+    expect(calls).toHaveLength(1)
+  })
+
+  it('still shows the warning when the stream drops after the version event', async () => {
+    setup()
+    mockStreamSSE.mockImplementation(async (_path, _body, onEvent) => {
+      onEvent({ status: 'complete', robot_code: 'NEW CODE', workflow_id: 'wf-1', ...WARNED })
+      onEvent({ stage: 'version', status: 'complete', test_id: 't-pass', n: 3, run_id: 'wf-1' })
+      throw new StreamDroppedError()
+    })
+    renderPage()
+
+    const dialog = await press('Update this test')
+
+    expect(await within(dialog).findByRole('status')).toHaveTextContent(LINE)
+    expect(within(dialog).queryByText(/connection dropped/i)).not.toBeInTheDocument()
+  })
+
+  it('drops the warning of a version that was not saved, also on the next try', async () => {
+    setup()
+    mockStreamSSE.mockImplementationOnce(async (_path, _body, onEvent) => {
+      onEvent({ status: 'complete', robot_code: 'OLD TRY', workflow_id: 'wf-1', ...WARNED })
+      onEvent({ stage: 'version', status: 'error', run_id: 'wf-1', message: 'could not be confirmed' })
+    })
+    renderPage()
+
+    const dialog = await press('Update this test', { untick: true })
+    expect(await within(dialog).findByText('could not be confirmed')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('status')).not.toBeInTheDocument()
+
+    updateStream({ testId: 't-pass', n: 3, runId: 'wf-2' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Update this test' }))
+    await closed()
+  })
+
+  it('shows the form, not the old warning, on the next test it is opened for', async () => {
+    setup({ rows: [PASSING, { ...FAILING, can_move: true }] })
+    updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: WARNED })
+    renderPage()
+
+    const first = await press('Update this test')
+    fireEvent.click(await within(first).findByRole('button', { name: 'Close, do not run' }))
+    await closed()
+
+    const next = await openUpdate('log in and open orders')
+    await waitFor(() => expect(description(next).value).toBe('log in and open orders'))
+    expect(within(next).queryByRole('status')).not.toBeInTheDocument()
+    expect(next).not.toHaveTextContent('NEW CODE')
+  })
+
+  it.each([[[]], ['not a list']])('closes and runs as before when the lines are %j', async lines => {
+    setup()
+    const calls = updateStream({ testId: 't-pass', n: 3, runId: 'wf-1', extra: { not_found_lines: lines } })
+    renderPage()
+
+    await press('Update this test')
+
+    await closed()
+    await waitFor(() => expect(calls).toHaveLength(2))
   })
 })
 
