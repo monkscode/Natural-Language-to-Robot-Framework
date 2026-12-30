@@ -669,7 +669,7 @@ class TestBuildElements:
         steps = [
             OPEN,
             _step("Click", description="remember me checkbox"),
-            _step("Get Classes", description="remember me checkbox"),
+            _step("Wait For Elements State", description="remember me checkbox", value="checked"),
         ]
         elements, step_element_ids = build_elements(steps)
         assert len(elements) == 1
@@ -839,7 +839,7 @@ class TestBuildElements:
         assert step_element_ids == {1: "elem_1", 2: "elem_2"}
 
     @pytest.mark.parametrize("steps", [
-        [HOVER, CLICK_MENU], [CLICK_MENU, HOVER], [HOVER, CLICK_MENU, READ_MENU], [READ_MENU, HOVER, CLICK_MENU]])
+        [HOVER, CLICK_MENU], [CLICK_MENU, HOVER], [READ_MENU, HOVER, CLICK_MENU]])
     def test_a_click_takes_the_mouse_there_too(self, steps):
         elements, step_element_ids = build_elements([OPEN, *steps])
         assert elements == [{"id": "elem_1", **self.MENU, "action": "click"}]
@@ -957,7 +957,7 @@ class TestFollowingSteps:
         ([FILL, _key("Tab    Enter", "search box")], ["press Tab", "press Enter"]),
         ([FILL, _key("Enter", "search box"), BACK], ["press Enter", "go back"]),
         # steps that change nothing on the page do not end the chain
-        ([CLICK, _step("Sleep", value="1s"), _step("Should Be True"), _step("Get Text", description="add button"),
+        ([CLICK, _step("Sleep", value="1s"), _step("Should Be True"), _step("Wait For Elements State", description="add button"),
           _step("Get Title"), CLICK], ["click it again"]),
     ])
     def test_a_step_that_directly_follows_is_named(self, steps, then):
@@ -1360,9 +1360,12 @@ class TestExpectedText:
         assert _shown(_verify("Cierra", description="table rows")) == [("table rows", "get_text", None)]
 
     def test_an_element_that_is_clicked_or_filled_gets_no_text(self):
-        for act in (_step("Click", description=AREA), _step("Fill Text", description=AREA, value="x")):
-            for pair in ([act, _verify("On")], [_verify("On"), act]):
-                assert _shown(*pair) == [(AREA, action_for_keyword(act["keyword"]), None)]
+        click, fill = _step("Click", description=AREA), _step("Fill Text", description=AREA, value="x")
+        for pair in ([_verify("On"), click], [fill, _verify("On")], [_verify("On"), fill]):
+            acted = click if click in pair else fill
+            assert _shown(*pair) == [(AREA, action_for_keyword(acted["keyword"]), None)]
+        # after the click it is looked for anew, and that look only reads
+        assert _shown(click, _verify("On")) == [(AREA, "click", None), (AREA, "get_text", "On")]
 
     def test_the_end_of_a_loop_shows_its_text_only_when_the_loop_is_told(self):
         arrow = _loop("REPEAT", CLICK)

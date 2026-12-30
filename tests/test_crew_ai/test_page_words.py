@@ -146,11 +146,15 @@ def test_browser_service_is_asked_for_the_words(steps, query):
     ([read("Get the text of the success message")], "log in"), ([read("Check the products heading")], "check the products heading"),
     ([read(loop_type="FOR")], QUERY), ([read(condition_type="IF", condition_value="${n} > 1")], QUERY),
     ([_step("Get Texts", BOX, step_description="Check the success message")], QUERY),
-    ([_step("Click", BOX), read()], QUERY),                               # browser-service acts on it
+    ([_step("Fill Text", BOX, "x"), read()], QUERY),                      # browser-service acts on it
     ([_step("Drag And Drop", "a box"), read()], QUERY),             # a step nobody did stands before it
 ])
 def test_and_not_for_any_other_step(steps, query):
     assert not any(asked(*steps, query=query))
+
+
+def test_a_message_that_was_clicked_is_asked_for_at_its_second_look():
+    assert asked(_step("Click", BOX), read()) == [False, True]
 
 
 def identified(*steps, query=QUERY, found=True, **answer):

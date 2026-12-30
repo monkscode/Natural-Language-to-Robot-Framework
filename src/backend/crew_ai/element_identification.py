@@ -18,6 +18,8 @@ Every job the old agent did is a mechanical rule, ported here as code:
   - `shows`: the text a check expects its element to show (_expected_text)
   - `expects_count`: how many elements a check expects (_count_check); when browser-service proved that the page holds
     another number, that one goes into the merged steps (_page_counts), never into the elements sent
+  - `option_label`: the page's own words of the option a select step picked ("Set to 75%" for the plan's "75%"); they go
+    into the merged steps, into the select step and the later checks of that dropdown (_use_option_labels)
   - `wants_text`: the step checks a message and the request does not say its words (page_words.py); the words the page
     showed go beside the steps too, into `plan_steps` (_page_words)
   - the `group` mark: may an element's locator match several elements (_is_group)
@@ -65,6 +67,7 @@ import structlog
 from src.backend.core.pass_quality import _VERIFY_Q
 from src.backend.core.secret_scrub import mask_values
 from src.backend.crew_ai.page_words import message_checks, message_line, plain, steady_words
+from src.backend.crew_ai.robot_code_normalizer import _canon_locator
 
 from .tasks import IdentifiedElement, PlannedStep
 
@@ -1012,6 +1015,8 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
     One element serves both, as before, where a second one would be looked for in vain or badly: a group (both checks mean
     every item), a dropdown (_choice_roles pairs its read with the pick), after a step nobody did (_Following.behind), and
     where a third check could mean either (_checked_as_one). A wait until a text is gone watches the element of that text.
+    A later `Get ...` step gets a look of its own, a second element for reading only, when the first look came too early
+    (looked_too_early): on another page, or before a click on that very element.
     `expects_count` is the number a check expects to count there, sent under the same conditions as `shows`; so is
     `wants_text`, which asks for the words of a message the request (`user_query`) checks without saying them.
 
@@ -1041,6 +1046,9 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
     """
     elements: list[dict[str, Any]] = []
     by_description: dict[str, dict[str, Any]] = {}
+    to_read: dict[str, dict[str, Any]] = {}  # as by_description, with the later looks: an action never goes to one of these
+    looked_at: dict[str, int] = {}  # element id -> the step at whose turn browser-service looks at it
+    opened, acted_at, acted_on = -1, -1, None  # the last navigation; the last step that did something, and its element
     step_element_ids: dict[int, str] = {}
     pending_navigation: str | None = None
     dict_steps = [_as_dict(step) for step in steps]
@@ -1062,7 +1070,29 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
 
     def is_final(element: dict[str, Any]) -> bool:
         """False when a later step gives the element another action: browser-service performs that one at its first turn."""
-        return _ACTION_PRECEDENCE[element["action"]] == strongest[element["description"]]
+        return (element is not by_description.get(element["description"], element)
+                or _ACTION_PRECEDENCE[element["action"]] == strongest[element["description"]])
+
+    def looked_too_early(element: dict[str, Any], keyword: str, step: dict[str, Any], shown: bool) -> bool:
+        """Was `element` looked at before the page showed what this step reads? After a navigation: the address is one of
+        another page. After a click on it, or a key: "Click me" may be "Clicked!" now, elsewhere. `Get Classes` checks the
+        classes seen at the look, so any action since then counts.
+
+        Every other step keeps the first look: an action, a wait or a count (what it asks about may be gone, and a look
+        would find nothing), a text the element was looked for with (`shown`), the text of a field that was typed into, a
+        ticked box, a dropdown, a read after a click on something else (a date field after its calendar), and all that is
+        no plain sequence.
+        shortcut: a click on another element that redraws this one is not seen; upgrade when a real plan needs it.
+        """
+        if not keyword.startswith("get ") or keyword in _LOCATE_ONLY_KEYWORDS:
+            return False
+        if looked_at[element["id"]] < opened:
+            return True
+        name, actor = element["description"], by_description.get(element["description"], element)
+        if (acted_at < looked_at[element["id"]] or following.behind or name in groups or name in as_one
+                or actor["action"] == "select" or not _is_plain(step)):
+            return False
+        return keyword == "get classes" or (acted_on is actor and actor["action"] == "click" and not shown)
 
     for index, step in enumerate(dict_steps):
         keyword = _normalize_keyword(step.get("keyword"))
@@ -1081,8 +1111,8 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
             if elements:
                 candidate = _url_candidate(step.get("value"))
                 if candidate:
-                    pending_navigation = candidate
-            following.last = None
+                    pending_navigation, opened = candidate, index
+            following.last = following.on = None
             continue
 
         if keyword in _DIALOG_KEYWORDS and (answer := _dialog_answer(step)):
@@ -1098,6 +1128,8 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
                 following.last.setdefault("dialog", dialog)
             continue
 
+        if not _is_quiet(keyword):
+            acted_at, acted_on = index, None
         description = _element_name(step)
         if not description:
             if not _is_quiet(keyword):
@@ -1114,10 +1146,14 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
         text = None if description in groups else _expected_text(step, beside.get(description, ()))
         texts = checked.setdefault(description, {})
         said = (text or "").casefold() or _text_gone(step, texts)
-        element = texts.get(said) or by_description.get(same)
+        reads = action == "get_text" and _is_quiet(keyword)
+        element = texts.get(said) or (to_read if reads else by_description).get(same)
+        looks_again = False
         if (text and texts and text.casefold() not in texts and not following.behind and description not in as_one
                 and element["action"] != "select"):
             element = None  # a second check, of another text
+        elif element is not None and looked_too_early(element, keyword, step, said in texts):
+            element, looks_again = None, True
         _mark_locate_only(element, step.get("keyword"))
         performed = element is None
         if element is None:
@@ -1130,27 +1166,33 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
             _mark_locate_only(element, step.get("keyword"), created=True)
             if pending_navigation:
                 element["navigate_before"] = pending_navigation
+                pending_navigation = None
             _apply_action_value(element, action, value)
             elements.append(element)
-            by_description[same] = element
-            following.last = following.on = element
+            looked_at[element["id"]] = index
+            to_read[same] = element
+            if not looks_again:
+                by_description[same] = element
+            following.last = element
+            if not looks_again:  # a second look moves no focus: a key still goes to the field
+                following.on = element
         else:
             stronger = _ACTION_PRECEDENCE[action] > _ACTION_PRECEDENCE[element["action"]]
             if element is not following.last and element is not following.on and (stronger or _is_quiet(keyword)):
                 following.last = None
-            if pending_navigation:
-                # The duplicate resolves to an element that already rendered
-                # EARLIER in the list, so the navigation cannot be placed at
-                # its own sequence position. Keep the first occurrence —
-                # splitting the element would change element counts, the step
-                # budget and cost on speculation. No bench query reuses a
-                # description across pages; this logs it if one ever does.
+            if pending_navigation and not _is_quiet(keyword):
+                # An ACTION on a description of an earlier page. It resolves to an
+                # element that already rendered EARLIER in the list, so the
+                # navigation cannot be placed at its own sequence position. Keep
+                # the first occurrence: no stored plan does this (30 Dec 2026),
+                # only reads come back, and those get a look of their own.
                 logger.warning(
                     "Plan step %d navigates to %s and then reuses element "
                     "description %r from an earlier page — keeping the first "
                     "occurrence and dropping the navigation",
                     index, pending_navigation, description,
                 )
+                pending_navigation, opened = None, -1
             if stronger:
                 element["action"] = action
                 element.pop("value", None)
@@ -1170,7 +1212,7 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
         at_its_turn = (element["action"] == "get_text" and not following.behind
                        and (performed or (following.last is element and "then" not in element)))
         if text:
-            texts.setdefault(text.casefold(), element)
+            texts[text.casefold()] = element
             if at_its_turn and description not in as_one:
                 element.setdefault("shows", text)
         if at_its_turn and (count := _count_check(dict_steps, index)):
@@ -1195,10 +1237,8 @@ def build_elements(steps: list[Any], user_query: str = "") -> tuple[list[dict[st
             if until and following.last is not None:
                 told_loop_end = index + 1
 
-        # Consumed or deliberately dropped — either way it belonged to this
-        # element and must not leak onto the next one.
-        pending_navigation = None
-
+        if acted_at == index:
+            acted_on = element
         step_element_ids[index] = element["id"]
 
     return elements, step_element_ids
@@ -1315,6 +1355,63 @@ def _page_counts(
                     if isinstance(steps[at].get(key), str):
                         steps[at][key] = number.sub(str(shows), steps[at][key])
     return list(counts.values())
+
+
+# What reads the picked option's words, and what compares them. An allowlist: a count, a number and any other attribute
+# of the option keep the plan's.
+_OPTION_TEXT_READS = frozenset({"get selected options", "get select options", "get text"})
+_TEXT_CHECK_RE = re.compile(r"should (?:not )?(?:be equal(?: as strings)?|be true|contain|start with|end with|match)")
+
+
+def _use_option_labels(
+    steps: list[dict[str, Any]],
+    step_element_ids: dict[int, str],
+    locator_mapping: dict[str, dict[str, Any]],
+) -> None:
+    """The plan's words of a picked option become the page's (`option_label`) in `steps`, the merged ones, in place: in
+    the select step (browser-service matches loosely, the test selects by the exact label) and in the checks of the text
+    of the same dropdown up to its next pick; in an expression only where they stand in quotes. A plan that picks by
+    `value` or `index` stays, and so does a label that a Robot cell would change."""
+    for index, role in _choice_roles(steps, step_element_ids).items():
+        label = (locator_mapping.get(step_element_ids[index]) or {}).get("option_label")
+        planned, own = str(steps[index].get("value") or ""), _canon_locator(steps[index].get("locator"))
+        said = _as_typed_by_bs(planned)
+        strategy = "" if said == " ".join(planned.split()) else planned.split()[0].lower()
+        if (role != "choose" or not own or not said or strategy in ("value", "index") or _VARIABLE_RE.search(planned)
+                or not isinstance(label, str) or label == said or not 0 < len(label) <= 100
+                or not label.isprintable() or robot_cell(label, typed=True) != label):
+            continue
+        words = re.compile(rf"(?<![\w{{]){re.escape(said)}(?!\w)")  # the 3 of ${3} is a number
+        quoted = re.compile(rf"(?<=['\"]){re.escape(said)}(?=['\"])")
+        other = re.compile(rf"(?!{re.escape(said)})(?:value|index)\b", re.IGNORECASE)
+        python = re.compile(rf"(?:(?:label|text)\s+)?(?!{re.escape(said)})(?:validate|then|evaluate)\s", re.IGNORECASE)
+        in_it = True
+        for at in range(index, len(steps)):
+            step, keyword = steps[at], _normalize_keyword(steps[at].get("keyword"))
+            if at > index:
+                locator = str(step.get("locator") or "")
+                if locator:  # "#kind option:checked" is read in the dropdown too
+                    in_it = own in (_canon_locator(locator), _canon_locator(locator.split(" ")[0]))
+                elif not keyword.startswith("should "):
+                    in_it = False  # a `Should ...` checks what the step before it read
+                if in_it and action_for_keyword(keyword) == "select":
+                    break
+                if locator:
+                    in_it = in_it and keyword in _OPTION_TEXT_READS and not other.match(str(step.get("value") or ""))
+                elif not _TEXT_CHECK_RE.fullmatch(keyword):
+                    continue
+            for key in ("value", "condition_expression", "step_description") if in_it else ():
+                if not isinstance(step.get(key), str) or label in step[key]:
+                    continue
+                expression = key == "condition_expression" or key == "value" and (
+                    keyword.endswith("be true") or bool(python.match(step[key])))
+                if not expression:
+                    step[key] = words.sub(lambda _: label, step[key])
+                elif "'" not in label and '"' not in label:  # a quote would end the string in the expression
+                    step[key] = quoted.sub(lambda _: label, step[key])
+                if key != "step_description" and said in step[key] and label not in step[key]:
+                    break  # the check keeps the plan's number, and so do its words
+        logger.info("%s picks the option by its own words on the page (signal: option-label)", step_element_ids[index])
 
 
 def _choice_roles(steps: list[Any], step_element_ids: dict[int, str]) -> dict[int, str]:
@@ -1616,6 +1713,16 @@ def typed_texts(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, str | None
     return tuple(fields)
 
 
+def waits_until_gone(merged: Sequence[dict[str, Any]]) -> bool:
+    """Does the plan only wait until its elements that were not found are gone ("wait until the spinner disappears"), and
+    check it of none? For robot_code_normalizer.refuse_unfound_checks.
+    shortcut: English only, as _VERIFY_Q is; in another language such a wait is stopped too. Upgrade when such plans come."""
+    gone = [str(step.get("step_description") or "") for step in merged if step.get("found") is False
+            and (_normalize_keyword(step.get("keyword")) == "wait until element is not visible"
+                 or str(step.get("value") or "").strip().lower() in ("hidden", "detached"))]
+    return bool(gone) and all(_WAITS_RE.search(sentence) and not _VERIFY_Q.search(sentence) for sentence in gone)
+
+
 _REAL_BOX_RE = re.compile(r"\b(?:checkbox|radio)(?: button)? input\b", re.IGNORECASE)
 
 
@@ -1624,6 +1731,23 @@ def box_locators(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
     return tuple(step["locator"] for step in merged if step.get("found") and step.get("locator")
                  and _REAL_BOX_RE.search(step.get("element_description") or "")
                  and str(step.get("element_type") or "input").lower() in ("checkbox", "radio", "input"))
+
+
+# "input" and "textarea" are the tag of the element browser-service pointed at; "date-picker" is only given to an <input>.
+_TEXT_FIELD_TYPES = frozenset({"input", "textarea", "date-picker"})
+
+
+def text_fields(merged: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """The locators that every found step of the plan calls a text field, for
+    robot_code_normalizer.rewrite_typed_value_reads. Its `value` property is the text it shows; a `<li>`, `<button>` or
+    custom element has another one or none. That the locator finds the very element whose tag was read is not proven.
+    A checkbox or radio that goes by its tag only is left out by the plan's words for it: its property is "on"."""
+    boxes = box_locators(merged)
+    proven: dict[str, bool] = {}
+    for step in merged:
+        if step.get("found") and (locator := step.get("locator")):
+            proven[locator] = proven.get(locator, True) and str(step.get("element_type") or "").lower() in _TEXT_FIELD_TYPES
+    return tuple(locator for locator, always in proven.items() if always and locator not in boxes)
 
 
 # What an upload step may ask for and a line of text is not: such a file stays the user's to give.
@@ -1667,20 +1791,23 @@ _NUMBER_WORDS = {word: str(n) for n, word in enumerate("one two three four five 
 _TIME = rf"(\d+(?:\.\d+)?|(?<!\w)(?<!ty[ -])(?:{'|'.join(_NUMBER_WORDS)}))[ -]*(?:(s|secs?|seconds?)|(hours?)|mins?|minutes?)\b(?! ago)"
 _TIME_LIMIT_RE = re.compile(rf"{_TIME}(?:,? (?:and )?{_TIME})?", re.IGNORECASE)
 _AWAITED_SECONDS = 60.0         # who asks to wait expects it to take a while; the longest wait of the other lines is 30s
+_REFUSED_WAIT_SECONDS = 30.0    # as long as the change-wait it stands for
 _LONGEST_WAIT_SECONDS = 1200.0  # a run is stopped after 30 minutes (TEST_EXECUTION_TIMEOUT)
 
 
-def awaited_values(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, str, str], ...]:
+def awaited_values(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, ...], ...]:
     """The plan's steps that wait until an element shows a text or a number of elements is there, as `(locator, the text,
     "" for a count, time limit)`: the limit the step's sentence names, else 60 seconds. For
     robot_code_normalizer.add_value_waits. A wait for a state (`visible`, `enabled`) is none: its keyword waits by itself;
-    nor is the end of a repeated action (loop_type UNTIL), a stored secret or a variable."""
+    nor is the end of a repeated action (loop_type UNTIL), a stored secret or a variable. A read whose change-wait was
+    refused is one too (`wait_for_value`, identify_elements), with "refused" as a fourth part when its sentence does not
+    ask to wait."""
     waits = []
     for step in merged:
         keyword, value = _normalize_keyword(step.get("keyword")), str(step.get("value") or "").strip()
         sentence = str(step.get("step_description") or "")
-        if (not step.get("found") or not step.get("locator") or _loop_type(step)
-                or not (keyword.startswith("wait ") or _WAITS_RE.search(sentence))):
+        asked = keyword.startswith("wait ") or _WAITS_RE.search(sentence)
+        if not step.get("found") or not step.get("locator") or _loop_type(step) or not (asked or step.get("wait_for_value")):
             continue
         if keyword in _COUNT_KEYWORDS:
             value = ""
@@ -1690,8 +1817,9 @@ def awaited_values(merged: Sequence[dict[str, Any]]) -> tuple[tuple[str, str, st
             sentence = re.sub(rf"(?<![\w.]){re.escape(value)}(?!\w|\.\d)", " ", sentence)
         limit = _TIME_LIMIT_RE.search(sentence)
         seconds = sum(float(_NUMBER_WORDS.get(number.lower(), number)) * (1 if s else 3600 if h else 60)
-                      for number, s, h in re.findall(_TIME, limit[0], re.IGNORECASE)) if limit else _AWAITED_SECONDS
-        waits.append((step["locator"], value, f"{min(max(seconds, 1), _LONGEST_WAIT_SECONDS):g}s"))
+                      for number, s, h in re.findall(_TIME, limit[0], re.IGNORECASE)) if limit else (
+                          _REFUSED_WAIT_SECONDS if step.get("wait_for_value") else _AWAITED_SECONDS)
+        waits.append((step["locator"], value, f"{min(max(seconds, 1), _LONGEST_WAIT_SECONDS):g}s", *(() if asked else ("refused",))))
     return tuple(waits)
 
 
@@ -1860,7 +1988,8 @@ def _switch_tabs(
 
     `tab` is the element's tab (1 = where the first one was found), `tab_opened_by` the element whose click opened it.
     An element on a tab the test cannot surely reach (two opened at once, the browser AI opened it, a click in a loop) is
-    not found, as it was before browser-service followed the browser AI there. A plan that switches itself is left alone.
+    not found, as it was before browser-service followed the browser AI there. A plan that switches itself gets no line
+    here (_name_the_way_back).
     """
     found = {index: locator_mapping[element_id] for index, element_id in sorted(step_element_ids.items())
              if _entry_found(locator_mapping.get(element_id))}
@@ -1875,6 +2004,50 @@ def _switch_tabs(
     logger.warning("Elements on another browser tab are not found: the test has no sure way to it (signal: tab-not-reached)")
     return {element_id: {"found": False} if entry.get("tab", 1) != 1 else entry
             for element_id, entry in locator_mapping.items()}, {}
+
+
+def _name_the_way_back(
+    steps: list[dict[str, Any]], step_element_ids: dict[int, str], locator_mapping: dict[str, dict[str, Any]],
+) -> None:
+    """The plan's own `Switch Page` back to the first tab becomes one that Robot knows, in `steps`, the merged ones, in place.
+
+    A plan wrote `Switch Page    FIRST`: Browser knows `NEW`, `CURRENT` and page ids only. A click that opens a tab leaves the
+    test where it was (Browser 19.14.2, tried), so before any `NEW` the way back is `CURRENT`; after one it is the id that
+    `NEW` gives back.
+    Only where browser-service found every element up to the next switch on the first tab (`tab` 1), never by the word: "LAST"
+    may mean the new one, and one element alone may have been looked up before that tab was there. All else stays: two `NEW`,
+    a page id or a variable, a switch of a context, a loop, a plan that opens pages itself.
+    """
+    keywords = [_normalize_keyword(step.get("keyword")) for step in steps]
+    switches = [index for index, keyword in enumerate(keywords) if keyword.startswith("switch ")]
+    start = min(step_element_ids, default=0)
+    if (not switches or not all(keywords[at] == "switch page" and _is_plain(steps[at]) for at in switches)
+            or sum(k in ("new page", "open browser") for k in keywords[:start]) > 1 or not _OPENS_A_PAGE.isdisjoint(keywords[start:])):
+        return
+    changed: dict[int, dict[str, str]] = {}
+    away: int | None = None  # the step to the new tab
+    for at, following in zip(switches, [*switches[1:], len(steps)]):
+        value = str(steps[at].get("value") or "").strip()
+        if value.upper() == "NEW":
+            if away is not None or any("line" in new for new in changed.values()):
+                return
+            away = at
+            continue
+        entries = [locator_mapping.get(step_element_ids.get(index, "")) for index in range(at + 1, following)]
+        tabs = [entry.get("tab") for entry in entries if _entry_found(entry)]
+        if (not tabs or any(tab != 1 for tab in tabs)
+                or value.lower().startswith("page=") or _VARIABLE_RE.search(value)):
+            return
+        if away is None:
+            changed[at] = {"value": "CURRENT"}
+        else:
+            changed[away] = {"line": "${tab_1}=    Switch Page    NEW"}
+            changed[at] = {"line": "${tab_2}=    Switch Page    ${tab_1}"}
+            away = None
+    for at, new in changed.items():
+        steps[at].update(new)
+    if changed:
+        logger.info("The plan's own way back to the first tab is one Robot knows (signal: tab-way-back)")
 
 
 _ACTIONS_BS_PERFORMS = _ACTION_PRECEDENCE.keys() - {"get_text"}
@@ -1932,7 +2105,8 @@ def change_waits_from(
     test that undoes itself: bs flagged a found element of this plan `came_back` (its value came back to
     an earlier value), or one element is read again after an action bs performed after locating it
     (`_read_again_element`). The WARNING is logged only when this drops at least one wait: a test with
-    nothing marked returns `[]` silently, as it always did.
+    nothing marked returns `[]` silently, as it always did. The marked reads then wait for their own check
+    (identify_elements): no in-between value ends that, unless it is the expected one.
     """
     waits = _marked_waits(steps, step_element_ids, locator_mapping)
     if not waits:
@@ -1959,6 +2133,19 @@ def _marked_waits(
 ) -> list[dict[str, str]]:
     """The deduplicated (read locator, action locator) pairs of the marked Get Text steps, in plan order."""
     waits: list[dict[str, str]] = []
+    for wait in _marked_reads(steps, step_element_ids, locator_mapping).values():
+        if wait not in waits:
+            waits.append(wait)
+    return waits
+
+
+def _marked_reads(
+    steps: list[Any],
+    step_element_ids: dict[int, str],
+    locator_mapping: dict[str, dict[str, Any]],
+) -> dict[int, dict[str, str]]:
+    """{step index: its wait} for each Get Text step whose value browser-service saw change after an earlier action."""
+    waits: dict[int, dict[str, str]] = {}
     for index, raw in enumerate(steps):
         step = _as_dict(raw)
         if _normalize_keyword(step.get("keyword")) != "get text":
@@ -1970,9 +2157,7 @@ def _marked_waits(
         action_entry = locator_mapping.get(action_id) if action_id else None
         if action_id == step_element_ids.get(index) or not _entry_found(action_entry):
             continue
-        wait = {"read_locator": entry["best_locator"], "action_locator": action_entry["best_locator"]}
-        if wait not in waits:
-            waits.append(wait)
+        waits[index] = {"read_locator": entry["best_locator"], "action_locator": action_entry["best_locator"]}
     return waits
 
 
@@ -2300,8 +2485,11 @@ def identify_elements(
 
     # F1: browser-service's marks are external input — a malformed one costs
     # the wait, never the generation.
+    refused: list[int] = []
     try:
         change_waits = change_waits_from(dict_steps, step_element_ids, locator_mapping)
+        if not change_waits:
+            refused = list(_marked_reads(dict_steps, step_element_ids, locator_mapping))
     except Exception:
         logger.warning("change-wait marks skipped — test generated without them", exc_info=True)
         change_waits = []
@@ -2314,6 +2502,16 @@ def identify_elements(
         page_counts = []
 
     try:
+        _use_option_labels(merged, step_element_ids, locator_mapping)
+    except Exception:
+        logger.warning("option labels skipped — the test picks by the plan's words", exc_info=True)
+
+    try:
+        _name_the_way_back(merged, step_element_ids, locator_mapping)
+    except Exception:
+        logger.warning("the plan's own tab switch stays as it is", exc_info=True)
+
+    try:
         words = _page_words(dict_steps, step_element_ids, elements, locator_mapping, user_query)
     except Exception:
         logger.warning("page words skipped — a message without words must only not be empty", exc_info=True)
@@ -2321,7 +2519,9 @@ def identify_elements(
 
     # By step, not by plan index: the browser AI's own steps move the later ones.
     tab_before = {id(merged[index]): line for index, line in tab_steps.items()}
-    words_of = {id(merged[index]): said for index, said in words.items()}
+    beside = {id(merged[index]): {"wait_for_value": True} for index in refused}
+    for index, said in words.items():
+        beside.setdefault(id(merged[index]), {})["page_words"] = said
 
     # What the browser AI did by itself and the test needs too, external input as well.
     try:
@@ -2338,7 +2538,7 @@ def identify_elements(
     return {
         "steps": expanded,
         # The same steps for the code after the assembler, which never sees the page's words: they are external text.
-        "plan_steps": [{**step, "page_words": words_of[id(step)]} if id(step) in words_of else step for step in expanded],
+        "plan_steps": [{**step, **beside[id(step)]} if id(step) in beside else step for step in expanded],
         "option_cells": option_cells,
         "summary": {
             "total_elements": len(elements),

@@ -9,7 +9,7 @@ Every case is written in the assembler's file shape on example.com.
 import pytest
 
 from src.backend.core.pass_quality import check_pass_quality, is_value_wait
-from src.backend.crew_ai.element_identification import awaited_values
+from src.backend.crew_ai.element_identification import awaited_values, identify_elements
 from src.backend.crew_ai.plan_check import plan_misses
 from src.backend.crew_ai.robot_code_normalizer import (
     _holds_for,
@@ -20,7 +20,7 @@ from src.backend.crew_ai.robot_code_normalizer import (
 )
 
 _HEAD = ("*** Settings ***\nLibrary    Browser    timeout=30s\n\n*** Variables ***\n${items}    css=.item\n${wanted}    2\n"
-         "${bar}    id=bar\n${word}    Rice\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n    Click    id=go\n")
+         "${bar}    id=bar\n${word}    Rice\n${nothing}\n\n*** Test Cases ***\nT\n    New Page    https://example.com\n    Click    id=go\n")
 _WAIT = "Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    "
 _COUNT = "    ${n}=    Get Element Count    ${items}"
 _ROWS = "    @{rows}=    Get Elements    ${items}"
@@ -244,6 +244,10 @@ def _step(sentence: str, value: str = "100%", keyword: str = "Wait For Elements 
     (_step("Wait until it says Done", "Done", "Get Text", loop_type="UNTIL"), ()),
     (_step("Wait until it says Done", "Done", found=False), ()),
     (_step("Wait until it says Done", ""), ()),
+    (_step("Verify the bar shows 100%", "100%", "Get Text", wait_for_value=True), (("id=bar", "100%", "30s", "refused"),)),  # nobody asked to wait
+    (_step("Verify the bar shows 100%", "", "Get Text", wait_for_value=True), ()),
+    (_step("Verify the name", "{{NAME}}", "Get Text", wait_for_value=True), ()),
+    (_step("Wait 2 minutes until it says Done", "Done", "Get Text", wait_for_value=True), (("id=bar", "Done", "120s"),)),
 ])
 def test_what_the_plan_waits_for(step, waits):
     assert awaited_values([step]) == waits
@@ -324,6 +328,57 @@ def test_a_text_that_only_looks_like_one_is_asked_for(value):
 
 
 # ---------------------------------------------------------------------------
+# Open windows: `Get Page Ids` right after the click reads the window that is still opening (a real run of 30 Dec 2026)
+# ---------------------------------------------------------------------------
+
+_IDS = "    ${ids}=    Get Page Ids"
+
+
+@pytest.mark.parametrize("check, asked", [
+    (["    Should Be True    len($ids) == 2"], "len(value) == 2"),
+    (["    Should Be True    len($ids) >= 2    msg=no second window"], "len(value) >= 2"),
+    (["    Length Should Be    ${ids}    2"], "len(value) == 2"),
+    (["    ${n}=    Get Length    ${ids}", "    Should Be Equal As Integers    ${n}    2"], "len(value) == 2"),
+])
+def test_a_window_that_opens_is_waited_for(check, asked):
+    code = ["    Click    id=open", _IDS, *check]
+    assert _added(*code) == [f"{_WAIT}Get Page Ids    ALL    ALL    ALL    validate    {asked}"]
+
+
+def test_one_window_more_than_before():
+    code = ["    ${before}=    Get Page Ids", "    Click    id=open", _IDS, "    Should Be True    len($ids) == len($before) + 1"]
+    assert _added(*code) == [f"{_WAIT}Get Page Ids    ALL    ALL    ALL    validate    len(value) == len($before) + 1"]
+    code = ["    ${before}=    Get Page Ids", "    ${n}=    Get Length    ${before}", "    Click    id=open", _IDS,
+            "    ${m}=    Get Length    ${ids}", "    Should Be True    $m == $n + 1"]
+    assert _added(*code) == [f"{_WAIT}Get Page Ids    ALL    ALL    ALL    validate    len(value) == $n + 1"]
+
+
+@pytest.mark.parametrize("name", ["${value}", "$value", "${ value }", "${my value}"])
+def test_a_variable_named_value_is_not_the_windows(name):
+    code = ["    ${value}=    Set Variable    ${2}", "    Click    id=open", _IDS, f"    Should Be True    len($ids) == {name}"]
+    assert _added(*code) == [f"{_WAIT}Get Page Ids    ALL    ALL    ALL    validate    len(value) == {name}"]
+    code = ["    Click    id=open", "    ${value}=    Get Page Ids", "    Should Be True    len($value) == 2"]
+    assert _added(*code) == [f"{_WAIT}Get Page Ids    ALL    ALL    ALL    validate    len(value) == 2"]
+
+
+@pytest.mark.parametrize("body", [
+    [_IDS, "    Switch Page    ${ids}[1]"],                                   # nothing is compared
+    [_IDS, "    Log    ${ids}"],
+    ["    ${ids}=    Get Page Ids    ACTIVE", "    Should Be True    len($ids) == 1"],
+    ["    Get Page Ids", "    Should Be True    len($ids) == 2"],
+    [_IDS, "    IF    len($ids) == 2", "        Log    a", "    END"],
+    ["    IF    $x", f"    {_IDS}", "    END", "    Should Be True    len($ids) == 2"],
+])
+def test_other_page_ids_are_left_alone(body):
+    assert _added(*body) == []
+
+
+def test_a_file_with_its_own_get_page_ids_is_left_alone():
+    code = _test(_IDS, "    Should Be True    len($ids) == 2") + "\n\n*** Keywords ***\nGet Page Ids\n    Log    a\n"
+    assert add_value_waits(code) == code
+
+
+# ---------------------------------------------------------------------------
 # The lines, as the pass checker knows them
 # ---------------------------------------------------------------------------
 
@@ -333,6 +388,125 @@ def test_a_text_that_only_looks_like_one_is_asked_for(value):
     "Wait Until Keyword Succeeds    30s    250ms    Get Element Count    a    ==    2",
     "Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    Click    a    ==    2",
     _held("Get Element Count    a    ==    0") + "    AND    Click    b",
+    _WAIT + "Get Page Ids    ACTIVE    ALL    ALL    validate    len(value) == 2",
+    _WAIT + "Get Page Ids    ALL    ALL    ALL    then    len(value)",
 ])
 def test_other_lines_are_no_value_wait(line):
     assert not is_value_wait(tuple(line.split("    ")))
+
+
+# ---------------------------------------------------------------------------
+# A read that got no change-wait waits for its own check instead (a real run of 30 Dec 2026: a calculator that answers after
+# 5 seconds, read twice; its test had no wait at all and read "9-4")
+# ---------------------------------------------------------------------------
+
+_KEYS = ["9", "-", "4", "="]
+_CALC = [{"keyword": "New Page", "value": "https://calc.test", "step_description": "Open the calculator"},
+         *[{"keyword": "Click", "element_description": f"button {key}", "step_description": f"Click {key}"} for key in _KEYS],
+         {"keyword": "Get Text", "element_description": "calculator screen", "value": "5", "step_description": "Check that the screen shows 5"},
+         *[{"keyword": "Click", "element_description": f"button {key}", "step_description": f"Click {key}"} for key in ["C", "6", "+", "3", "="]],
+         {"keyword": "Get Text", "element_description": "calculator screen", "value": "9", "step_description": "Check that the screen shows 9"}]
+_PATTERN = r"(?i)(?<![0-9a-z_]){}(?![0-9a-z_])"
+
+
+def _calculator(**marks) -> dict:
+    """What identify_elements makes of the plan; `marks`: element id -> what browser-service said about it."""
+    def run_tool(elements, url, query):
+        return {"status": "success", "locator_mapping": {
+            e["id"]: {"found": True, "best_locator": "css=.screen" if "screen" in e["description"] else f'text="{e["description"][-1]}"',
+                      **marks.get(e["id"], {})} for e in elements}}
+    return identify_elements([dict(step) for step in _CALC], "", run_tool=run_tool)
+
+
+_SEEN = {"elem_5": {"changed_by_action": "elem_4"}, "elem_10": {"changed_by_action": "elem_9", "came_back": True}}
+
+
+def test_a_refused_change_wait_becomes_a_wait_for_the_tests_own_check():
+    result = _calculator(**_SEEN)
+    assert result["change_waits"] == [] and not any("wait_for_value" in step for step in result["steps"])  # the writer never sees it
+    waits = awaited_values(result["plan_steps"])
+    assert waits == (("css=.screen", "5", "30s", "refused"), ("css=.screen", "9", "30s", "refused"))
+    body = ["    Click    text=\"=\"", "    ${a}=    Get Text    css=.screen", f"    Should Match Regexp    ${{a}}    {_PATTERN.format(5)}",
+            "    Click    text=\"=\"", "    ${b}=    Get Text    css=.screen", f"    Should Match Regexp    ${{b}}    {_PATTERN.format(9)}"]
+    assert _added(*body, awaited=waits) == [f"{_WAIT}Get Text    css=.screen    matches    {_PATTERN.format(n)}" for n in (5, 9)]
+
+
+@pytest.mark.parametrize("marks", [
+    {},                                                    # nothing changed late
+    {"elem_10": {"came_back": True}},
+    {"elem_5": {"changed_by_action": "elem_4"}},           # it has its change-wait
+])
+def test_a_plan_whose_change_waits_stand_waits_for_nothing_more(marks):
+    result = _calculator(**marks)
+    assert awaited_values(result["plan_steps"]) == ()
+    assert len(result["change_waits"]) == ("elem_5" in marks)
+
+
+_READ = "    ${a}=    Get Text    ${bar}"
+
+
+def _refused(value: str, sentence: str = "Check the message") -> tuple:
+    return awaited_values([_step(sentence, value, "Get Text", wait_for_value=True)])
+
+
+@pytest.mark.parametrize("read", [
+    [_READ, "    Should Not Contain    ${a}    Error"],
+    ["    Get Text    ${bar}    not contains    Error"],
+    ["    Get Text    ${bar}    !=    Error"],
+    ["    Get Text    ${bar}    should not be    Error"],
+    ["    Get Text    ${bar}    validate    'Error' not in value"],
+    [_READ, "    Should Be Equal    ${a}    ${nothing}"],
+    [_READ, "    Should Match Regexp    ${a}    ^$"],
+    [_READ, "    Should Match Regexp    ${a}    ^(?!.*Error)"],
+])
+def test_an_error_that_goes_away_by_itself_is_not_waited_out(read):
+    """The page showed "Error, card refused" for 4 seconds: with the wait the test was green (tried, 30 Dec 2026)."""
+    assert _added(*read, awaited=_refused("Error")) == []
+    assert len(_added(*read, awaited=_refused("Error", "Wait until the error is gone"))) == 1  # control: the plan asked to
+
+
+@pytest.mark.parametrize("read", [
+    ["    Get Text    ${bar}    !=    ${nothing}"], ["    Get Text    ${bar}    ==    Saved"], ["    Get Text    ${bar}    *=    Saved"],
+    ["    Get Text    ${bar}    should be    Saved"], [_READ, "    Should Contain    ${a}    Saved"], [_READ, "    Should Match Regexp    ${a}    (?i)saved"],
+])
+def test_a_text_that_must_come_is_still_waited_for(read):
+    assert len(_added(*read, awaited=_refused("Saved"))) == 1
+
+
+def test_the_check_that_the_text_comes_waits_beside_the_one_that_it_is_not_there():
+    body = [_READ, "    Should Not Contain    ${a}    Saved", "    Click    id=save", "    ${b}=    Get Text    ${bar}", "    Should Contain    ${b}    Saved"]
+    code = add_value_waits(_test(*body), _refused("Saved"))
+    assert code.split("\n")[-3:-1] == [f"    {_WAIT}Get Text    ${{bar}}    contains    Saved", "    ${b}=    Get Text    ${bar}"]
+    assert code.count(_WAIT) == 1
+    # the only check that comes is of another step: it does not wait for this one
+    assert _added(*body[:3], "    ${b}=    Get Text    ${bar}", "    Should Contain    ${b}    Done", awaited=_refused("Saved")) == []
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_the_limit_the_request_names_stays(order):
+    """"Wait up to 2 minutes until it shows Done", then "Check that it shows Done": both mean the first read."""
+    waits = (awaited_values([_step("Wait up to 2 minutes until it shows Done", "Done", "Get Text")]) + _refused("Done"))[::order]
+    body = [_READ, "    Should Contain    ${a}    Done"]
+    assert _added(*body, awaited=waits) == [_WAIT.replace("30s", "120s") + "Get Text    ${bar}    contains    Done"]
+
+
+def test_a_read_in_a_loop_does_not_wait_for_a_check_below_it():
+    """Each try of the calendar loop waited 30 seconds for the last month: 93 seconds for 2 clicks (tried, 30 Dec 2026)."""
+    loop = ["    FOR    ${i}    IN RANGE    10", f"    {_READ}", "        ${ok}=    Run Keyword And Return Status    Should Contain    ${a}    March 2027",
+            "        IF    ${ok}    BREAK", "        Click    id=next", "    END"]
+    check = "    Should Contain    ${a}    March 2027"
+    for waits in (_refused("March 2027"), awaited_values([_step("Wait until the title shows March 2027", "March 2027", "Get Text")])):
+        assert _added(*loop, check, awaited=waits) == []
+        assert _added("    IF    ${flag}", f"    {_READ}", "    END", check, awaited=waits) == []
+        assert _added(_READ, "    IF    ${flag}", f"    {check}", "    END", awaited=waits) == []
+        # its own block, in a loop too
+        assert len(_added(_READ, check, awaited=waits)) == 1
+        assert len(_added("    FOR    ${i}    IN RANGE    2", f"    {_READ}", f"    {check}", "    END", awaited=waits)) == 1
+
+
+@pytest.mark.parametrize("option, waits", [("collapse_spaces=True", 0), ("strip_spaces=True", 0), ("ignore_case=True", 1), ("msg=x", 1)])
+def test_a_check_that_forgives_spaces_gives_no_wait(option, waits):
+    """The wait compares as written: a right page would cost the whole 30 seconds. (`ignore_case` stays: a stated limit.)"""
+    body = [_READ, f"    Should Contain    ${{a}}    March 2027    {option}"]
+    assert len(_added(*body, awaited=_refused("March 2027"))) == waits
+    assert len(_added(*body, awaited=_refused("March 2027", "Wait until it shows March 2027"))) == 1  # control: the plan asked to

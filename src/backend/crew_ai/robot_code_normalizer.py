@@ -35,13 +35,14 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies twenty-one smaller deterministic rules defined
+The same cleanup step also applies twenty-four smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
 `rewrite_visibility_checks_to_wait`, `rewrite_keyword_names`, `rewrite_select_text_reads`,
-`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `rewrite_check_expressions`, `read_short_numbers`, `drop_empty_names`,
+`rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `read_loop_texts`, `rewrite_check_expressions`, `read_short_numbers`,
+`drop_empty_names`,
 `rewrite_empty_loop_checks`, `drop_one_element_reads`,
 `rewrite_should_be_true_messages`, `rewrite_row_click_loops`, `rewrite_opening`, `rewrite_dialog_lines`, and with the plan
-`type_planned_texts`, `make_upload_file`, `read_box_states`, `check_unread_texts` and `add_value_waits`.
+`type_planned_texts`, `click_to_download`, `refuse_unfound_checks`, `make_upload_file`, `read_box_states`, `check_unread_texts` and `add_value_waits`.
 The org-secret rules have their own section: `link_secret_fields` (right after the keyword names, #166),
 `rewrite_secret_fills` (last, #131), `restore_secret_placeholders` (for the repair LLM) and
 `typed_secret_names` (the workflow's secret-not-typed signal).
@@ -87,12 +88,14 @@ from keyword import iskeyword
 
 from src.backend.core.pass_quality import (
     _COUNTERS,
+    _OPERATORS,
     PAGE_COUNT_NOTE,
     ROW_CLICK_CHECK,
     ROW_CLICK_FLAG,
     ROW_CLICK_FLAG_OFF,
     ROW_CLICK_FLAG_ON,
     ROW_CLICK_LINES,
+    UNFOUND_MESSAGE,
     UNREAD_TEXT_MESSAGE,
     _whole_numbers,
     check_pass_quality,
@@ -810,7 +813,7 @@ def _canon_locator(value: str | None) -> str | None:
 
 def _mentions_variable(text: str, canon: str) -> bool:
     """True when `text` holds a braced reference whose name compares equal to
-    `canon` — `${x}`, `@{x}`, `&{x}`, `%{x}`, also `${x}[0]`, `${x.attr}` or
+    `canon` — `${x}`, `@{x}`, `&{x}`, `%{x}`, also `${x}[0]`, `${x.attr}`, `${x + 1}` or
     `${ X }` — or `$x` in an expression, and whenever it holds a variable
     nested inside another (`${x${EMPTY}}`), whose name may resolve to `x`. It
     does not see a name Robot builds from text (`@x`, `RF_VAR_x`, `\\x24x`,
@@ -820,7 +823,7 @@ def _mentions_variable(text: str, canon: str) -> bool:
     if _NESTED_VARIABLE_RE.search(text):
         return True
     for ref in _VARIABLE_REF_RE.findall(text):
-        if canon in (_canon_variable(ref), _canon_variable(re.split(r"[.\[]", ref, maxsplit=1)[0])):
+        if canon in (_canon_variable(ref), _canon_variable(re.split(r"[^\w\s]", ref, maxsplit=1)[0])):
             return True
     return any(_canon_variable(name) == canon for name in _EXPRESSION_VAR_RE.findall(text))
 
@@ -1135,6 +1138,7 @@ _OLD_CALLS: dict[str, tuple[str | int, ...]] = {
     "selectfromlistbyindex": ("Select Options By", 0, "index", 1),
     "mouseover": ("Hover", 0),
     "scrollelementintoview": ("Scroll To Element", 0),
+    "doubleclickelement": ("Click With Options", 0, "clickCount=2"),
     "getwebelement": ("Get Element", 0),
     "getwebelements": ("Get Elements", 0),
     "getlocation": ("Get Url",),
@@ -1158,6 +1162,8 @@ _OLD_CALLS: dict[str, tuple[str | int, ...]] = {
 # An argument given by its SeleniumLibrary name: Browser's arguments have other names.
 _OLD_NAMED_ARGUMENT_RE = re.compile(
     r"(?:locator|password|file_path|modifier|clear|expected|message|ignore_case|error|url|title)=")
+# What `Click With Options` takes and `Click` does not.
+_CLICK_OPTION_RE = re.compile(r"(?:clickCount|delay|position_x|position_y|force|noWaitAfter|trial)=")
 # `Click Button    Submit`: SeleniumLibrary looks for an id, a name or the words, Browser for a <Submit> tag.
 _BARE_WORDS_RE = re.compile(r"[A-Za-z][\w -]*")
 # A locator Browser cannot read (Playwright raises on each): a SeleniumLibrary strategy with `:`, or one that is no
@@ -1205,6 +1211,8 @@ def _line_cells(line: str) -> list[str]:
 
 def _old_call_line(step: _Step, resolved: list[str | None]) -> str | None:
     """The step's line with the Browser call, or None when it is no old call or would change its meaning."""
+    if step.keyword == "click" and step.prefix in _BROWSER_PREFIXES and any(map(_CLICK_OPTION_RE.match, step.args[1:])):
+        return _rebuild(step, "Click With Options")
     call = _OLD_CALLS.get(_squash(step.keyword))
     if call is None or step.prefix not in ("", "browser", "seleniumlibrary"):
         return None
@@ -1224,7 +1232,7 @@ def _old_call_line(step: _Step, resolved: list[str | None]) -> str | None:
 def rewrite_keyword_names(robot_code: str) -> str:
     """Write a SeleniumLibrary call as the Browser call with the same meaning (`Click Element    id=a` ->
     `Click    id=a`), `Library    SeleniumLibrary` as `Library    Browser`, and import `String` when one of its
-    keywords is used.
+    keywords is used. A `Click` with an option it does not have (`clickCount=2`) becomes `Click With Options`.
 
     The library of every generated test is Browser, so an old name fails `robot --dryrun` and costs a repair call.
     `_OLD_CALLS` maps argument by argument. Left alone, for the dryrun to refuse: another number of arguments, an
@@ -1252,7 +1260,7 @@ def rewrite_keyword_names(robot_code: str) -> str:
             line = _old_call_line(step, resolved)
             if line is not None:
                 rewrites[step.line_no] = line
-                names |= {step.keyword, _OLD_CALLS[_squash(step.keyword)][0]}
+                names |= {step.keyword, _OLD_CALLS.get(_squash(step.keyword), ("Click With Options",))[0]}
     for line_no, cells in rows:
         if (cells[0].lower() == "library" and cells[1:2] == ["SeleniumLibrary"]
                 and not {"AS", "WITH NAME"} & set(cells) and not _is_continued_below(suite.lines, line_no)):
@@ -1517,8 +1525,10 @@ def rewrite_select_text_reads(robot_code: str) -> str:
 _TYPING_KEYWORDS = frozenset({"fill text", "clear text", _TYPE_TEXT})
 # The keyword a typed-value read is rewritten to.
 _GET_PROPERTY = "Get Property"
-# Set Variable: the shared reader trusts BuiltIn's meaning of it (_follow).
-_TYPED_READ_GUARD = ("Get Attribute", _GET_PROPERTY, "Fill Text", "Clear Text", "Type Text", "Set Variable")
+# Set Variable: the shared reader trusts BuiltIn's meaning of it (_follow); Should Be True: so does _CONDITION_LINE_RE.
+_TYPED_READ_GUARD = ("Get Attribute", _GET_PROPERTY, "Fill Text", "Clear Text", "Type Text", "Set Variable", "Should Be True")
+# A line whose `$name` is a variable in a condition (`len($v) > 0`), never an argument Fill Secret could get.
+_CONDITION_LINE_RE = re.compile(r"^[ \t]+(?:BuiltIn\.)?Should Be True(?: {2}|\t).*", re.IGNORECASE | re.MULTILINE)
 # Browser's two secret keywords, compared case-folded without spaces or underscores.
 _SECRET_KEYWORDS = ("fillsecret", "typesecret")
 
@@ -1552,7 +1562,7 @@ def _proves_a_field(step: _Step) -> bool:
     return True
 
 
-def _typed_value_rewrites(suite: _Suite) -> dict[int, str]:
+def _typed_value_rewrites(suite: _Suite, fields: set[str]) -> dict[int, str]:
     """line number -> rewritten line, for every Get Attribute read the typed-value rule accepts."""
     rewrites = {}
     for test in suite.tests:
@@ -1560,10 +1570,12 @@ def _typed_value_rewrites(suite: _Suite) -> dict[int, str]:
             continue
         resolved = _follow(test, suite.variables)
         typed: set[str] = set()
+        clicked = False
         for i, step in enumerate(test.steps):
             args = resolved[i]
             if step.setting or step.prefix not in _BROWSER_PREFIXES or step.continued or not args:
                 continue
+            clicked = clicked or step.keyword in _DIALOG_CLICKS
             if step.keyword in _TYPING_KEYWORDS:
                 locator = _canon_locator(args[0])
                 if locator is not None and _proves_a_field(step):
@@ -1571,7 +1583,7 @@ def _typed_value_rewrites(suite: _Suite) -> dict[int, str]:
                 continue
             if (step.keyword == "get attribute" and len(step.args) >= 2
                     and step.args[1] in ("value", "attribute=value")
-                    and _canon_locator(args[0]) in typed):
+                    and (_canon_locator(args[0]) in typed or clicked and args[0] and _field_key(args[0]) in fields)):
                 rewrites[step.line_no] = _rebuild(
                     step, _GET_PROPERTY,
                     replace_second_arg="property=value" if step.args[1] == "attribute=value" else None,
@@ -1579,9 +1591,15 @@ def _typed_value_rewrites(suite: _Suite) -> dict[int, str]:
     return rewrites
 
 
-def rewrite_typed_value_reads(robot_code: str) -> str:
+def rewrite_typed_value_reads(robot_code: str, fields=()) -> str:
     """Rewrite `Get Attribute    <L>    value` to `Get Property    <L>    value`
-    when the same test typed into <L> earlier — a read that cannot see the typing.
+    when the same test typed into <L> earlier, or clicked anything and <L> is a text field — a read that cannot
+    see what the field shows now.
+
+    `fields`: the locators the plan proves to be text fields (element_identification.text_fields). A script may fill
+    one after any click (a day in a calendar), and only in the property. There the property is always the text the
+    field shows, so a click that changed nothing costs nothing. Without a click before it, the read stays: it may
+    want the start value.
 
     The `value` ATTRIBUTE is the field's initial value; what the test typed
     lives in the `value` PROPERTY. So after `Fill Text    <L>    NewYork`,
@@ -1606,7 +1624,7 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
     keyword / `Set Variable`, catch errors, use pipe-separated lines, name a
     *** Variables *** entry through another variable, hold a scoped `Set …
     Variable`, `Import Variables`, `Import Resource`, `Set Selector Prefix` or
-    `VAR` anywhere, hold a `$` that starts no variable, an escaped `\\${`, any
+    `VAR` anywhere, hold a `$` that starts no variable (but `$name` on a `Should Be True` line), an escaped `\\${`, any
     `%` or any backslash but a `\\#`'s and `_ANY_SPACE`'s, or name Fill Secret or Type Secret in any cell (a
     step, a wrapper's argument, a keyword definition or a setting; matched as
     Robot matches keyword names, case-folded, so any prefix counts: a library
@@ -1627,8 +1645,9 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
     if "getattribute" not in re.sub(_SPACE_UNDERSCORE, "", robot_code.lower()):
         return robot_code
     # `\#` is only the text `#` (normalize_robot_code writes it); a backslash before it stays a backslash here.
-    if (_BARE_OR_ESCAPED_DOLLAR_RE.search(robot_code) or "%" in robot_code
-            or "\\" in robot_code.replace("\\#", "#").replace(_ANY_SPACE, " ")):
+    unconditioned = _CONDITION_LINE_RE.sub(lambda line: re.sub(r"\$(?=[A-Za-z_])", "", line[0]), robot_code)
+    if (_BARE_OR_ESCAPED_DOLLAR_RE.search(unconditioned) or "%" in robot_code
+            or "\\" in robot_code.replace("\\#", "#").replace(_ANY_SPACE[:-1], " ")):
         return robot_code  # a secret form ($name, %NAME) or a Robot escape that builds one: the read would log it
     if _names_secret_keyword(robot_code) or _SECRET_PLACEHOLDER_RE.search(robot_code):
         # Fill Secret / Type Secret, whatever its arguments — or a `{{NAME}}` placeholder that the secret rewrite
@@ -1638,7 +1657,7 @@ def rewrite_typed_value_reads(robot_code: str) -> str:
     if suite is None:
         return robot_code
     return _apply_rewrites(
-        robot_code, suite, _typed_value_rewrites(suite), _TYPED_READ_GUARD,
+        robot_code, suite, _typed_value_rewrites(suite, {_field_key(locator) for locator in fields}), _TYPED_READ_GUARD,
         "Typed value normalizer", "Get Attribute … value line(s)", _GET_PROPERTY,
     )
 
@@ -1666,6 +1685,10 @@ _WORD_CLASS = "[0-9a-z_]"
 # A space of the literal, as it stands in the file (Robot makes it `[^\S\r\n]+`): any space of one line, a `&nbsp;` or
 # several included. A line break is no space: "Qty 2" above "Items per page" does not say "2 items".
 _ANY_SPACE = r"[^\\S\\r\\n]+"
+_MAYBE_SPACE = _ANY_SPACE[:-1] + "*"
+# An amount behind its currency sign. Shops write one price as "$1698", "$ 1698.00" or "€1698,00"; "$1698.50" is another.
+_AMOUNT_RE = re.compile(r"([$\u00a2-\u00a5\u0e3f\u20a0-\u20c0])\s*([0-9]+(?:[.,][0-9]+)*?)(?:[.,]00)?(?![.,]?[0-9])")
+_NO_CENTS = "(?:[.,]00?)?(?![.,]?[0-9])"  # "$1698.0" is a float a page printed
 
 
 def _is_word_char(char: str) -> bool:
@@ -1675,8 +1698,15 @@ def _is_word_char(char: str) -> bool:
 def _whole_word_pattern(literal: str) -> str:
     """`(?i)` + a not-a-word-before guard + the literal with its metacharacters as one-character classes and its spaces
     as `_ANY_SPACE` + a not-a-word-after guard; each guard only on a side where the literal itself ends in a word
-    character."""
-    body = "".join(_ANY_SPACE if c.isspace() else f"[{c}]" if c in _CLASS_ESCAPED else c for c in literal)
+    character. An amount (_AMOUNT_RE) may have a space behind its sign and `.00` behind its number, and no other decimals."""
+    def spelled(text: str) -> str:
+        return "".join(_ANY_SPACE if c.isspace() else f"[{c}]" if c in _CLASS_ESCAPED else c for c in text)
+
+    body, at = "", 0
+    for amount in _AMOUNT_RE.finditer(literal):
+        body += spelled(literal[at:amount.start()] + amount[1]) + _MAYBE_SPACE + spelled(amount[2]) + _NO_CENTS
+        at = amount.end()
+    body += spelled(literal[at:])
     head = f"(?<!{_WORD_CLASS})" if _is_word_char(literal[0]) else ""
     tail = f"(?!{_WORD_CLASS})" if _is_word_char(literal[-1]) else ""
     return "(?i)" + head + body + tail
@@ -1792,7 +1822,8 @@ def rewrite_text_checks_whole_word(robot_code: str) -> str:
     "Contained" as `CONTAINED`, and Get Text returns `innerText`). PATTERN is `(?i)` + LITERAL + a guard on each
     end where LITERAL ends in a word character: `(?<![0-9a-z_])` before, `(?![0-9a-z_])` after. Each of
     `. * + ? ( ) | $` in LITERAL is written as a one-character class (`[.]`), a space as `_ANY_SPACE` (any space
-    of one line, never a line break), every other character as is.
+    of one line, never a line break), every other character as is. `$1698` also finds "$ 1698.00", never "$1698.50"
+    (_AMOUNT_RE).
     Example: `Should Contain    ${status}    Active    ignore_case=True` becomes `Should Match
     Regexp    ${status}    (?i)(?<![0-9a-z_])Active(?![0-9a-z_])    msg='${status}' does not contain 'Active'
     (whole words, any letter case)    values=False` — the failure message keeps Should Contain's shape.
@@ -1849,6 +1880,62 @@ def rewrite_text_checks_whole_word(robot_code: str) -> str:
         robot_code, suite, rewrites, _TEXT_CHECK_GUARD,
         "Text check normalizer", "Should Contain line(s)", f"{_SHOULD_MATCH_REGEXP} (whole words, any letter case)",
     )
+
+
+def _loop_text_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number -> the line with `collapse_spaces=True`, for each text a loop of tries waits for (read_loop_texts)."""
+    rewrites = {}
+    for test in suite.tests:
+        paths = None if _is_templated(test) else _block_paths(test.steps)
+        if paths is None:
+            continue
+        texts = _text_variables(suite, test)
+        # A loop that uses its counter reads another row each time: its text may stand across a line break.
+        tries = {i for i, step in enumerate(test.steps) if _is_marker(step, "FOR") and step.args[1:2] == ["IN RANGE"]
+                 and not any(_mentions_variable(cell, _canon_variable(step.args[0][2:-1]))
+                             for inner, path in zip(test.steps, paths) if i in path for cell in inner.args)}
+        checks = []  # (step, what it compares, does it end a try)
+        for step, path in zip(test.steps, paths):
+            wrapped = step.keyword == "run keyword and return status"
+            cells = step.args[wrapped:]
+            if (step.setting or step.continued or step.prefix not in _BUILTIN_PREFIXES or _is_continued_below(suite.lines, step.line_no)
+                    or (_canon_keyword(step.args[0]) if wrapped and step.args else step.keyword) != "should contain"
+                    or len(cells) not in (2, 3) or cells[2:] not in ([], ["ignore_case=True"]) or _names_an_argument(cells[1])):
+                continue
+            name = _SCALAR_CELL_RE.fullmatch(cells[0])
+            # Without a space, and no variable that may hold one, there is nothing to read in another way.
+            if name and _canon_variable(name[1]) in texts and re.search(r"\s|\{", cells[1]):
+                checks.append((step, (_canon_variable(name[1]), cells[1]), wrapped and not tries.isdisjoint(path)))
+        awaited = {what for _, what, ends_a_try in checks if ends_a_try}
+        for step, what, _ in checks:
+            if what in awaited:
+                at = step.arg_idx[-1]
+                rewrites[step.line_no] = "".join([*step.parts[:at + 1], step.parts[at - 1], "collapse_spaces=True", *step.parts[at + 1:]]) + step.eol
+    return rewrites
+
+
+def read_loop_texts(robot_code: str) -> str:
+    """Let a loop that clicks until a text is shown see it whatever kind of space the page writes.
+
+        ${reached}=    Run Keyword And Return Status    Should Contain    ${month}    December 2027    ignore_case=True    collapse_spaces=True
+
+    A calendar wrote "December&nbsp;2027": 50 clicks, and a red test (30 Dec 2026). `rewrite_text_checks_whole_word` cures
+    that where it can follow the test; it cannot follow one with a loop. Robot makes every run of white space one plain
+    space on both sides, U+00A0 too, so a text that was found before still is, also as a part of a word.
+    The line inside a `FOR … IN RANGE` and each check of the same text of the same variable below it get the cell: two answers
+    to one question would click on, or fail after the loop.
+    Left alone: a text without a space, a variable that is not only read from the page, a loop over rows, also by its counter
+    (its text may stand across a line break of the row: "Qty 2" above "Items" is not "2 items"), any other cell on the line,
+    templated tests, user keywords, files with a TRY. Idempotent.
+    """
+    squashed = _squash(robot_code or "")
+    if "runkeywordandreturnstatus" not in squashed or "inrange" not in squashed or "language:" in squashed:
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(robot_code, suite, _loop_text_rewrites(suite), ("Get Text", "Should Contain", "Run Keyword And Return Status"),
+                           "Loop text", "check(s)", "read any kind of space (signal: loop-text)")
 
 
 _BOX_STATES = {"true": True, "checked": True, "false": False}
@@ -2053,6 +2140,71 @@ def _texts_as_numbers(expression: str, texts: set[str]) -> str:
         for i, (a, b, name) in enumerate(reads) if f"RF_READ_{i}" in beside])
 
 
+def _is_arithmetic(node: ast.expr, numbers: set[str]) -> bool:
+    """A sum made of numbers, of names in `numbers` and of `float(…)`, `sum(…)` of one name, and nothing else."""
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)) and all(
+            _is_arithmetic(side, numbers) for side in (node.left, node.right))
+    if isinstance(node, ast.Call):
+        return (isinstance(node.func, ast.Name) and node.func.id in ("float", "sum") and not node.keywords
+                and len(node.args) == 1 and isinstance(node.args[0], ast.Name))
+    return _is_number(node) or (isinstance(node, ast.Name) and node.id in numbers)
+
+
+def _parse_numbers(expression: str, numbers: set[str]) -> tuple[ast.expr | None, set[str]]:
+    """The expression's tree, each `${x}` and `$x` a name of the same length, and those names that stand for a number."""
+    names = {f"_{name}__": name for name in _BRACED_NAME_RE.findall(expression)}
+    names |= {f"_{name}": name for name in _EXPRESSION_VAR_RE.findall(expression)}
+    try:
+        tree = ast.parse(_BRACED_NAME_RE.sub(r"_\1__", expression).replace("$", "_"), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None, set()
+    return tree, {shown for shown, name in names.items() if _canon_variable(name) in numbers}
+
+
+def _sums(steps: list[_Step]) -> tuple[set[str], set[str]]:
+    """(the variables that hold a decimal number wherever the test sets them, those of them that an `Evaluate` computed
+    from others)."""
+    numbers, computed, others = set(), set(), set()
+    for step in steps:
+        read = step.keyword == "convert to number"
+        if step.keyword == "evaluate" and step.args and not step.continued:
+            tree, known = _parse_numbers(step.args[0], numbers)
+            read = isinstance(tree, ast.Call) and isinstance(tree.func, ast.Name) and tree.func.id == "float"
+            if isinstance(tree, ast.BinOp) and _is_arithmetic(tree, known):
+                computed.update(step.assigns)
+                read = True
+        (numbers if read and step.scalar_assign else others).update(step.assigns)
+    return numbers - others, computed - others
+
+
+def _with_rounding(expression: str, numbers: set[str], computed: set[str]) -> str:
+    """`${a} == ${b} * 10` on decimals -> `abs(${a} - (${b} * 10)) <= min(1e-5, 1e-9 * abs(${a}))`.
+
+    A page shows rounded numbers, and Python's own sums are off in the 17th digit (0.1 + 0.2 is no 0.3): 62.1371192237 is
+    not 10 * 6.2137119224. One part in a billion is less than anybody means by "equal", and the fixed limit keeps whole
+    numbers and money exact at any size: 20 and 21, 19.99 and 20.00, 1000000000.01 and 1000000000.02 stay different.
+    Only one `==` as the whole expression, with a computed side, every name on both sides a decimal number of this test; a
+    `round(…)` has its own rounding, and a part of 0 is 0: `… == 0` stays."""
+    tree, known = _parse_numbers(expression, numbers)
+    if not (isinstance(tree, ast.Compare) and len(tree.ops) == 1 and isinstance(tree.ops[0], ast.Eq)):
+        return expression
+    sides = (tree.left, tree.comparators[0])
+    if any(_is_number(side) and not ast.literal_eval(side) for side in sides):
+        return expression
+    summed = {f"_{name}{end}" for name in _VARIABLE_USE_RE.findall(expression) for name, end in ((name[0], "__"), (name[1], ""))
+              if name and _canon_variable(name) in computed}
+    if not all(_is_arithmetic(side, known) for side in sides) or not any(
+            isinstance(side, ast.BinOp) or (isinstance(side, ast.Call) and side.func.id == "sum")
+            or (isinstance(side, ast.Name) and side.id in summed) for side in sides):
+        return expression
+    source = expression.encode()  # ast counts in bytes
+    left, right = (source[side.col_offset:side.end_col_offset].decode() for side in sides)
+    size = min(left, right, key=len)
+    right = f"({right})" if isinstance(sides[1], ast.BinOp) else right
+    return f"abs({left} - {right}) <= min(1e-5, 1e-9 * abs({size}))"
+
+
 def _inner_scope_names(tree: ast.AST) -> set[str]:
     """The names read in a lambda's body or in a comprehension (its first list excepted): there Python sees neither
     Robot's variables nor the modules Robot imports by name."""
@@ -2190,7 +2342,7 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
     for test in suite.tests:
         if _is_templated(test):
             continue
-        texts = _text_variables(suite, test)
+        texts, sums = _text_variables(suite, test), _sums(test.steps)
         for step in test.steps:
             if step.setting or step.continued or _is_continued_below(suite.lines, step.line_no) or not step.args:
                 continue
@@ -2204,7 +2356,7 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
                 modules = next((arg for arg in step.args if arg.startswith("modules=")), "")
                 cell = _text_in_a_row(_read_as_text(step.args[0], texts))
                 if step.keyword == "should be true":
-                    cell = _texts_as_numbers(cell, texts)
+                    cell = _with_rounding(_texts_as_numbers(cell, texts), *sums)
                 cell = _double_escapes(_bind_inner_names(cell, modules))
             if cell is not None and cell != step.args[at]:
                 parts = list(step.parts)
@@ -2222,11 +2374,12 @@ def _check_expression_rewrites(suite: _Suite) -> dict[int, str]:
 def rewrite_check_expressions(robot_code: str) -> str:
     """Write a check's Python expression and its regular expression so that Robot hands Python what the test means.
 
-    Five faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
+    Six faults `robot --dryrun` cannot see, each only for a variable whose every value in the test is a plain
     `Get Text` / `Get Title` / `Get Url` read (always a text), except where noted:
     - the variable in quotes, pasted in as code or without its sign (`"$x"`, `'${x}'`, `${x}.lower()`, `len(x)`)
       becomes `$x`, the value itself: `'undefined' not in "$x"` compares with the two characters `$x` and always passes;
     - `$x` beside a number in a `Should Be True` is read as a number first: `$x != 0` passes on a page that shows 0;
+    - a computed sum of decimals that must be equal to another number may differ by the rounding (`_with_rounding`);
     - any variable or module read inside a generator or a lambda, where Python cannot see it, is handed in through one
       `(lambda x: …)($x)`;
     - a text looked for in a list of whole rows is looked for in each row (`_text_in_a_row`; no page read needed);
@@ -2466,13 +2619,16 @@ _ANY_ROW_LOOP_RE = re.compile("\n".join((
     r"FOR\t\$\{(?P<row>\w+)\}\tIN\t@\{(?P=rows)\}",
     r"\$\{(?P<text>\w+)\} ?=?\tGet Text\t\$\{(?P=row)\}",
     r"(?:Continue For Loop If\tlen\(\$(?P=text)\.strip\(\)\) == 0\n)?"
-    r"\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\tShould Contain\t\$\{(?P=text)\}\t[^\t\n]+(?:\tignore_case=True)?",
-    r"IF\t\$\{(?P=status)\}",
+    r"(?:\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\tShould Contain\t\$\{(?P=text)\}\t[^\t\n]+(?:\tignore_case=True)?\n"
+    r"IF\t\$\{(?P=status)\}"
+    # `"Combination Pliers".lower() in $text.lower()`
+    r"""|IF\t(?P<quote>["'])(?P<said>(?:(?!(?P=quote))[^\\{}\t\n])+)(?P=quote)(?:\.(?P<said_case>lower|upper|casefold)\(\))?"""
+    r" in \$(?P=text)(?:\.strip\(\))?(?:\.(?P<row_case>lower|upper|casefold)\(\))?(?:\.strip\(\))?)",
     r"\$\{(?P=found)\} ?=?\tSet Variable\t(?:\$\{True\}|True)",
     r"(?:BREAK\n)?END",
     "END",
     r"Should Be True\t(?:\$\{(?P=found)\}|\$(?P=found))(?:\tmsg=[^\t\n]+)?")))
-_ANY_ROW_LOOP_STEPS = range(10, 13)  # without and with the blank-row skip and the BREAK
+_ANY_ROW_LOOP_STEPS = range(9, 13)  # without and with the blank-row skip, the status and the BREAK
 _ONE_ELEMENT_GUARD = ("Get Text", "Get Elements", "Set Variable", "Should Contain", "Should Be True")
 _QUOTED_IN_VALUE_RE = re.compile(r"""(["'])([^"'$\\]+)\1 in value""")
 # A locator that names one element by its form: there a read of one element is right.
@@ -2482,15 +2638,24 @@ _ONE_COMPOUND_RE = re.compile(rf"(?:{_SIMPLE_SELECTOR})++")
 _PLAIN_CSS_RE = re.compile(r"(?:\[[^\[\]]*\]|[\w.#>+~ -])+")
 
 
-def _any_row_check(suite: _Suite, test: _Test, i: int) -> int | None:
-    """The index of the `Should Contain` line when step `i` is the `Get Elements` of a loop that looks for one text in its
-    rows and the test fails unless a row holds it (`_ANY_ROW_LOOP_RE`, no other line between); else None."""
+def _can_be_in_a_row(said: str, said_case: str | None, row_case: str | None) -> bool:
+    """Is an IF's text one a row can hold, in the letter case both sides are brought to? `"Pliers" in $text.lower()` is never
+    true, and `"Pliers".lower() in $text` looks for another text."""
+    return (said == said.strip() and said_case in (None, row_case)
+            and (row_case is None or said_case is not None or getattr(said, row_case)() == said))
+
+
+def _any_row_check(suite: _Suite, test: _Test, i: int, resolved: list[list[str | None]] | None = None) -> tuple[str, str | None] | None:
+    """The text as written, and its value in `resolved`, when step `i` is the `Get Elements` of a loop that looks for one text
+    in its rows and the test fails unless a row holds it (`_ANY_ROW_LOOP_RE`, no other line between); else None.
+    The one reader of such loops: the plan check, the wait and the dropped read all ask it."""
     for count in _ANY_ROW_LOOP_STEPS:
         steps = test.steps[i:i + count]
         loop = _ANY_ROW_LOOP_RE.fullmatch("\n".join("\t".join(_line_cells(suite.lines[step.line_no])) for step in steps))
         if not loop:
             continue
-        if len({_canon_variable(name) for name in loop.groupdict().values()}) < len(loop.groupdict()):
+        names = [loop[group] for group in ("rows", "found", "row", "text", "status") if loop[group]]
+        if len({_canon_variable(name) for name in names}) < len(names):
             return None  # one name for two things: a row's text in the flag makes the check pass
         # A line Robot runs that the reader dropped, or a `...` line, changes what the loop does.
         first, last = steps[0].line_no, steps[-1].line_no
@@ -2498,8 +2663,11 @@ def _any_row_check(suite: _Suite, test: _Test, i: int) -> int | None:
         if (any(line.strip() and not line.strip().startswith("#") and n not in shown
                 for n, line in enumerate(suite.lines[first:last], first)) or _is_continued_below(suite.lines, last)):
             return None
+        if loop["said"]:
+            return (loop["said"],) * 2 if _can_be_in_a_row(loop["said"], loop["said_case"], loop["row_case"]) else None
         at = next(n for n in range(i, i + count) if test.steps[n].keyword == "run keyword and return status")
-        return None if _names_an_argument(test.steps[at].args[2]) else at
+        cell = test.steps[at].args[2]
+        return None if _names_an_argument(cell) else (cell, resolved and resolved[at][2])
     return None
 
 
@@ -2507,8 +2675,8 @@ def any_row_loops(robot_code: str) -> list[tuple[str, str, str]]:
     """(flag, the loop's own locator, the text it looks for) of each loop _any_row_check accepts: two loops share the names
     `${element}` and `${text}`, not their locators. [] for a file the reader refuses."""
     suite = _parse_suite(robot_code)
-    return [(f"${{{test.steps[i + 1].assigns[0]}}}", test.steps[i].args[0], test.steps[at].args[2]) for test in (suite.tests if suite else ())
-            for i in range(len(test.steps)) if (at := _any_row_check(suite, test, i)) is not None]
+    return [(f"${{{test.steps[i + 1].assigns[0]}}}", test.steps[i].args[0], text[0]) for test in (suite.tests if suite else ())
+            for i in range(len(test.steps)) if (text := _any_row_check(suite, test, i)) is not None]
 
 
 def _holds_every_row(wide: str, rows: str) -> bool:
@@ -2552,7 +2720,8 @@ def _one_element_reads(suite: _Suite) -> dict[int, str]:
         for i, step in enumerate(steps):
             if (step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or step.assigns or len(step.args) != 3
                     or paths[i] or _is_continued_below(suite.lines, step.line_no)
-                    or (at := _any_row_check(suite, test, i + 1)) is None or not _rows_wait_cells(suite, test, i + 1, resolved)):
+                    or (text := _any_row_check(suite, test, i + 1, resolved)) is None
+                    or not _rows_wait_cells(suite, test, i + 1, resolved)):
                 continue
             wide, operator, wanted = resolved[i]
             if operator == "validate":
@@ -2560,8 +2729,8 @@ def _one_element_reads(suite: _Suite) -> dict[int, str]:
                 wanted = quoted and quoted[2]
             elif operator not in _CONTAINS_OPERATORS:
                 continue
-            rows, looked_for = resolved[i + 1][0], resolved[at][2]
-            cells = (step.args[0], step.args[2], steps[i + 1].args[0], steps[at].args[2])
+            rows, looked_for = resolved[i + 1][0], text[1]
+            cells = (step.args[0], step.args[2], steps[i + 1].args[0], text[0])
             if (wide and rows and wanted and wanted == looked_for and not _ONE_BY_FORM_RE.fullmatch(_canon_locator(wide))
                     and _holds_every_row(wide, rows) and not any(_mentions_variable(cell, name) for cell in cells for name in set_here)):
                 drop[step.line_no] = "\0"
@@ -2577,14 +2746,14 @@ def drop_one_element_reads(robot_code: str) -> str:
 
     Dropped only: a `Get Text` that keeps nothing, with `contains` / `*=` or `validate    "text" in value` and no message,
     outside every block, right above the `Get Elements` of a loop written as `_ANY_ROW_LOOP_RE` (`ignore_case=True`, the
-    blank-row skip and the BREAK may be missing), with the same text and a locator that holds every row of the loop's
-    (_holds_every_row). The loop may ignore letter case, as every text check of the chain does.
+    blank-row skip and the BREAK may be missing; the comparison may stand in the IF), with the same text and a locator that
+    holds every row of the loop's (_holds_every_row). The loop may ignore letter case, as every text check of the chain does.
     Left alone: a locator that names one element by its form (`nth=`, `id=`, `(…)[1]`), a value the test body sets, any
     other line between, a loop that gets no wait (_rows_wait_cells, a Robot timeout), templated tests, user keywords, and
     files that catch errors, define one of `_ONE_ELEMENT_GUARD` or `_VALUE_WAIT_GUARD` or that the reader refuses. Idempotent.
     """
     squashed = _squash(robot_code or "")
-    if "getelements" not in squashed or "runkeywordandreturnstatus" not in squashed or "language:" in squashed:
+    if "getelements" not in squashed or "language:" in squashed:
         return robot_code
     suite = _parse_suite(robot_code)
     if suite is None or _sets_a_robot_timeout(suite):
@@ -3130,7 +3299,8 @@ def rewrite_row_click_loops(robot_code: str) -> str:
 _NUMBER_LINE = ("float(''.join((re.fullmatch('[^0-9−-]*([−-]?)[^0-9 −-]{0,3}(?<![^A-Za-z][.])(?<!^[.])([0-9]+(?:(?:,[0-9]{2,3})*"
                 ",[0-9]{3})?(?:[.][0-9]+)?)(?<![0-9][.][0-9]{3})[^0-9]*', $NAME) or {}['not one clear number: ' + $NAME])"
                 ".groups()).replace(',', ''))")
-_NUMBER_LINE_RE = re.compile(re.escape(_NUMBER_LINE).replace(r"\$NAME", r"\$(\w+)", 1).replace(r"\$NAME", r"\$\1"))
+# Its copy with a space more or less is that line too: nobody writes it any other way, and one space makes it refuse "300".
+_NUMBER_LINE_RE = re.compile(re.escape("".join(_NUMBER_LINE.split())).replace(r"\$NAME", r"\$(\w+)", 1).replace(r"\$NAME", r"\$\1"))
 # The letters that may follow a k or an M inside one word (`499 Kč`, `12 Käufer`, `5 kΩ`): Latin with its accents, Greek,
 # Cyrillic. Not all of Python's: Chinese or Korean puts its word right behind the number (`12k人` is 12,000 people).
 _LETTERS = "A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u052f\u1e00-\u1ffc"
@@ -3139,6 +3309,19 @@ _NO_SHORT_NUMBER = (f"(?![^0-9A-Za-z]?(?:[kKM](?![{_LETTERS}])|(?i:thousand|tsd|
 # The whole text holds one shortened number, once or several times the same: `Star12k\n(12k)`, `3,4 Mio. Aufrufe`.
 _SHORT_NUMBER = ("^[^0-9−-]*(?<![.,])(?P<n>[0-9]{1,3}(?:[.,][0-9]{1,2})?)(?P<s>[kKM]|[^0-9A-Za-z]?(?i:thousand|tsd|million|mio)[.]?)"
                  f"(?![{_LETTERS}])(?:[^0-9−-]+(?P=n)(?P=s)(?![{_LETTERS}]))*[^0-9−-]*(?!(?s:.))")
+# A text with several numbers and one amount of money ("6 foot $14.00", "$8.00 x 1"): that amount. Every currency sign must
+# stand right before the same amount: `$5.00 $6.00`, `45 USD ($50)`, `12 € 3 pieces` are refused, and so is an amount with a
+# number behind it and no word between (`$10-20`, `$14 99`, `$1.299,50`), a shortened one, and one right behind another
+# number and a space (`$14.00 $14.00`; on two lines it is read). Each part behind the first `|` finds nothing in its group,
+# which refuses the text: a sign without its amount or behind a minus (`- $5.00`), and another number with decimals, which may
+# be what was asked for ("rating 3.2 / $14.00").
+# shortcut: a whole number beside the amount is not asked about ("rating 4 / $14.00" reads 14). Upgrade when the plan says
+# which number it wants.
+# A space never stands beside a no-break space: Robot would end the cell there.
+_CURRENCY = "[$£¥₠-⃏]|(?<![A-Za-z])(?:Rs|INR|USD|EUR|GBP)(?![A-Za-z])[.]?"
+_ONE_AMOUNT = (f"re.fullmatch('([0-9.,]+)', '|'.join(set(re.findall('(?<![0-9])(?<![0-9] )(?<![0-9]\u00a0)(?:{_CURRENCY})(?: |\u00a0)?([0-9]+(?:(?:,[0-9]{{2,3}})*"
+               f",[0-9]{{3}})?(?:[.][0-9]+)?)(?<![0-9][.][0-9]{{3}}){_NO_SHORT_NUMBER}(?![^0-9{_LETTERS}$£¥₠-⃏]*[0-9])"
+               f"|(?:[−-][^0-9A-Za-z]{{0,3}})?(?:{_CURRENCY})|(?<![A-Za-z])[.][0-9]|[0-9],[0-9]{{1,2}}(?![0-9]|,[0-9])', $NAME))))")
 _LIMIT_CHECK_RE = re.compile(r"\$\{?(\w+)\}?\s*(<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
 
 
@@ -3207,15 +3390,29 @@ def _own_number_rewrites(suite: _Suite) -> dict[int, str]:
     return rewrites
 
 
+def _number_line_name(step: _Step) -> str | None:
+    """The variable a number line reads: the prompt's own line, one this module has already changed, or a copy of either with
+    other spaces."""
+    if step.keyword != "evaluate" or not step.args:
+        return None
+    cell = "".join("".join(step.args).split())
+    name = re.search(r"\+\$(\w+)\]\)", cell)
+    for added in (f"or {_ONE_AMOUNT} ".replace("$NAME", f"${name[1]}"), _NO_SHORT_NUMBER) if name else ():
+        cell = cell.replace("".join(added.split()), "")
+    match = _NUMBER_LINE_RE.fullmatch(cell)
+    return match[1] if match else None
+
+
 def _short_number_rewrites(suite: _Suite) -> dict[int, str]:
-    """line number of each number line -> that line, refusing a shortened number or reading it for its one comparison."""
+    """line number of each number line -> that line, refusing a shortened number or reading it for its one comparison, and
+    taking the one amount of money of a text with several numbers."""
     rewrites = {}
     for test in suite.tests:
         for step in test.steps:
-            match = _NUMBER_LINE_RE.fullmatch(step.args[0]) if step.keyword == "evaluate" and len(step.args) == 1 else None
-            if match is None or step.continued or not step.scalar_assign:
+            text = _number_line_name(step)
+            if text is None or step.continued or not step.scalar_assign:
                 continue
-            text, (number,) = match[1], step.assigns
+            number, = step.assigns
             others = [n for n in test.line_nos if n != step.line_no and _mentions_variable(suite.lines[n], number)]
             checks = [other for other in test.steps if other.line_no in others and other.keyword == "should be true"]
             limit = _LIMIT_CHECK_RE.fullmatch(checks[0].args[0].strip()) if len(others) == len(checks) == 1 and checks[0].args else None
@@ -3227,9 +3424,10 @@ def _short_number_rewrites(suite: _Suite) -> dict[int, str]:
                         f"else abs(n * s - {limit[3]}) >= s / 10 ** len(m['n'].replace(',', '.').partition('.')[2])) "
                         "else m[0])(float(m['n'].replace(',', '.')), "
                         f"1000000 if 'm' in m['s'].lower() else 1000), {read})")
-            parts = list(step.parts)
-            parts[step.arg_idx[0]] = step.args[0].replace("[^0-9]*', ", f"{_NO_SHORT_NUMBER}[^0-9]*', ").replace(f"${text})", f"{read})", 1)
-            rewrites[step.line_no] = "".join(parts) + step.eol
+            line = _NUMBER_LINE.replace("[^0-9]*', $NAME)", f"{_NO_SHORT_NUMBER}[^0-9]*', {read}) or {_ONE_AMOUNT}").replace("$NAME", f"${text}")
+            line = _replace_call(step, [step.parts[step.keyword_idx].strip(), line])
+            if line != suite.lines[step.line_no]:
+                rewrites[step.line_no] = line
     return rewrites
 
 
@@ -3245,7 +3443,8 @@ def read_short_numbers(robot_code: str) -> str:
     (`12 k`, `40 M`), `1,200k`, two different numbers, billions.
     A model's own sum on the text of a `Get Text` (`float($t.replace('k', '')) * 1000 > 5000 if 'k' in $t else …`) stopped
     on "Star12k (12k)" with a ValueError: it becomes the prompt's line and one comparison first (_own_short_number).
-    Left alone: a number line that is not the prompt's, letter for letter, and any other sum. Idempotent.
+    A text with several numbers stopped too: now its one amount of money is read ("6 foot $14.00", "$8.00 x 1", _ONE_AMOUNT).
+    Left alone: a number line that is not the prompt's but for its spaces, and any other sum. Idempotent.
     """
     if not robot_code:
         return robot_code
@@ -3270,9 +3469,10 @@ def read_short_numbers(robot_code: str) -> str:
 # ---------------------------------------------------------------------------
 
 _COUNT_KEYWORD = "Get Element Count"
+_PAGES_KEYWORD = "Get Page Ids"
 # What it writes and every keyword whose meaning the rule reads: a file defining one of them is left alone.
 _VALUE_WAIT_GUARD = (
-    _COUNT_KEYWORD, "Get Elements", "Get Length", "Get Text", "Sleep", "Wait For Function", "Run Keywords",
+    _COUNT_KEYWORD, _PAGES_KEYWORD, "Get Elements", "Get Length", "Get Text", "Sleep", "Wait For Function", "Run Keywords",
     "Run Keyword And Ignore Error", "Wait Until Keyword Succeeds", "Should Be True", "Should Be Equal",
     "Should Be Equal As Integers", "Should Be Equal As Numbers", "Should Be Equal As Strings", "Should Not Be Equal",
     "Should Not Be Equal As Integers", "Should Not Be Equal As Numbers", "Should Not Be Equal As Strings",
@@ -3382,12 +3582,20 @@ def _count_wait_cells(cell: str, conditions: list[str], timeout: str) -> tuple[s
     return (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, *(held_check(check) if held else check))
 
 
+def _pages_wait_cells(conditions: list[str]) -> tuple[str, ...]:
+    """The cells of the wait above a `Get Page Ids`: until its comparisons hold for the open windows. Once is enough: no
+    reload makes a window go and come back."""
+    condition = " and ".join(f"({c})" for c in conditions) if len(conditions) > 1 else conditions[0]
+    return (_IGNORE_ERROR, _WAIT_KEYWORD, _WAIT_TIMEOUT, _WAIT_INTERVAL, _PAGES_KEYWORD, "ALL", "ALL", "ALL", "validate",
+            re.sub(rf"{_VARIABLE_USE_RE.pattern}|\bvalue\b", lambda m: "len(value)" if m[0] == "value" else m[0], condition))
+
+
 def _counts_asked(steps: list[_Step], lines: list[str], paths: list[tuple[int, ...]]) -> tuple[dict[int, list[str]], set[int]]:
     """(index of a count's step -> what the test asks of it, indices of counts kept for another count's check).
 
-    A count is a `Get Element Count` or a `Get Elements` (its `Get Length`, `len(…)` or `Length Should Be`). Its check
-    must always run when the count did: in the same block, and inside a loop or a branch right below it. Another
-    variable in the check must have its value before the count."""
+    A count is a `Get Element Count`, a `Get Elements` or a `Get Page Ids` (its `Get Length`, `len(…)` or `Length Should
+    Be`). Its check must always run when the count did: in the same block, and inside a loop or a branch right below it.
+    Another variable in the check must have its value before the count."""
     asked: dict[int, list[str]] = {}
     kept: set[int] = set()
     counts: dict[str, tuple[int, bool]] = {}  # variable -> (index of the step that counts, is it the list itself)
@@ -3418,6 +3626,8 @@ def _counts_asked(steps: list[_Step], lines: list[str], paths: list[tuple[int, .
         source = None
         if counting and len(step.args) == 1:
             source = (i, step.keyword == "get elements")
+        elif step.keyword == "get page ids" and step.prefix in _BROWSER_PREFIXES and not step.args:
+            source = (i, True)
         elif step.keyword == "get length" and len(step.args) == 1:
             ref = re.fullmatch(r"[$@]\{([^{}]+)\}", step.args[0])
             at, is_list = counts.get(_canon_variable(ref.group(1)), (0, False)) if ref else (0, False)
@@ -3436,11 +3646,11 @@ def _rows_wait_cells(suite: _Suite, test: _Test, i: int, resolved: list[list[str
     for any other step. The loop is the one the empty-loop guard accepts (_empty_loop_line), read without that guard's own
     line, or the one of _any_row_check."""
     steps, lines = test.steps, suite.lines
-    if (at := _any_row_check(suite, test, i)) is not None:
-        text = resolved[at][2]
+    if (looked_for := _any_row_check(suite, test, i, resolved)) is not None:
+        cell, text = looked_for
         quote = "'" if '"' in (text or "") else '"'
         if (not text or quote in text or re.search(r"[\\{}]", text)
-                or any(_mentions_variable(steps[at].args[2], name) for name in _set_in_the_body(steps) - _set_for_sure(steps))):
+                or any(_mentions_variable(cell, name) for name in _set_in_the_body(steps) - _set_for_sure(steps))):
             return None
         return (_IGNORE_ERROR, _WAIT_KEYWORD, _WAIT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD,
                 f"{steps[i].args[0]} >> css=:scope:has-text({quote}{text}{quote})", ">", "0")
@@ -3460,14 +3670,14 @@ def _rows_wait_cells(suite: _Suite, test: _Test, i: int, resolved: list[list[str
 
 
 # The spaces _whole_word_pattern writes, in front of a character that is none: the run of spaces can end in one place only.
-_OWN_SPACE_RE = re.compile(re.escape(_ANY_SPACE.replace("\\\\", "\\")) + r"(?=[^\s\\\[\](){}.*+?|^$]|\[[^\\^\s]\])")
+_OWN_SPACE_RE = re.compile(re.escape(_ANY_SPACE[:-1].replace("\\\\", "\\")) + r"[+*](?=[^\s\\\[\](){}.*+?|^$]|\[[^\\^\s]\])")
 
 
 def _is_quick_pattern(pattern: str) -> bool:
     """True for a pattern that cannot run long by its form: single characters, escapes and classes with at most one
     `*`, `+` or `?`, no group, no `|`, no `{…}`; beside them only what _whole_word_pattern writes."""
     pattern = _OWN_SPACE_RE.sub(" ", pattern)
-    for ours in ("(?i)", f"(?<!{_WORD_CLASS})", f"(?!{_WORD_CLASS})"):
+    for ours in ("(?i)", f"(?<!{_WORD_CLASS})", f"(?!{_WORD_CLASS})", _NO_CENTS):
         pattern = pattern.replace(ours, " ")
     bare = re.sub(r"\\\D|\[\^?(?:\\.|[^\\\]])++\]", "x", pattern)
     return not re.search(r"[()|{}\[\\]", bare) and len(re.findall(r"[*+?]", bare)) <= 1
@@ -3484,35 +3694,56 @@ def _holds_for(operator: str, expected: str, value: str) -> bool:
     return value in expected if operator == "==" else expected.casefold() in value.casefold()
 
 
-def _awaited_text_waits(test: _Test, resolved: list[list[str | None]], awaited) -> dict[int, tuple[str, ...]]:
+def _needs_a_text(operator: str, expected: str) -> bool:
+    """Does this check surely fail on an empty element? One that passes there (`not contains    Error`) is about a text that
+    must not be there. What this does not know counts as such a one."""
+    operator = _COMPARISONS.get(operator.lower(), operator.lower())
+    if operator == "matches":
+        return _is_quick_pattern(expected.replace("\\\\", "\\")) and not _holds_for(operator, expected, "")
+    return expected != "" if operator in ("==", "contains", "*=") else operator == "!=" and expected == ""
+
+
+def _awaited_text_waits(
+    test: _Test, resolved: list[list[str | None]], awaited, paths: list[tuple[int, ...]],
+) -> dict[int, tuple[str, ...]]:
     """index of a `Get Text` step -> the cells of the wait above it, for each text the plan waits for (`awaited`): until
-    the test's own check of that read holds. Of several checks on the element, the one the plan's value would pass."""
+    the test's own check of that read holds. Of several checks on the element, the one the plan's value would pass.
+
+    The check stands in the read's own block: one below the loop would hold up every try. A read nobody asked to wait for
+    ("refused") waits for a text that must come, never until one is gone: an error message that the page takes away after 4
+    seconds was there. Nor does it wait for a check that forgives spaces: the wait forgives none, a right page would take 30
+    seconds."""
     steps = test.steps
     in_body = {name for step in steps for name in step.assigns}
-    reads = []  # (index, element, operator, the expected cell, the expected text)
+    reads = []  # (index, element, operator, the expected cell, the expected text, the check's options)
     for i, step in enumerate(steps):
         if step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or step.continued or not step.args:
             continue
         found = None
         if len(step.args) >= 3:
-            found = (step.args[1], step.args[2], resolved[i][2])
+            found = (step.args[1], step.args[2], resolved[i][2], ())
         elif len(step.args) == 1 and step.scalar_assign:
             for j in range(i + 1, len(steps)):
                 check, name = steps[j], step.assigns[0]
                 target = _SCALAR_CELL_RE.fullmatch(check.args[0]) if check.args else None
                 if (target and _canon_variable(target.group(1)) == name and check.keyword in _TEXT_CHECKS
-                        and len(check.args) >= 2 and not check.continued):
-                    found = (_TEXT_CHECKS[check.keyword], check.args[1], resolved[j][1])
+                        and len(check.args) >= 2 and not check.continued and paths[j] == paths[i]):
+                    found = (_TEXT_CHECKS[check.keyword], check.args[1], resolved[j][1], check.args[2:])
                 if found or name in check.assigns:
                     break
         if found and found[2] is not None and not any(_mentions_variable(found[1], name) for name in in_body):
             reads.append((i, _change_wait_key(resolved[i][0]), *found))
     waits = {}
-    for locator, value, timeout in awaited:
+    for locator, value, timeout, *refused in awaited:
         same = [read for read in reads if read[1] is not None and read[1] == _change_wait_key(locator)]
         fit = [read for read in same if _holds_for(read[2], read[4], value)] or (same if len(same) == 1 else [])
+        if refused:
+            fit = [read for read in fit if _needs_a_text(read[2], read[4])
+                   and not any(option.startswith(("strip_spaces=", "collapse_spaces=")) for option in read[5])]
         if fit and value:
-            i, _, operator, cell, _ = fit[0]
+            i, _, operator, cell, *_ = fit[0]
+            if refused and i in waits:
+                continue  # the request asked to wait for this read, with its own limit
             waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], operator, cell)
     return waits
 
@@ -3520,7 +3751,7 @@ def _awaited_text_waits(test: _Test, resolved: list[list[str | None]], awaited) 
 def _value_wait_rewrites(suite: _Suite, awaited) -> dict[int, str]:
     """line number of each count, list or text read -> its wait line(s) + "\\n" + that line."""
     rewrites = {}
-    limits = {_change_wait_key(locator): timeout for locator, _, timeout in awaited}
+    limits = {_change_wait_key(locator): timeout for locator, _, timeout, *_ in awaited}
     for test in suite.tests:
         steps = test.steps
         paths = None if _is_templated(test) else _block_paths(steps)
@@ -3529,14 +3760,17 @@ def _value_wait_rewrites(suite: _Suite, awaited) -> dict[int, str]:
         resolved = _follow(test, suite.variables)
         asked, kept = _counts_asked(steps, suite.lines, paths)
         waits: dict[int, list[tuple[str, ...]]] = {
-            i: [_count_wait_cells(steps[i].args[0], conditions, limits.get(_change_wait_key(resolved[i][0]), _WAIT_TIMEOUT))]
+            i: [_count_wait_cells(steps[i].args[0], conditions, limits.get(_change_wait_key(resolved[i][0]), _WAIT_TIMEOUT))
+                if steps[i].args else _pages_wait_cells(conditions)]
             for i, conditions in asked.items()}
         for i in kept:
+            if not steps[i].args:
+                continue  # the windows open before the click: there at once
             waits[i] = [(_IGNORE_ERROR, _WAIT_KEYWORD, _KEPT_COUNT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD, steps[i].args[0], ">", "0")]
         for i, step in enumerate(steps):
             if step.keyword == "get elements" and (cells := _rows_wait_cells(suite, test, i, resolved)):
                 waits.setdefault(i, []).append(cells)
-        for i, cells in _awaited_text_waits(test, resolved, awaited).items():
+        for i, cells in _awaited_text_waits(test, resolved, awaited, paths).items():
             waits.setdefault(i, []).append(cells)
         for i, wanted in waits.items():
             above = [(step.parts[step.keyword_idx].strip(), *step.args) for step in steps[max(0, i - 2):i]
@@ -3553,7 +3787,7 @@ def _value_wait_rewrites(suite: _Suite, awaited) -> dict[int, str]:
 
 def add_value_waits(robot_code: str, awaited=()) -> str:
     """Put a never-failing wait above each count the test compares, each list whose rows are checked in a loop, and each
-    text the plan waits for (`awaited`, plan_check.awaited_values: `(locator, value, time limit)`).
+    text the plan waits for (`awaited`, element_identification.awaited_values).
 
     `Click    ${cart}`, `${n}=    Get Element Count    .item`, `Should Be True    $n == 2` read 0 when the cart was not
     drawn yet: the same test was green once and red twice (28 Dec 2026). The line above the count is
@@ -3567,7 +3801,8 @@ def add_value_waits(robot_code: str, awaited=()) -> str:
     other one (`== 0`, `== 2`, `<`, `<=`, `!=`, a comparison with another variable, anything longer) twice, one second
     apart and on a loaded page, so neither the moment between two pages nor rows on their way pass. Several checks of
     one count are waited for together. A count kept for a later check (`$after == $before + 1`) waits up to 5s for the
-    first element. The rows of a checked list: until no row lacks the text, or until one has it, as the loop asks.
+    first element. A window a click opens is not there yet when `Get Page Ids` runs: it is waited for the same way, once.
+    The rows of a checked list: until no row lacks the text, or until one has it, as the loop asks.
 
     Left alone: a count that is only logged, returned or asked in an IF, a count and check in different blocks (or, in a
     loop or a branch, not next to each other), a check that reads a variable set after the count, a check through
@@ -3577,7 +3812,7 @@ def add_value_waits(robot_code: str, awaited=()) -> str:
     drops them for learning and the repair LLM. Idempotent.
     """
     squashed = _squash(robot_code or "")
-    if not any(name in squashed for name in ("getelementcount", "getelements")) and not awaited or "language:" in squashed:
+    if not any(name in squashed for name in ("getelementcount", "getelements", "getpageids")) and not awaited or "language:" in squashed:
         return robot_code
     suite = _parse_suite(robot_code)
     if suite is None or _sets_a_robot_timeout(suite):
@@ -4753,6 +4988,147 @@ def type_planned_texts(robot_code: str, typed, unset_names: Callable[[str], list
     return _apply_rewrites(
         robot_code, suite, rewrites, tuple(_TEXT_TYPING.values()), "Planned text", "typing line(s) of a name nothing sets",
         "Fill/Type Text with the plan's text (signal: planned-text)")
+
+
+_DOWNLOAD_PROMISE = "${nlrf_download}"
+_UNFOUND = "PLACEHOLDER_FOR"  # LOCATOR_RULES: the address the writer gives an element that was not found
+
+
+def click_to_download(robot_code: str, locators) -> str:
+    """`${file}=    Download    ${button}` with the address of an element ->
+
+        ${nlrf_download}=    Promise To Wait For Download
+        Click    ${button}
+        ${file}=    Wait For    ${nlrf_download}
+
+    `Download` takes a web address: it fetched the address "id=server-download", saved 69 bytes of an error page and the
+    test passed, the button never pressed. Both forms give the same DownloadInfo, so later lines read `${file.saveAs}` and
+    `${file.suggestedFilename}` as before, and both take saveAs, wait_for_finished and download_timeout after it.
+    `locators`: the plan's. Only a cell that is one of them, or a placeholder for one, is an element; an address, also one the
+    test read into a variable, is left alone. So are one-line IFs, `Run Keyword …`, a continued line, templated tests, user
+    keywords, files with a TRY or an own keyword of these names. Idempotent.
+    shortcut: a test that clicks the button and then says `Download` of it now presses it twice: two requests, the second file
+    is read. Upgrade when that shows on a real page."""
+    suite = _parse_suite(robot_code) if robot_code and "download" in robot_code.casefold() else None
+    if suite is None:
+        return robot_code
+    elements = {_field_key(locator) for locator in locators}
+    rewrites = {}
+    for test in suite.tests:
+        for step, resolved in () if _is_templated(test) else zip(test.steps, _follow(test, suite.variables)):
+            address = resolved[0] if resolved else None
+            if (step.keyword != "download" or step.prefix not in _BROWSER_PREFIXES or not address or step.continued
+                    or _is_continued_below(suite.lines, step.line_no) or not (_UNFOUND in address or _field_key(address) in elements)):
+                continue
+            eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+            rewrites[step.line_no] = eol.join((
+                step.parts[1] + "    ".join([f"{_DOWNLOAD_PROMISE}=", "Promise To Wait For Download", *step.args[1:]]),
+                "\n" + step.parts[1] + f"Click    {step.args[0]}",
+                "\n" + _replace_call(step, ["Wait For", _DOWNLOAD_PROMISE])))
+    return _apply_rewrites(robot_code, suite, rewrites, ("Download", "Promise To Wait For Download", "Click", "Wait For"),
+                           "Download by an element", "line(s)", "a click whose download the test waits for (signal: click-to-download)")
+
+
+# Keywords that wait for their element and fail without it. The four taken out answer for one that is not there.
+_FAIL_WITHOUT_ELEMENT = {*_LOCATOR_KEYWORDS, "get selected options", "get checkbox state"} - {
+    "get elements", "get element count", "get element states", "wait for elements state"}
+_NEEDS_THE_ELEMENT = re.compile(
+    r"(?:state=)?(?:attached|visible|enabled|disabled|editable|readonly|selected|deselected|focused|defocused|checked|unchecked|stable)",
+    re.IGNORECASE)
+_NEVER_FAIL = ("run keyword and ignore error", "run keyword and return status", "run keyword and warn on failure")
+_CONDITIONS = ("if", "else if", "while", "run keyword if", "run keyword unless", "exit for loop if", "continue for loop if")
+_CHECKING_KEYWORD_RE = re.compile(r"(?:.*[\s.])?(?:should(?:\s.*)?|fail)", re.IGNORECASE)
+
+
+def _asserts_itself(step: _Step) -> bool:
+    return step.keyword.startswith("get ") and any(arg.lower() in _OPERATORS for arg in step.args[:3])
+
+
+def _keyword_run(step: _Step) -> str:
+    """The keyword a step runs: its own, or the one behind `Run Keyword If    <condition>` and its kin."""
+    at = _NAME_OF_THE_KEYWORD_RUN.get(step.keyword)
+    return step.keyword if at is None or len(step.args) <= at else _canon_keyword(step.args[at])
+
+
+def _reaches_a_check(steps: list[_Step], at: int) -> bool:
+    """Is what the step at `at` answered compared further down, directly, through other variables or by a loop over it?"""
+    paths = _block_paths(steps)
+
+    def may_fail(i: int) -> bool:
+        """Does a `Fail` stand on the condition's own line or inside its IF ... END, ELSE included?"""
+        end = i + 1
+        while end < len(steps) and (len(paths[end]) > len(paths[i])
+                                    or (paths[end] == paths[i] and steps[end].keyword in ("else", "else if"))):
+            end += 1
+        return any(_canon_keyword(cell) == "fail" for step in steps[i:end] for cell in (step.keyword, *step.args))
+
+    names = set(steps[at].assigns)
+    for i, step in enumerate(steps[at + 1:], at + 1):
+        if step.setting or not any(_mentions_variable(arg, name) for arg in step.args for name in names):
+            if paths[at][:len(paths[i])] == paths[i]:
+                names -= set(step.assigns)  # set anew from something else, and not in a branch that may not run
+            continue
+        if _CHECKING_KEYWORD_RE.fullmatch(_keyword_run(step)) or _asserts_itself(step) or (
+                step.keyword in _CONDITIONS and may_fail(i)):
+            return True
+        names.update(step.assigns)
+        if step.keyword == "append to list" or _is_marker(step, "FOR"):
+            names.update(_canon_variable(name) for arg in step.args[:step.args.index("IN") if "IN" in step.args else 1]
+                         for name in _VARIABLE_REF_RE.findall(arg))
+    return False
+
+
+def _passes_without_element(steps: list[_Step], at: int, only_waits: bool) -> bool:
+    """Would a check with the step at `at`, on an element that is nowhere, pass or decide by itself? Yes, unless this knows
+    better: the keyword waits for the element, the line cannot fail and nothing compares its answer, it stands under a
+    condition of its own (a popup that may not come), or it only writes a line into the log."""
+    step = steps[at]
+    if step.keyword in _FAIL_WITHOUT_ELEMENT or step.keyword in _CONDITIONS or step.keyword in ("log", "log to console"):
+        return False
+    if step.keyword == "wait for elements state":
+        return step.continued or not (only_waits or len(step.args) < 2 or _NEEDS_THE_ELEMENT.fullmatch(step.args[1]))
+    if step.keyword in _NEVER_FAIL or (step.keyword.startswith("get ") and not _asserts_itself(step)):
+        return step.continued or _reaches_a_check(steps, at)
+    return True
+
+
+def refuse_unfound_checks(robot_code: str, only_waits: bool = False) -> str:
+    """A check that an element is hidden, gone or counted 0, on an element that was never found, gets one line above it:
+
+        Should Not Contain    ${todo_item}    PLACEHOLDER_FOR    msg=…
+
+    Its address matches nothing on any page, so `Wait For Elements State    ${todo_item}    hidden` passed whatever the
+    page showed. The line stops the test there and says why; with a real address in its place the check works as written.
+    `only_waits` (element_identification.waits_until_gone): the plan asks for no such check, it only waits until something is
+    gone (a spinner nobody saw): those lines stay as they are, what comes after them is checked.
+    `_passes_without_element` refuses by default. Left alone besides: user keywords, templated tests, files with a TRY or an
+    own `Should Not Contain`, and that the reader refuses. Idempotent."""
+    suite = _parse_suite(robot_code) if robot_code and _UNFOUND in robot_code else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        steps, paths = test.steps, _block_paths(test.steps)
+        if paths is None or _is_templated(test):
+            continue
+        unfound = {name for name, value in suite.variables.items() if _UNFOUND in (value or "")}
+        guarded: list[tuple[str, tuple[int, ...]]] = []
+        for i, step in enumerate(steps):
+            cell = next((arg for arg in step.args if _UNFOUND in arg or any(_mentions_variable(arg, name) for name in unfound)), None)
+            if cell is None or step.setting:
+                continue
+            if step.keyword == "set variable":
+                unfound.update(step.assigns)
+            elif step.keyword == "should not contain" and step.args[1:2] == [_UNFOUND]:
+                guarded.append((cell, paths[i]))
+            elif (_passes_without_element(steps, i, only_waits)
+                    and not any(cell == other and paths[i][:len(path)] == path for other, path in guarded)):
+                eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+                line = "    ".join(["Should Not Contain", cell, _UNFOUND, UNFOUND_MESSAGE])
+                rewrites[step.line_no] = f"{step.parts[1]}{line}{eol}\n{suite.lines[step.line_no]}"
+                guarded.append((cell, paths[i]))
+    return _apply_rewrites(robot_code, suite, rewrites, ("Should Not Contain",), "Unfound element", "check(s)",
+                           "stop the test: the element was never found (signal: unfound-check)")
 
 
 # The row FILE_UPLOAD_HANDLING lets the writer declare for a file the request does not name; for a text file it writes

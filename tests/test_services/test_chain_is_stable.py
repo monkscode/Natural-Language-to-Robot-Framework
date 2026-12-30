@@ -44,6 +44,10 @@ _BODIES = {
         "    ${n}=    Get Element Count    css=li\n    Should Be True    $n == $before + 1\n    Get Element Count    id=b    ==    0\n",
     "a number that may be shortened": _READ + _NUMBER_LINE.replace("$product_price", "$x") + "\n    Should Be True    ${price_numeric} > 5000\n",
     "a model's own sum on a short number": _READ + "    Should Be True    float($x.replace('k', '')) * (1000 if 'k' in $x else 1) > 5000\n",
+    "a double click and a sum of decimals": _READ + "    Click    id=a    clickCount=2\n" + _NUMBER_LINE.replace("$product_price", "$x")
+        + "\n    Should Be True    ${price_numeric} * 10 == 62.1371192237\n",
+    "an element that was never found": _READ + "    ${n}=    Get Element Count    xpath=//PLACEHOLDER_FOR_a\n    Should Be True    $n == 0\n"
+        "    Wait For Elements State    xpath=//PLACEHOLDER_FOR_a    hidden\n    ${f}=    Download    xpath=//PLACEHOLDER_FOR_b\n",
     "a secret": _READ + "    Input Password    ${pw}    {{SHOP_PW}}\n    Log    ${pw}\n",
     "a typed value read back": _PAGE + "    Fill Text    id=q    Two\n    ${v}=    Get Attribute    id=q    value\n"
         "    Should Be Equal    ${v}    Two\n    Select Options By    id=s    label    Red\n    ${s}=    Get Text    id=s\n"

@@ -1223,7 +1223,7 @@ class TestExtractAndNormalize:
             return lambda code, *plan: calls.append(name) or code
 
         names = ("rewrite_keyword_names", "make_upload_file", "rewrite_select_text_reads", "rewrite_typed_value_reads", "rewrite_text_checks_whole_word",
-                 "rewrite_check_expressions", "read_short_numbers", "rewrite_empty_loop_checks", "drop_one_element_reads",
+                 "read_loop_texts", "rewrite_check_expressions", "read_short_numbers", "rewrite_empty_loop_checks", "drop_one_element_reads",
                  "rewrite_should_be_true_messages", "rewrite_row_click_loops", "rewrite_opening", "rewrite_dialog_lines", "check_unread_texts",
                  "add_value_waits", "rewrite_secret_fills")
         with patch.multiple(ds, **{n: spy(n) for n in names}):
@@ -1746,6 +1746,27 @@ class TestWhatThePlanAskedForIsAskedOnce:
         assert (out["dryrun_status"], out["code"]) == ("skipped", self._NO_CHECK)
         repair.assert_not_called()
         assert "(signal: plan-check-unresolved)" in caplog.text
+
+    _HOLLOW = _NO_CHECK.replace(_READ, "    ${total}=    Get Text    id=msg\n")
+    _READS = ({**_PLAN[0]}, {**_PLAN[1], "value": None, "step_description": "Get the total"})
+
+    @pytest.mark.parametrize("answer, delivered", [
+        (_HOLLOW + "    Should Be True    ${total} == 30\n", _HOLLOW + "    Should Be True    ${total} == 30\n"),
+        (_HOLLOW + "    Log    ${total}\n", _HOLLOW), (_HOLLOW, _HOLLOW),
+        (_HOLLOW.replace(_CLICK, "") + "    Should Be True    ${total} == 30\n", _HOLLOW)],
+        ids=["the check", "no check again", "the same", "a step lost"])
+    def test_a_test_that_compares_nothing_costs_the_one_repair(self, answer, delivered, caplog):
+        with caplog.at_level(logging.INFO):
+            out, repair = self._gate(self._HOLLOW, [answer], [self._PASS, self._PASS], plan_steps=self._READS,
+                                     user_query="Buy it and check that the total is 30")
+        assert (out["dryrun_status"], out["code"], repair.call_count) == ("passed", delivered, 1)
+        (asked,) = repair.call_args.kwargs["missing"]
+        assert "check that the total is 30" in asked and "total is 30" not in caplog.text
+        assert ("(signal: plan-check-unresolved)" in caplog.text) is (delivered == self._HOLLOW)
+
+    def test_a_request_that_only_reads_costs_none(self):
+        out, repair = self._gate(self._HOLLOW, [], [self._PASS], plan_steps=self._READS, user_query="Buy it and get the total")
+        assert (out["code"], repair.call_count) == (self._HOLLOW, 0)
 
     @pytest.mark.parametrize("steps", [(), None])
     def test_without_a_plan_the_gate_is_as_before(self, steps, caplog):

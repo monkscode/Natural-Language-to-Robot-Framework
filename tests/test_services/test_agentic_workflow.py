@@ -1225,6 +1225,7 @@ class TestThePlanReachesTheGate:
 
         def gate(workflow_id, code, *a, **k):
             seen.append(k["plan_steps"])
+            assert k["user_query"] == "login to github.com"
             return {"code": code, "dryrun_status": "passed", "repair_usage": {}}
 
         result = _make_run_crew_result()

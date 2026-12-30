@@ -133,6 +133,66 @@ def test_a_plan_that_switches_itself_is_left_alone():
     assert lines == ["id=elem_1", "Switch Page", "id=elem_2"] and out["summary"]["found"] == 2
 
 
+def _own(value, **more):
+    return _step("Switch Page", value=value, step_description="Switch back to the first page", **more)
+
+
+def _values(*steps, tabs):
+    """What the plan's own Switch Page steps say in the end: their line, or their value."""
+    return [step.get("line") or step.get("value") for step in written(*steps, tabs=tabs)[1]["steps"] if step["keyword"] == "Switch Page"]
+
+
+FILL = _step("Fill Text", "text box", "I am back")
+
+
+@pytest.mark.parametrize("value", ["FIRST", "MAIN", "0", "CURRENT", "current", None])
+def test_a_step_back_from_a_tab_the_test_never_went_to_stays_where_it_is(value):
+    """A real plan of 30 Dec 2026: Browser knows no `FIRST`, and a click that opens a tab leaves the test on the first one."""
+    assert _values(CLICK, _own(value), FILL, tabs=[(1, None), (1, None)]) == ["CURRENT"]
+
+
+@pytest.mark.parametrize("value", ["FIRST", "CURRENT"])
+def test_a_step_back_from_the_new_tab_goes_to_the_tab_it_came_from(value):
+    plan = (CLICK, _step("Switch Page", value="NEW"), READ, _own(value), FILL)
+    assert _values(*plan, tabs=[(1, None), (2, "elem_1"), (1, None)]) == [NEW, BACK]
+
+
+def test_a_way_back_before_and_after_the_new_tab():
+    go = _step("Switch Page", value="NEW")
+    plan = (CLICK, _own("FIRST"), FILL, _step("Click", "other link"), go, READ)
+    assert _values(*plan, tabs=[(1, None), (1, None), (1, None), (2, "elem_3")]) == ["CURRENT", "NEW"]
+    assert _values(*plan, _own("FIRST"), END, tabs=[(1, None), (1, None), (1, None), (2, "elem_3"), (1, None)]) == ["CURRENT", NEW, BACK]
+
+
+def test_a_step_back_with_an_element_used_before_and_one_not_found():
+    assert _values(BOX, CLICK, _own("FIRST"), BOX, READ, FILL, tabs=[(1, None), (1, None), None, (1, None)]) == ["CURRENT"]
+
+
+@pytest.mark.parametrize("steps, tabs", [
+    ((CLICK, _own("LAST"), READ), [(1, None), (2, "elem_1")]),                               # it means the new tab
+    ((CLICK, _step("Switch Page", value="NEW"), READ, _own("CURRENT"), END), [(1, None), (2, "elem_1"), (2, "elem_1")]),
+    ((CLICK, _own("FIRST"), _step("Get Title", value="Reports")), [(1, None)]),               # nothing says where it is
+    ((CLICK, _own("FIRST"), FILL), [(1, None), None]),
+    ((CLICK, _own("page=7ac15782"), FILL), [(1, None), (1, None)]),
+    ((CLICK, _own("${first}"), FILL), [(1, None), (1, None)]),
+    ((CLICK, _own("FIRST", loop_type="FOR"), FILL), [(1, None), (1, None)]),
+    ((CLICK, _step("New Page", value="https://b.test"), _own("FIRST"), FILL), [(1, None), (1, None)]),  # the page before
+    ((_step("New Page", value="https://b.test"), CLICK, _own("FIRST"), FILL), [(1, None), (1, None)]),
+    ((CLICK, _own("FIRST"), _own("CURRENT"), FILL), [(1, None), (1, None)]),                 # no element between
+    ((CLICK, _step("Switch Page", value="NEW"), READ, _own("FIRST"), FILL, _step("Click", "other link"), _step("Switch Page", value="NEW"), END),
+     [(1, None), (2, "elem_1"), (1, None), (1, None), (3, "elem_4")]),                       # two new tabs
+    ((CLICK, _step("Switch Context", value="NEW"), _own("FIRST"), FILL), [(1, None), (1, None)]),
+    ((CLICK, _step("Switch Page", value="NEW"), _step("Click", "other link"), _step("Switch Page", value="NEW"), READ, _own("FIRST"), FILL),
+     [(1, None), (2, "elem_1"), (3, "elem_2"), (1, None)]),                                   # which of two?
+    # the box was looked up on the first tab, before the new one was there: the title says that LAST is the new tab
+    ((BOX, CLICK, _own("LAST"), BOX, READ), [(1, None), (1, None), (2, "elem_2")]),
+    ((CLICK, _own("LAST"), FILL, READ), [(1, None), (1, None), ([2], "elem_1")]),
+])
+def test_any_other_switch_of_the_plan_stays(steps, tabs):
+    said = [step.get("value") for step in steps if step["keyword"] == "Switch Page"]
+    assert _values(*steps, tabs=tabs) == said
+
+
 @pytest.mark.parametrize("tab", ["2", True, {}, [2]])
 def test_a_tab_mark_that_is_no_number_costs_nothing(tab):
     lines, out = written(CLICK, READ, tabs=[(1, None), (tab, "elem_1")])

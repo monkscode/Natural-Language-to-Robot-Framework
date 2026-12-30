@@ -10,10 +10,12 @@ from unittest.mock import patch
 
 import pytest
 
+from src.backend.core.pass_quality import UNREAD_TEXT_MESSAGE
 from src.backend.crew_ai import plan_check
 from src.backend.crew_ai.element_identification import identify_elements
 from src.backend.crew_ai.plan_check import (
     PlanMiss,
+    checks_nothing,
     dropped_steps,
     missing_checks,
     only_adds,
@@ -21,6 +23,7 @@ from src.backend.crew_ai.plan_check import (
     summary,
     unset_names,
 )
+from src.backend.crew_ai.robot_code_normalizer import refuse_unfound_checks
 
 
 def _file(*steps: str, variables: str = "", extra: str = "", settings: str = "") -> str:
@@ -32,6 +35,68 @@ def _step(keyword, value=None, locator=None, **more) -> dict:
     """A plan step as identify_elements hands it on: `found` only on a step that named an element."""
     return {"keyword": keyword, "step_description": f"Check: {keyword} it", "value": value, "locator": locator,
             "condition_expression": None, **({"found": True} if locator else {}), **more}
+
+
+# ---------------------------------------------------------------------------
+# checks_nothing (a real test on 29 Dec 2026: 16 prices read, none compared, green)
+# ---------------------------------------------------------------------------
+
+_ASKS = "Open https://x.test/check, sort by price low to high and check that the prices really go up"
+_PRICES = ("Select Options By    id=sort    label    Low", "@{all}=    Get Elements    css=.price", "FOR    ${one}    IN    @{all}",
+           "    ${text}=    Get Text    ${one}", "    Continue For Loop If    len($text.strip()) == 0", "END")
+_PRICE_PLAN = [_step("Select Options By", "Low", "id=sort"), _step("Get Text", None, "css=.price", step_description="Get all prices")]
+
+
+def test_a_test_that_compares_nothing_lacks_a_check():
+    (miss,) = plan_misses(_file(*_PRICES), _PRICE_PLAN, _ASKS)
+    assert miss.kind == "test without a check" and "check that the prices really go up" in miss.text
+    assert plan_misses(_file(*_PRICES), _PRICE_PLAN) == []  # nobody said what was asked
+    assert plan_misses(_file(*_PRICES), [], _ASKS) == []
+
+
+@pytest.mark.parametrize("steps, plan, query", [
+    ([*_PRICES, "Should Be True    $all == sorted($all)"], _PRICE_PLAN, _ASKS),
+    (_PRICES, _PRICE_PLAN, "Open https://x.test/check and get all prices"),
+    # it cannot pass: an element was not found
+    (_PRICES, [*_PRICE_PLAN, _step("Get Text", None, None, found=False)], _ASKS),
+    # it fails when nothing comes
+    (["${p}=    Promise To Wait For Download", "Click    id=get", "${file}=    Wait For    ${p}"], [_step("Download", None, "id=get")],
+     "Press Download and check that a file is downloaded"),
+    (["${m}=    Get Text    id=m", f"Should Not Be Empty    ${{m}}    {UNREAD_TEXT_MESSAGE}"], [_step("Get Text", None, "id=m")],
+     "Send the form and check the success message"),
+    # nothing is read: the request's verb may be a click, and a check would need an address nobody proved
+    *((["Click    id=buy", "Click    id=confirm"], [_step("Click", None, "id=buy"), _step("Click", None, "id=confirm")], query) for query in (
+        "Open https://x.test, buy the first item and confirm the order", "Open https://x.test, add one item and validate the voucher SAVE10",
+        "Open https://x.test and make sure to accept the cookies, then click Buy")),
+])
+def test_a_test_that_can_fail_or_need_not_is_no_finding(steps, plan, query):
+    assert plan_misses(_file(*steps), plan, query) == [] and not checks_nothing(_file(*steps), plan, query)
+
+
+def test_a_check_of_the_plan_that_is_missing_is_asked_for_alone():
+    plan = [*_PRICE_PLAN, _step("Get Text", "Order placed", "id=m")]
+    assert [miss.kind for miss in plan_misses(_file(*_PRICES, "${m}=    Get Text    id=m"), plan, _ASKS)] == ["missing check"]
+
+
+def test_a_waiting_step_alone_is_no_check():
+    code = _file("Wait For Load State    networkidle", "${m}=    Get Text    id=m")
+    assert checks_nothing(code, [_step("Get Text", None, "id=m")], "check the total")
+
+
+def test_the_line_that_stops_at_an_element_never_found_is_no_check():
+    plan = [_step("Should Contain", "Order placed")]
+    lines = ("${t}=    Get Text    id=m", "Wait For Elements State    xpath=//PLACEHOLDER_FOR_mum    hidden")
+    stopped = refuse_unfound_checks(_file(*lines))
+    assert stopped != _file(*lines) and missing_checks(stopped, plan) == missing_checks(_file(*lines), plan) == plan
+    # a line of the test's own that only looks like it is one
+    assert missing_checks(_file(*lines, "Should Not Contain    ${t}    PLACEHOLDER_FOR"), plan) == []
+
+
+@pytest.mark.parametrize("steps, dropped", [
+    (["${p}=    Promise To Wait For Download", "Click    id=get", "Wait For    ${p}"], False), (["Download    id=get"], False),
+    (["Take Screenshot"], True)])
+def test_a_download_step_is_taken_by_a_click(steps, dropped):
+    assert bool(dropped_steps(_file(*steps), [_step("Download", None, "id=get")])) is dropped
 
 
 # ---------------------------------------------------------------------------
