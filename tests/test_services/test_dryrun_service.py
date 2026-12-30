@@ -547,6 +547,20 @@ class TestWrittenOnceMore:
         out, _, _ = self._gate([self._FAIL] * 3 + [RuntimeError("no output.xml")])
         assert (out["dryrun_status"], out["code"]) == ("unverified", "new test")
 
+    @pytest.mark.parametrize("again", ["v0", "v1", "v2"])
+    def test_a_new_writing_that_repeats_a_refused_test_is_not_checked_again(self, again):
+        """A second check could only change the verdict by failing itself: `unverified` hands the refused test over."""
+        out, written, _ = self._gate([self._FAIL] * 3 + [RuntimeError("no output.xml")], again=again)
+        assert (out["dryrun_status"], out["dryrun_errors"], written.call_count) == ("failed", "bad kw", 1)
+        out, _, _ = self._gate([self._OURS] * 3 + [RuntimeError("no output.xml")], again=again)
+        assert (out["dryrun_status"], out["dryrun_attempts"]) == ("passed", 3)
+
+    def test_a_repair_that_goes_back_to_a_refused_test_is_not_checked_again(self):
+        repair = [("v1", {}, {}), ("v0", {}, {})]
+        out, _, _ = self._gate([self._FAIL, self._FAIL, self._PASS], repair)
+        assert (out["dryrun_status"], out["code"]) == ("passed", "new test")
+        assert self.checked == ["v0", "v1", "new test"]
+
     @pytest.mark.parametrize("dryruns, status", [([_PASS], "passed"), ([_FAIL, _PASS], "passed"),
                                                  ([RuntimeError("no output.xml")], "unverified"),
                                                  ([_FAIL, RuntimeError("no output.xml")], "unverified")])

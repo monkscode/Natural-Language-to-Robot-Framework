@@ -760,6 +760,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     counters = {"dryrun_attempts": 0, "dryrun_repairs": 0}
     guardrail_attempts: dict = {}
     repair_duration_s = 0.0
+    answered: dict = {}  # test -> the dryrun's answer to it
 
     def _misses_of(text) -> list:
         """What the plan asked for and `text` lacks, read without the framework's own change-wait lines."""
@@ -783,9 +784,12 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                 **counters, **fields}
 
     def _dryrun(text) -> dict:
-        """One dryrun of `text`. Robot's exit code counts its failed tests: with 0 only our own rule can have refused it."""
+        """One dryrun of `text`. Robot's exit code counts its failed tests: with 0 only our own rule can have refused it.
+        The same text again gets its answer again: a runner that dies now must not turn a refused test into an unchecked one."""
+        if text in answered:
+            return answered[text]
         counters["dryrun_attempts"] += 1
-        result = runner_exec_client.dryrun(run_id, text)
+        result = answered[text] = runner_exec_client.dryrun(run_id, text)
         if not result["passed"] and result.get("exit_code") == 0:
             overruled.append((text, result["errors"]))
         return result
