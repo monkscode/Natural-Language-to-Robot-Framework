@@ -231,10 +231,11 @@ def tmp_dir():
 
 @pytest.fixture(scope="session")
 def _shared_embedder():
-    """Load the fastembed model once for the whole session (~80 MB ONNX)."""
+    """Load the fastembed model once for the whole session (~80 MB ONNX), from the app's own folder: the default one
+    lies in the temp folder, which Windows clears."""
     from fastembed import TextEmbedding
-    from src.backend.crew_ai.optimization.embedding import EMBED_MODEL
-    return TextEmbedding(model_name=EMBED_MODEL)
+    from src.backend.crew_ai.optimization.embedding import EMBED_MODEL, _cache_dir
+    return TextEmbedding(model_name=EMBED_MODEL, cache_dir=_cache_dir())
 
 
 @pytest.fixture

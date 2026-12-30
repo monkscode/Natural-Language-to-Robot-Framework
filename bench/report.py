@@ -24,6 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from bench.bench_lib import (
+    OLD_STEP_BUDGET_PER_ELEMENT,
     coerce,
     compare_by_query,
     compare_pins,
@@ -108,7 +109,8 @@ def exhaustion_counts(rows: list[dict]) -> tuple[int, int]:
             continue
 
         derived = step_budget_exhausted(
-            coerce(r.get("total_elements")), coerce(r.get("browser_use_llm_calls"))
+            coerce(r.get("total_elements")), coerce(r.get("browser_use_llm_calls")),
+            OLD_STEP_BUDGET_PER_ELEMENT,
         )
         if derived is not None:
             measured += 1
