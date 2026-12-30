@@ -295,6 +295,7 @@ class TestClassify:
         "Failed to generate valid Robot Framework code: Expecting value: line 1 column 1 (char 0)",
         "Google AI Studio rejected the API key. Set a valid GEMINI_API_KEY in src/backend/.env",
         None,
+        "We could not finish this test. Please try again.",  # a withheld test (workflow_service): never re-run
         # the owner's rule: only temporary failures are misses; a 400 is a real failure
         'An error occurred: litellm.BadRequestError: VertexAIException BadRequestError - {"error": '
         '{"code": 400, "message": "Invalid JSON payload received.", "status": "INVALID_ARGUMENT"}}',

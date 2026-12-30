@@ -105,7 +105,7 @@ class StageMetricsCallback:
         except Exception:
             logger.debug("[TASK DONE] logging failed", exc_info=True)
         try:
-            self._record()
+            self.record_stage()
         except Exception:
             logger.debug("stage metrics collection failed", exc_info=True)
 
@@ -132,7 +132,8 @@ class StageMetricsCallback:
         # TypeError straight out of a callback that runs on every task.
         logger.info(f"[TASK DONE] {ts}{elapsed_str}: {str(getattr(task_output, 'description', ''))[:60]!r}")
 
-    def _record(self) -> None:
+    def record_stage(self) -> None:
+        """Bill what was spent since the last drain to the current stage, on top of what it holds (a second writing)."""
         duration_s = round(time.monotonic() - self._stage_started, 3)
         self._stage_started = time.monotonic()
         if self._llm is None:
@@ -142,7 +143,9 @@ class StageMetricsCallback:
         # stay together: everything accrued since the last drain belongs to the
         # stage that just finished.
         usage = self._llm.pop_stage_usage()
-        self.stage_metrics[self._stage] = {"duration_s": duration_s, **usage}
+        before = self.stage_metrics.get(self._stage, {})
+        self.stage_metrics[self._stage] = {
+            key: round(before.get(key, 0) + value, 6) for key, value in {"duration_s": duration_s, **usage}.items()}
 
 
 def get_crew_callbacks(llm=None):

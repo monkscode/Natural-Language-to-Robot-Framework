@@ -26,8 +26,8 @@ class RunCrewResult(NamedTuple):
     A NamedTuple rather than a plain tuple so callers can read fields by name
     while every existing positional access keeps working. Members 0-4 are in
     their original order for exactly that reason; the additions are appended
-    rather than inserted (change_waits, not_found, secret_fields, option_cells, plan_steps, page_counts, page_error, idle_enters and
-    dialogs are more appended members).
+    rather than inserted (change_waits, not_found, secret_fields, option_cells, plan_steps, page_counts, page_error, idle_enters,
+    dialogs and write_again are more appended members).
 
     shared_llm sits last despite being the more useful handle: llm_monitor is
     index 4 in released code and in test assertions, and reordering to put the
@@ -41,7 +41,7 @@ class RunCrewResult(NamedTuple):
     llm_monitor: Any               # agents.llm._monitor — authoritative call count
     stage_metrics: dict            # {"planner": {...}, "assembler": {...}}
     shared_llm: Any                # the CleanedLLMWrapper itself, for get_workflow_usage()
-    guardrail_attempts: dict       # the main crew's RobotTasks counter (assembly_output)
+    guardrail_attempts: dict       # the main crew's RobotTasks counter (assembly_output); live, write_again adds to it
     change_waits: tuple = ()       # F1: ({"read_locator", "action_locator"}, ...) — kept beside the steps
     not_found: tuple = ()          # elements without a working locator, with the cause — kept beside the steps
     secret_fields: tuple = ()      # #166: ((locator, NAME or None), ...) per plan typing step — kept beside the steps
@@ -52,6 +52,7 @@ class RunCrewResult(NamedTuple):
     page_error: int | None = None  # 404, 410 or 5xx when the test's first page answered that — kept beside the steps
     idle_enters: tuple = ()        # the fields in which the plan's Enter changed nothing on the page (own_steps.py)
     dialogs: tuple = ()            # questions of the page the plan does not answer — kept beside the steps (_unanswered_dialogs)
+    write_again: Any = None        # () -> the assembler's TaskOutput: the same call as the first writing, for the gate
 
 # CrewAI log file path and rotation settings
 CREWAI_LOG_FILE = "logs/crewai.log.txt"  # CrewAI appends .txt to paths not ending in .json/.txt
@@ -534,7 +535,6 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
     # (see src/backend/services/dryrun_service.py). Delivered code comes from
     # the assembler crew's tasks[-1].
     step_planner_agent = agents.step_planner_agent()
-    code_assembler_agent = agents.code_assembler_agent()
 
     plan_steps = tasks.plan_steps_task(step_planner_agent, query)
 
@@ -608,26 +608,40 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
                 time.time() - stage_started, identification["summary"],
             )
 
-            assemble_code = tasks.assemble_code_task(
-                code_assembler_agent,
-                json.dumps({"steps": identification["steps"]}),
-            )
-            if progress_queue is not None:
-                register_task(workflow_id, str(assemble_code.id), 2)
+            steps_json = json.dumps({"steps": identification["steps"]})
 
-            assembler_crew = _make_crew(code_assembler_agent, assemble_code)
-            # Name the stage the next task callback belongs to, and restart its
-            # clock: the deterministic element stage above ran between the two
-            # kickoffs and is not the assembler's time. Declared here rather
-            # than inferred from the agent's role — this is the only place that
-            # knows which kickoff is about to run.
-            task_callback.mark_stage("assembler")
-            result = assembler_crew.kickoff()
-            # No validated AssemblyOutput: the guardrail hands every export a {"code": ...}
-            # object, so its code is not a string and extract_and_normalize_robot_code will
-            # refuse it. A provider give-up behind that is the reason to report.
-            if assemble_code.output.pydantic is None:
-                _raise_salvage_give_up(agents.llm)
+            def write_test():
+                """One writing of the test from this plan and these elements: (its CrewOutput, its crew).
+
+                Called here, and once more by the dryrun gate when no repair could mend the test (write_again).
+                A new agent, task and crew each time (crewai keeps an answer and a retry count on them), on the
+                run's own LLM wrapper, so its calls and tokens stay in the workflow's one count.
+                """
+                code_assembler_agent = agents.code_assembler_agent()
+                assemble_code = tasks.assemble_code_task(code_assembler_agent, steps_json)
+                if progress_queue is not None:
+                    register_task(workflow_id, str(assemble_code.id), 2)  # does nothing once the workflow is unregistered
+
+                assembler_crew = _make_crew(code_assembler_agent, assemble_code)
+                # Name the stage the next task callback belongs to, and restart its
+                # clock: the deterministic element stage above ran between the two
+                # kickoffs and is not the assembler's time. Declared here rather
+                # than inferred from the agent's role — this is the only place that
+                # knows which kickoff is about to run.
+                task_callback.mark_stage("assembler")
+                try:
+                    result = assembler_crew.kickoff()
+                except Exception:
+                    task_callback.record_stage()  # no task callback fires, but the time and the tokens are spent
+                    raise
+                # No validated AssemblyOutput: the guardrail hands every export a {"code": ...}
+                # object, so its code is not a string and extract_and_normalize_robot_code will
+                # refuse it. A provider give-up behind that is the reason to report.
+                if assemble_code.output.pydantic is None:
+                    _raise_salvage_give_up(agents.llm)
+                return result, assembler_crew
+
+            result, assembler_crew = write_test()
 
             logger.info("✅ CrewAI workflow completed successfully")
             logger.info("🏁 Crew execution finished")
@@ -663,7 +677,7 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
             return RunCrewResult(
                 result, assembler_crew, optimization_metrics, hint_metadata,
                 agents.llm._monitor, task_callback.stage_metrics, agents.llm,
-                dict(tasks.guardrail_attempts),
+                tasks.guardrail_attempts,
                 tuple(identification.get("change_waits") or ()),
                 tuple(identification.get("not_found") or ()),
                 tuple(identification.get("secret_fields") or ()),
@@ -673,6 +687,7 @@ def run_crew(query: str, model_provider: str, model_name: str, workflow_id: str 
                 identification.get("page_error"),
                 tuple(identification.get("idle_enters") or ()),
                 tuple(identification.get("dialogs") or ()),
+                lambda: write_test()[1].tasks[-1].output,
             )
 
         except NoSiteNamedError:  # a user-input stop, already logged at INFO: not a workflow failure

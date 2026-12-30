@@ -24,11 +24,11 @@
  * changed, the current version's Robot code, and the version history.
  *
  * Referenced by: App.tsx (PAGES).
- * Depends on: lib/api, lib/sse, lib/time, auth/AuthContext,
+ * Depends on: lib/api, lib/sse, lib/dryrun, lib/time, auth/AuthContext,
  * components/history (the shared folder state, chip row, move menu and
  * folder permissions).
  */
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -45,6 +45,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { Check, ChevronRight, Copy, FileTerminal, Folder, FolderInput, Play, RefreshCw, Search, Zap } from 'lucide-react'
 import { api, isAccessLoss } from '@/lib/api'
 import { StreamDroppedError, streamSSE } from '@/lib/sse'
+import { notCheckedLine } from '@/lib/dryrun'
 import { formatDate, timeAgo } from '@/lib/time'
 import { PLATFORM_ADMIN, labelFrom, versionLabel } from '@/lib/testLabels'
 import { canDeleteFolder, canRenameFolder } from '@/components/history/folderPermissions'
@@ -706,8 +707,8 @@ interface SavedVersion {
   run: boolean
 }
 
-/** What the generation says the reader should check before the version runs,
- *  read off its complete event. */
+/** One thing the generation says the reader should check before the version
+ *  runs, read off its complete event. */
 interface Warning {
   title: string
   lines: string[]
@@ -738,12 +739,13 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState('')
   const [error, setError] = useState('')
-  const [warned, setWarned] = useState<{ saved: SavedVersion; warning: Warning } | null>(null)
+  const [warned, setWarned] = useState<{ saved: SavedVersion; warnings: Warning[] } | null>(null)
   const [copied, copy, clearCopied] = useCopiedKey()
 
   const testId = target?.testId ?? null
 
-  useEffect(() => {
+  // A layout effect, so the last opening's state is never painted.
+  useLayoutEffect(() => {
     // Closed: what it shows stays as it is while it fades out.
     if (!testId) return
     setDetail(null); setQuery(''); setRunAfter(true); setBusy(false); setStage(''); setError(''); setWarned(null); clearCopied()
@@ -764,8 +766,8 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
     // Held on one object because these are written from inside the event
     // callback and read after the stream ends.
     const out: { saved: SavedVersion | null; failed: boolean; touched: boolean
-                 code: string | null; runId: string | null; warning: Warning | null } =
-      { saved: null, failed: false, touched: false, code: null, runId: null, warning: null }
+                 code: string | null; runId: string | null; warnings: Warning[] } =
+      { saved: null, failed: false, touched: false, code: null, runId: null, warnings: [] }
     try {
       // The description goes UNTRIMMED: the route trims it, and decides from
       // that trimmed comparison whether the version reads 'regenerated' or
@@ -799,13 +801,15 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
           out.code = String(ev.robot_code)
           out.runId = typeof ev.workflow_id === 'string' ? ev.workflow_id : null
           if (Array.isArray(ev.not_found_lines) && ev.not_found_lines.length > 0) {
-            out.warning = {
+            out.warnings.push({
               // The notice ends by naming the Generate page's log, which is not here.
               title: String(ev.not_found_notice ?? '').replace(' — details in Generation Logs below', ''),
               // Without its first line, the title again, and its last, about the Generate page's editor.
               lines: ev.not_found_lines.slice(1, -1).map(String),
-            }
+            })
           }
+          const notChecked = notCheckedLine(ev)
+          if (notChecked) out.warnings.push({ title: notChecked, lines: [] })
           setStage('Saving the new version…')
         } else if (ev.status === 'error') {
           out.failed = true
@@ -830,8 +834,8 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
       // a regeneration that FAILS attaches to it with no version (spec case
       // 10), so the list is told either way. A refusal answered before the
       // stream began wrote nothing, and says nothing.
-      if (out.saved && out.warning) {
-        setWarned({ saved: out.saved, warning: out.warning })
+      if (out.saved && out.warnings.length) {
+        setWarned({ saved: out.saved, warnings: out.warnings })
         onFinished(null) // re-reads the list and leaves the dialog open
       } else if (out.touched) onFinished(out.saved)
     }
@@ -841,7 +845,7 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
   const canWrite = !!detail && !!query.trim() && !busy
 
   if (warned) {
-    const { saved, warning } = warned
+    const { saved, warnings } = warned
     // Its buttons still take a click while it fades out: only the first one counts.
     const finish = (run: boolean) => { if (target) onFinished({ ...saved, run }) }
     return (
@@ -858,8 +862,12 @@ function UpdateDialog({ target, onClose, onFinished }: Readonly<{
             role="alert"
             className="flex flex-col gap-1.5 rounded-md border border-l-4 border-amber-200 border-l-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:border-amber-900 dark:border-l-amber-500 dark:bg-amber-950 dark:text-amber-400"
           >
-            {warning.title && <p className="font-semibold">{warning.title}</p>}
-            {warning.lines.map((line, i) => <p key={i}>{line}</p>)}
+            {warnings.map(({ title, lines }, i) => (
+              <Fragment key={i}>
+                {title && <p className="font-semibold">{title}</p>}
+                {lines.map((line, j) => <p key={j}>{line}</p>)}
+              </Fragment>
+            ))}
           </div>
           <DrawerCode version={{ robot_code: saved.robotCode }} copied={copied} onCopy={copy} />
           <DialogFooter className="gap-2 sm:gap-2">

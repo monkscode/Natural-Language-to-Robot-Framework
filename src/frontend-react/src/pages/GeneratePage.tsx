@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { api, isAccessLoss } from '@/lib/api'
 import { StreamDroppedError, streamSSE } from '@/lib/sse'
+import { notCheckedLine } from '@/lib/dryrun'
 import { Zap, Play, Plus, Download, Copy, Check, ChevronDown, ExternalLink, CheckCircle2, XCircle, FileText, X, ThumbsUp, ThumbsDown, Brain, ScanSearch, Code2, ShieldCheck, Crosshair, AlertTriangle, Info } from 'lucide-react'
 import RobotCodeEditor from '@/components/RobotCodeEditor'
 import { ALREADY_RECORDED_HEADING, SWITCHED_OFF_MARKER } from '@/components/RecordedCorrections'
@@ -1028,37 +1029,21 @@ export function FeedbackPanel({ outcome, workflowId }: Readonly<{ outcome: Exclu
 /**
  * The generation-log lines a completed /generate-test event has to record,
  * in the order they must appear.
- *
- * Do NOT name a cause for 'unverified'. It means the dryrun gate could not
- * run, and Docker being down is only one of several reasons — the backend
- * sends the actual one as dryrun_message. Asserting "Docker unavailable" sent
- * people to check a healthy Docker while the real fault was elsewhere.
  */
 function generationCompleteLogs(data: {
   robot_code?: unknown
   dryrun_status?: unknown
-  dryrun_message?: unknown
-  dryrun_errors?: unknown
   not_found_lines?: unknown
 }): { kind: LogEntry['kind']; msg: string }[] {
   // Backend-built sentences for elements not found; absent when all were found.
   const notFound = Array.isArray(data.not_found_lines) && data.not_found_lines.length > 0
     ? data.not_found_lines.map(msg => ({ kind: 'warning' as const, msg: String(msg) }))
     : []
-  if (data.dryrun_status !== 'failed' && data.dryrun_status !== 'unverified') {
-    return notFound.length
-      ? notFound
-      : [{ kind: 'success', msg: `Generated test.robot (${String(data.robot_code).split('\n').length} lines)` }]
-  }
-  const lines: { kind: LogEntry['kind']; msg: string }[] = [{
-    kind: 'error',
-    msg: data.dryrun_status === 'failed'
-      ? 'Delivered — dryrun found issues you may want to review'
-      : 'Delivered — this test was NOT verified, because the dryrun could not run',
-  }]
-  if (data.dryrun_message) lines.push({ kind: 'error', msg: String(data.dryrun_message) })
-  if (data.dryrun_errors) lines.push({ kind: 'error', msg: String(data.dryrun_errors) })
-  return [...lines, ...notFound]
+  const notChecked = notCheckedLine(data)
+  if (notChecked) return [{ kind: 'error', msg: notChecked }, ...notFound]
+  return notFound.length
+    ? notFound
+    : [{ kind: 'success', msg: `Generated test.robot (${String(data.robot_code).split('\n').length} lines)` }]
 }
 
 /* ── The single adaptive action button: code present → Run Test; otherwise

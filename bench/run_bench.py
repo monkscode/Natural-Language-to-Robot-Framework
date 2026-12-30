@@ -471,10 +471,11 @@ def run_once(base_url: str, token: str | None, query_id: str, query: str,
 
     workflow_id = ident["workflow_id"]
     if workflow_id:
-        # Failed generations never leave a workflow_metrics row (the service
-        # deletes its temp metrics on error) — skip the retry poll, but still
-        # capture+detach: pre-failure LLM calls are already in llm_traces.
-        if ident["generation_status"] == "complete":
+        # Failed generations leave no workflow_metrics row (the service deletes
+        # its temp metrics on error), a test withheld by the dryrun gate excepted
+        # — skip the retry poll, but still capture+detach: pre-failure LLM calls
+        # are already in llm_traces.
+        if ident["generation_status"] == "complete" or ident["dryrun_status"]:
             data = fetch_metrics_data(conn, workflow_id)
             if data is not None:
                 warn_if_zero_crewai_tokens(data, query_id, repeat, workflow_id)

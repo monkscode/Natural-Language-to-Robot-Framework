@@ -98,6 +98,22 @@ class TestStageAttribution:
         assert cb.stage_metrics["planner"]["tokens"] == 99
         llm.pop_stage_usage.assert_called_once()
 
+    def test_a_second_writing_adds_to_its_stage(self):
+        """The gate may start the assembler once more: overwriting would lose the first writing from the stages."""
+        from src.backend.crew_ai.callbacks import StageMetricsCallback
+
+        cb = StageMetricsCallback(step_logger=Mock(), llm=_llm_returning(llm_calls=1, prompt_tokens=70, completion_tokens=30,
+                                                                         tokens=100, cost=0.0001))
+        for _ in range(3):
+            cb.mark_stage("assembler")
+            cb._stage_started -= 10.0
+            cb(_task_output())
+
+        stage = cb.stage_metrics["assembler"]
+        assert (stage["llm_calls"], stage["prompt_tokens"], stage["completion_tokens"], stage["tokens"], stage["cost"]) == (
+            3, 210, 90, 300, 0.0003)
+        assert 30.0 <= stage["duration_s"] < 35.0
+
     def test_no_output_len_key(self):
         """output_len was dropped — it measured nothing anyone reads."""
         from src.backend.crew_ai.callbacks import StageMetricsCallback

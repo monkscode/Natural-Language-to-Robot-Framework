@@ -203,8 +203,8 @@ assembler --> llm : Code generation
 workflow --> postgres : learning context, traces,\nmetrics (learning ON)
 
 threadqueue --> workflow : 19. Get robot_code
-workflow --> dryrun : 20. robot --dryrun\nvalidate + repair
-dryrun --> workflow : 21. Validated code\n(or loud failure)
+workflow --> dryrun : 20. robot --dryrun\nvalidate + repair,\nthen one new writing
+dryrun --> workflow : 21. Validated code\n(or no test: plain sentence)
 workflow --> robotfile : 22. Save to\nrobot_tests/{run_id}/
 workflow --> docker : 23. Execute test
 docker --> builder : 24. Build image\n(first time only)
@@ -497,7 +497,9 @@ Stage 3 — Code Assembler (LLM agent, own single-task crew):
     browser-service never performs — a Wait For Elements State excepted —, a repeated
     action, a test timeout, a loop) leaves the file unchanged + one WARNING.
     Then the robot --dryrun validate-and-repair loop
-    (dryrun_service.validate_and_repair — deterministic; unrepairable → loud fail);
+    (dryrun_service.validate_and_repair — deterministic; unrepairable → the assembler
+    writes the test once more; Robot itself still fails it → an error event, no code is
+    handed over; only our own stricter rule objects → the test is handed over);
     the repair LLM is handed the test WITHOUT the two lines, and the insert runs again
     on every repaired file
 13. Generates run_id: uuid.uuid4()

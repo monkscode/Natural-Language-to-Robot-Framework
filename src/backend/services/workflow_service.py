@@ -159,6 +159,10 @@ def get_active_workflow_count() -> int:
         return _active_workflow_count
 
 
+# What the user reads when our own test stays broken: no error text, no Robot words (owner, 2026-12-29).
+_NOT_FINISHED_MESSAGE = "We could not finish this test. Please try again."
+
+
 def _safe_delete_temp_metrics(workflow_id: str) -> None:
     """Delete the temp metrics file for a workflow, swallowing all errors.
 
@@ -805,6 +809,8 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             dialogs = getattr(run_result, "dialogs", ()) or ()
             # The plan the test was written from; the gate asks one repair for what the test left out.
             plan_steps = getattr(run_result, "plan_steps", ()) or ()
+            # The assembler's own call; the gate makes it once more when no repair mends the test.
+            write_again = getattr(run_result, "write_again", None)
 
         # Store hint metadata for the execution phase to consume
         if hint_metadata:
@@ -817,15 +823,15 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             extract_and_normalize_robot_code(crew_with_results.tasks[-1].output, secret_fields, plan_steps), change_waits)
         warn_missing_option_locators(robot_code, option_cells)
 
-        # Deterministic robot --dryrun gate + bounded Assembler repair loop.
-        # SOFT gate: Docker down / any error degrades to dryrun_status:'unverified'
-        # and still delivers; it never raises here. Repair LLM cost is folded into
+        # Deterministic robot --dryrun gate + bounded Assembler repair loop + one new writing.
+        # Docker down / any error degrades to dryrun_status:'unverified' and still delivers;
+        # 'failed' is withheld below, after the metrics. It never raises here. Repair LLM cost is folded into
         # crewai_* below. Runs in this worker thread (blocking Docker I/O is fine —
         # not the asyncio loop) and AFTER create_workflow_span has closed (R5).
         gate = validate_and_repair(
             workflow_id, robot_code, model_provider, model_name,
             progress_queue=progress_queue, change_waits=change_waits, secret_fields=secret_fields,
-            option_cells=option_cells, plan_steps=plan_steps,
+            option_cells=option_cells, plan_steps=plan_steps, write_again=write_again,
         )
         # Last: nothing changes the test after this, so the comment and the user's line say what it checks.
         robot_code, page_counts = note_page_counts(gate["code"], page_counts)
@@ -1049,6 +1055,16 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
             logging.error(f"❌ Failed to record unified metrics: {metrics_error}", exc_info=True)
             _safe_delete_temp_metrics(workflow_id)
 
+        # Our own broken test is never handed over. Status 'error', as any failed generation: no code, no test
+        # version, no run. dryrun_status tells the bench that this one has a metrics row.
+        if gate["dryrun_status"] == "failed":
+            logging.error("Generated test withheld: run_id=%s still fails the dryrun (signal: test-withheld): %s",
+                          workflow_id, redact_secrets(gate.get("dryrun_errors", "")))
+            _safe_evict_hint_metadata(workflow_id)
+            yield {"status": "error", "message": redact_secrets(gate.get("message") or _NOT_FINISHED_MESSAGE),
+                   "workflow_id": workflow_id, "dryrun_status": "failed"}
+            return
+
         # Calculate stats for success message
         lines = len(robot_code.split('\n'))
 
@@ -1072,8 +1088,8 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
 
         # Final completion. Reuse status:'complete' (NO new top-level status — a new
         # value would fall through the frontend switch and hang the button). When the
-        # gate did not pass, attach dryrun_status + dryrun_errors so the frontend can
-        # surface a warning without a new status.
+        # test was not checked, attach dryrun_status so the frontend can say so;
+        # why is in the gate's own log line.
         complete_event = {"status": "complete", "robot_code": robot_code, "workflow_id": workflow_id, "message": f"{EMOJI['success']} Test generation complete."}
         if to_tell:
             counts, asked = ([{**entry, "description": redact_secrets(entry["description"])} for entry in entries]
@@ -1085,17 +1101,6 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
                 len(not_found), bool(page_counts), page_error, bool(idle_enters), bool(dialogs), bool(texts))
         if gate["dryrun_status"] != "passed":
             complete_event["dryrun_status"] = gate["dryrun_status"]
-            # Masked here, not in the gate: the repair needs the raw text.
-            complete_event["dryrun_errors"] = redact_secrets(gate.get("dryrun_errors", ""))
-            # The gate's own reason for degrading. 'unverified' has several
-            # causes (executor hop down, runner image missing, container
-            # produced no output.xml) and only the gate knows which; it records
-            # that in `message`, and dryrun_errors cannot carry it because only
-            # the 'failed' exit sets that key. Without this the client had
-            # nothing to show and had to assert one hard-coded cause. A 'failed'
-            # gate carries `message` too when the provider refused a repair call.
-            if gate.get("message"):
-                complete_event["dryrun_message"] = redact_secrets(gate["message"])
         yield complete_event
 
     except NoSiteNamedError as e:
@@ -1319,9 +1324,9 @@ def _record_generation_failure(result_store: dict, user: dict | None,
                                test_id: str | None = None) -> None:
     """Write a test_runs row for a run that never produced code.
 
-    Without this a generation failure leaves no trace anywhere: the metrics
-    block runs after the dryrun gate, so _GenerationError returns before any
-    row is written and the run is invisible to History and to Grafana.
+    Without this a generation failure leaves no trace in History: the metrics
+    block runs after the dryrun gate, so only a withheld test (broken after its
+    new writing) gets a metrics row; any other failure is invisible to Grafana.
 
     Status 'error' already exists in test_runs and in the SPA's RunStatus and
     filter list, so this adds no vocabulary and needs no UI change.

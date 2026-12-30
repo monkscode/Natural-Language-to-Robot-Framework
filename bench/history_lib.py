@@ -162,6 +162,7 @@ def normalise_dryrun(generation_status: str | None,
        `passed`.
     2. A non-blank CSV cell is the next best evidence. Only `failed` ever
        appears there, on 2 of 1,984 rows.
+       Since 2026-12-29 a withheld test (`generation_status = 'error'`) has both 1 and 2.
     3. `generation_status = 'error'` means the run never reached the gate.
        All 34 such rows have a blank cell, and none carries a recorded value,
        so this branch and branch 1 are disjoint on the real corpus. Calling

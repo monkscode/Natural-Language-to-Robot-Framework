@@ -10,10 +10,12 @@ Replaces the removed CrewAI LLM validator agent (Q1 root cause: code was declare
      ONLY the flagged keyword/syntax (conservative; §8.1). Returns the repaired task
      output AND a usage dict so the repair's LLM cost can be folded into the
      dashboard's crewai_* totals (§5 / decision 5).
-  3. validate_and_repair — orchestrates the gate + a bounded repair loop. It is a
-     SOFT gate: Docker unavailable / any error → dryrun_status:'unverified' and the
-     code is STILL delivered. It NEVER raises to its caller and NEVER touches the
-     learning system.
+  3. validate_and_repair — orchestrates the gate + a bounded repair loop, and has the
+     assembler write a test no repair could mend ONCE more. A dryrun that cannot run
+     (Docker unavailable / any error) → dryrun_status:'unverified' and the code is
+     STILL delivered; 'failed' → the caller hands no test over. Only Robot's own 'fail'
+     ends there: a test only our rule on <errors> refuses is delivered. It NEVER raises
+     to its caller and NEVER touches the learning system.
   4. extract_and_normalize_robot_code — the shared CrewAI-output extraction +
      normalization pipeline used by BOTH the main generation path and the repair
      path, so they normalize identically.
@@ -86,8 +88,10 @@ from src.backend.crew_ai.element_identification import (
     words_to_demand,
 )
 from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
+from src.backend.crew_ai.provider_retry import CUT_ANSWER
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
+from src.backend.core.secret_redaction import redact_secrets
 from src.backend.core.secret_scrub import is_planted
 from src.backend.services.docker_service import (
     IMAGE_TAG,
@@ -361,7 +365,8 @@ def _parse_dryrun_output_xml(output_xml_path: str, exit_code: int) -> tuple[bool
       (3) <errors> contains a <msg level="ERROR">
           ^ REQUIRED: a failed `Library` import does NOT change the exit code or the
             fail count (stays 0 / PASS) — it appears ONLY in <errors>. Exit code and
-            statistics alone would miss it.
+            statistics alone would miss it. This one is OUR rule, stricter than Robot: it
+            starts a repair, but alone it never withholds the test (validate_and_repair).
     Error text is collected from BOTH:
       - every <msg level="FAIL"> / <status status="FAIL"> under failing <kw>/<test>
         nodes (unknown keyword, wrong arg count — includes RF's "Did you mean:
@@ -642,7 +647,7 @@ def repair_robot_code(run_id, robot_code, dryrun_errors, model_provider,
 
 
 # ---------------------------------------------------------------------------
-# Orchestration — the soft gate (generation path only; O2 dropped execute-only)
+# Orchestration — the gate (generation path only; O2 dropped execute-only)
 # ---------------------------------------------------------------------------
 
 def _accumulate_usage(acc: dict, add: dict) -> None:
@@ -677,13 +682,25 @@ def _push_progress(progress_queue, message: str, progress: int | None = None) ->
         logger.warning("🔬 DRYRUN: progress push failed (non-blocking): %s", e)
 
 
+def _refusal(exc: Exception, model_provider: str) -> str | None:
+    """The user's sentence when the provider refused this call (429, 503, timeout, billing, ...), else None. An answer
+    cut at the length limit has a sentence too, but nobody refused it."""
+    if CUT_ANSWER in str(exc):
+        return None
+    return friendly_setup_error(exc, model_provider) or friendly_provider_error(exc)
+
+
 def validate_and_repair(run_id, robot_code, model_provider, model_name, progress_queue,
-                        change_waits=None, secret_fields=(), option_cells=(), plan_steps=()) -> dict:
-    """Soft dryrun gate + bounded Assembler repair loop (generation path only).
+                        change_waits=None, secret_fields=(), option_cells=(), plan_steps=(), write_again=None) -> dict:
+    """Dryrun gate + bounded Assembler repair loop + one new writing (generation path only).
+
+    `write_again` (`RunCrewResult.write_again`): the assembler's own call. When the loop ends without a test that passed,
+    and no repair was refused by the provider, it is made ONCE more, from scratch; its test gets the same treatment as a
+    repaired one and one dryrun, and no repair. None: no new writing.
 
     `plan_steps` (`RunCrewResult.plan_steps`): the steps the test was written from. What they ask for and the test
     lacks (`plan_check.plan_misses`) goes to ONE repair, together with the dryrun's errors if there are any, and inside
-    the same MAX_DRYRUN_FIXES budget: the most model calls a generation can cost stay what they were. A test that passed
+    the same MAX_DRYRUN_FIXES budget: it adds nothing to the most model calls a generation can cost. A test that passed
     the dryrun is only replaced by one that passes too, lacks less, still holds its every line and takes no action of the
     plan once more than the plan does (`plan_check.only_adds`).
     What is still missing at the end is delivered, with one WARNING.
@@ -702,12 +719,12 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
 
     Returns a dict ALWAYS (never raises — a gate exception must never reach the
     outer workflow handler, which would convert a deliverable result into a hard
-    error, the opposite of the soft-gate contract):
-        {"code": <possibly-repaired code>,
+    error, before its metrics row is written):
+        {"code": <the test to hand over; with "failed" a broken one, never to be handed over>,
          "dryrun_status": "passed" | "failed" | "unverified" | "skipped",
          "dryrun_errors": <str, only when failed>,
-         "message": <str, only when unverified (why), or failed after the provider
-                     refused a repair call (its setup, rate-limit or no-answer sentence)>,
+         "message": <str, only when failed after the provider refused a repair or the new
+                     writing (its setup, rate-limit or no-answer sentence)>,
          "repair_usage": <dict, calculate_crewai_cost shape; {} when no repair ran>,
          "dryrun_attempts": <int, dryruns invoked>,
          "dryrun_repairs": <int, repair rounds invoked>,
@@ -727,7 +744,11 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
            - fail with attempts left → conservative repair (fault-isolated; §8.3),
              stop early if repair errors / empties / makes no change (§8.6).
            - any dryrun infra failure → unverified (graceful degrade).
-      4. Exhausted without a pass → failed (still delivered — soft gate).
+      4. Exhausted without a pass → the assembler writes the test once more, one dryrun:
+         pass → passed; cannot run → unverified; else failed (the caller withholds it).
+      5. Instead of any 'failed', and of an 'unverified' after a dryrun that did run: a test Robot itself
+         passes and only our own rule refuses → passed, with one WARNING. Our rule sees what Robot's dryrun
+         passes and the real run may still fail on (a broken Variables row the test uses): hence step 4 first.
 
     NEVER calls the learning system (learn-5): dryrun pass/fail must not enter the
     learning DB; only the real Docker run feeds learning.
@@ -739,6 +760,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     counters = {"dryrun_attempts": 0, "dryrun_repairs": 0}
     guardrail_attempts: dict = {}
     repair_duration_s = 0.0
+    answered: dict = {}  # test -> the dryrun's answer to it
 
     def _misses_of(text) -> list:
         """What the plan asked for and `text` lacks, read without the framework's own change-wait lines."""
@@ -754,12 +776,36 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     def _result(**fields) -> dict:
         """Every exit carries the counters — the four outcomes are equally
         interesting and a missing key would read as zero downstream."""
-        if misses := _misses_of(fields["code"]):
+        if fields["dryrun_status"] != "failed" and (misses := _misses_of(fields["code"])):
             logger.warning("🔬 Plan check: run_id=%s delivered with %s (signal: plan-check-unresolved)", run_id, summary(misses))
         return {"repair_usage": repair_usage,
                 "guardrail_attempts": guardrail_attempts,
                 "repair_duration_s": round(repair_duration_s, 3),
                 **counters, **fields}
+
+    def _dryrun(text) -> dict:
+        """One dryrun of `text`. Robot's exit code counts its failed tests: with 0 only our own rule can have refused it.
+        The same text again gets its answer again: a runner that dies now must not turn a refused test into an unchecked one."""
+        if text in answered:
+            return answered[text]
+        counters["dryrun_attempts"] += 1
+        result = answered[text] = runner_exec_client.dryrun(run_id, text)
+        if not result["passed"] and result.get("exit_code") == 0:
+            overruled.append((text, result["errors"]))
+        return result
+
+    def _overruled() -> dict:
+        """The test Robot passes and we object to: the one that lacks the least of the plan, the newest of equals."""
+        text, errors = min(reversed(overruled), key=lambda test: len(_misses_of(test[0])))
+        logger.warning("🔬 DRYRUN: run_id=%s Robot passes the test, only our own rule objects: it is handed over "
+                       "(signal: own-rule-overruled): %s", run_id, redact_secrets(errors))
+        return _result(code=text, dryrun_status="passed")
+
+    def _finished(task_output) -> str:
+        """An answer of the assembler as the finished test: the chain, then the two change-wait lines."""
+        text = insert_change_waits(extract_and_normalize_robot_code(task_output, secret_fields, plan_steps), change_waits)
+        warn_missing_option_locators(text, option_cells)
+        return text
 
     # The assembler's 80% checkpoint. Its TaskCompletedEvent is lost to the
     # event-bus handler race (see progress_events._on_task_started); the gate
@@ -781,25 +827,24 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
         runner_exec_client.ensure_image()
     except Exception as e:
         logger.warning(
-            "🔬 DRYRUN: executor/image unavailable — delivering unverified: %s",
-            e, exc_info=True,
+            "🔬 DRYRUN: run_id=%s executor/image unavailable — delivering unverified: %s",
+            run_id, e, exc_info=True,
         )
-        return _result(code=robot_code, dryrun_status="unverified",
-                       message=f"Verification unavailable: {e}")
+        return _result(code=robot_code, dryrun_status="unverified")
 
     code = robot_code
     last_result = None
     provider_hint = None
     good = None    # (code, number of plan misses) of a test that passed the dryrun but lacks something the plan asked for
     asked = False  # the plan's misses go to one repair only
+    overruled = []  # (code, errors) of each test Robot itself passes and only our own rule refuses
     try:
         for attempt in range(settings.MAX_DRYRUN_FIXES + 1):
             # Advance the bar to 88 on the first verify only; re-verifies after a
             # repair hold the bar (progress=None) so it never moves backwards.
             _push_progress(progress_queue, "🔬 Verifying generated test...",
                            88 if attempt == 0 else None)
-            counters["dryrun_attempts"] += 1
-            last_result = runner_exec_client.dryrun(run_id, code)
+            last_result = _dryrun(code)
             misses = _misses_of(code)
 
             if last_result["passed"]:
@@ -830,9 +875,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     _accumulate_usage(repair_usage, attempt_usage)
                     for _name, _count in (attempt_guardrails or {}).items():
                         guardrail_attempts[_name] = guardrail_attempts.get(_name, 0) + _count
-                    new_code = extract_and_normalize_robot_code(task_output, secret_fields, plan_steps)
-                    new_code = insert_change_waits(new_code, change_waits)
-                    warn_missing_option_locators(new_code, option_cells)
+                    new_code = _finished(task_output)
                 except Exception as e:
                     # §8.3 — repair fault isolation: degrade with current code,
                     # never propagate to the outer handler.
@@ -842,7 +885,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     )
                     # A 429 / 503 / timeout here is the provider's, not the test's:
                     # the same sentence the workflow gives it, carried as the gate's message.
-                    provider_hint = friendly_setup_error(e, model_provider) or friendly_provider_error(e)
+                    provider_hint = _refusal(e, model_provider)
                     break
                 finally:
                     # finally, not the success path: a repair that raised still
@@ -868,16 +911,41 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
         # dryrun hop failure mid-loop (executor unreachable, no output.xml,
         # timeout, unreadable XML) → graceful degrade.
         logger.warning(
-            "🔬 DRYRUN: dryrun execution error — delivering %s (non-blocking): %s",
-            "unverified" if good is None else "the test that passed before the plan repair", e, exc_info=True,
+            "🔬 DRYRUN: run_id=%s dryrun execution error — delivering %s (non-blocking): %s",
+            run_id, "an earlier test Robot passed" if good or overruled else "unverified", e, exc_info=True,
         )
         if good is None:
-            return _result(code=code, dryrun_status="unverified", message=str(e))
+            return _overruled() if overruled else _result(code=code, dryrun_status="unverified")
 
     if good is not None:
         return _result(code=good[0], dryrun_status="passed")
 
-    # Loop exhausted (or broke early) without a pass → failed, but STILL delivered.
+    # Loop exhausted (or broke early) without a pass: one new writing, unless the provider just refused a call.
+    if write_again is not None and provider_hint is None:
+        logger.warning("🔬 DRYRUN: run_id=%s no repair mended the test, it is written once more (signal: test-written-again): %s",
+                       run_id, redact_secrets(last_result["errors"]))
+        _push_progress(progress_queue, "✍️ Writing the test again...")
+        new_code = ""
+        try:
+            new_code = _finished(write_again())
+        except Exception as e:
+            logger.warning("🔬 DRYRUN: the new writing failed (non-blocking): %s", e, exc_info=True)
+            provider_hint = _refusal(e, model_provider)
+        if new_code.strip():  # an empty file makes the runner write no output.xml: it would read as unverified
+            code = new_code
+            _push_progress(progress_queue, "🔬 Verifying generated test...")
+            try:
+                last_result = _dryrun(code)
+            except Exception as e:
+                logger.warning("🔬 DRYRUN: run_id=%s dryrun execution error — delivering %s (non-blocking): %s",
+                               run_id, "an earlier test Robot passed" if overruled else "unverified", e, exc_info=True)
+                return _overruled() if overruled else _result(code=code, dryrun_status="unverified")
+            if last_result["passed"]:
+                logger.info("🔬 DRYRUN: passed for run_id=%s (the new writing)", run_id)
+                return _result(code=code, dryrun_status="passed")
+
+    if overruled:
+        return _overruled()
     return _result(code=code, dryrun_status="failed",
                    dryrun_errors=last_result["errors"] if last_result else "",
                    **({"message": provider_hint} if provider_hint else {}))

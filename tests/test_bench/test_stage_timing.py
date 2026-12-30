@@ -153,6 +153,13 @@ class TestRunIdentity:
         ident = extract_run_identity(events)
         assert ident["dryrun_status"] == "unverified"
 
+    def test_a_withheld_test_is_a_failed_generation_that_names_the_gate(self):
+        events = [(0.0, _gen(5, "start", workflow_id="wf-1")),
+                  (3.0, _gen(None, "We could not finish this test. Please try again.", status="error",
+                             workflow_id="wf-1", dryrun_status="failed"))]
+        assert extract_run_identity(events) == {"workflow_id": "wf-1", "generation_status": "error",
+                                                "test_status": None, "dryrun_status": "failed"}
+
     def test_generation_error(self):
         events = [
             (0.0, _gen(5, "🧠 Analyzing your test requirements...")),
