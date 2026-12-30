@@ -110,7 +110,7 @@ def true(expression, said="Verify that 3 is selected", **more):
     (read(), true("len(${rating}) == 3", "Verify that 3 options are selected")),
     (read(), should("${rating} == 3", "Should Be True")),
     (read("validate    len(value) == 3"),),
-], ids=lambda check: f"{check[0]['keyword']} {check[-1]['value'] or check[-1].get('condition_expression')}")
+], ids=lambda check: f"{check[0]['keyword']} {check[-1].get('value') or check[-1].get('condition_expression')}")
 def test_a_count_a_number_or_another_attribute_stays(check):
     """"3 stars" in a number is no Python any more, and the value attribute is still 3."""
     plan = (pick("3", step_description="Select 3"), *check)
