@@ -2068,13 +2068,27 @@ _OF_ITS_WORDS_RE = re.compile(
 
 # "the file name contains report.csv", "it ends with report.csv", "has report.csv in its name": a part of the name.
 _PART_OF_A_NAME_RE = re.compile(
-    r"\b(?:start|begin|end)(?:s|ing)? (?:with|in)\b|name\W+(?:(?!(?:is|and|equals?)\b)\w+\W+){0,6}(?:contain|includ)"
+    r"\b(?:start|begin|end)(?:s|n?ing)? (?:with|in)\b|name\W+(?:(?!(?:is|and|equals?)\b)\w+\W+){0,6}(?:contain|includ)"
     r"|\bin (?:its|the) (?:file ?)?name\b|\bpart of (?:its|the)\b", re.IGNORECASE)
+
+# Which end of the name: what stands right in front of the text. "Starts with 2026, report.csv behind it" names none for report.csv.
+_AT_ONE_END_RE = re.compile(
+    r"(?<!\bor )\b(?:(start|begin)|end)(?:s|n?ing)? (?:with|in) (?:the )?(?:(?:(?:file ?)?name|text|words?) )?[^\w\s]*$", re.IGNORECASE)
+
+
+def _name_check(clauses: list[str], name: re.Pattern[str]) -> str:
+    """The keyword that compares a file's name as these clauses ask: the whole name, its start, its end, or a part of it. A
+    part when they do not say for sure which end is meant: each of the others holds for no more names than that."""
+    if not any(map(_PART_OF_A_NAME_RE.search, clauses)):
+        return "Should Be Equal"
+    ends = {(end := _AT_ONE_END_RE.search(clause[:at.start()])) and ("Should Start With" if end[1] else "Should End With")
+            for clause in clauses for at in name.finditer(clause)}
+    return ends.pop() or "Should Contain" if len(ends) == 1 else "Should Contain"
 
 
 def _named_checks(steps: list[dict[str, Any]], user_query: str) -> dict[int, dict[str, str]]:
     """{step index: what its value asks to compare, though its keyword compares nothing}: `file_name` for the file of a
-    download (`file_name_part` when the request asks for a part of it), `dialog_message` for words of a dialog's message.
+    download, with the keyword that compares it (`name_check`), `dialog_message` for words of a dialog's message.
     Only words the request holds too; the file's name in what it asks to verify: "download report.pdf" says which link to
     use, not what the file must be called."""
     asked, named = " ".join((user_query or "").split()).casefold(), {}
@@ -2085,9 +2099,8 @@ def _named_checks(steps: list[dict[str, Any]], user_query: str) -> dict[int, dic
         if not value or not whole.search(asked) or not _is_plain(step):
             continue
         if "download" in keyword and _FILE_NAME_RE.fullmatch(value):
-            if clauses := [clause for clause in _verify_clauses(user_query) if whole.search(clause.casefold())]:
-                part = any(map(_PART_OF_A_NAME_RE.search, clauses))
-                named[index] = {"file_name_part" if part else "file_name": value}
+            if clauses := [text for clause in _verify_clauses(user_query) if whole.search(text := " ".join(clause.split()).casefold())]:
+                named[index] = {"file_name": value, "name_check": _name_check(clauses, whole)}
         elif (keyword in _DIALOG_KEYWORDS and not _dialog_answer(step) and not re.search(r"[\\{}^\[\]=]", value)
               and not _NO_MESSAGE_RE.fullmatch(value) and value.lower() not in _STATE_WORDS
               and _VERIFY_Q.search(said) and _OF_ITS_WORDS_RE.search(said) and not _ANSWERS_RE.search(said)):
@@ -2095,10 +2108,10 @@ def _named_checks(steps: list[dict[str, Any]], user_query: str) -> dict[int, dic
     return named
 
 
-def download_names(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, bool], ...]:
-    """`(name, is it the whole one?)` of the files the request asks to check (_named_checks), for
+def download_names(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+    """`(name, the keyword that compares it)` of the files the request asks to check (_named_checks), for
     robot_code_normalizer.check_download_name."""
-    return tuple((step[key], key == "file_name") for step in plan_steps for key in ("file_name", "file_name_part") if step.get(key))
+    return tuple((step["file_name"], step["name_check"]) for step in plan_steps if step.get("file_name"))
 
 
 def dialog_messages(plan_steps: Sequence[dict[str, Any]]) -> tuple[str, ...]:
@@ -2111,8 +2124,8 @@ def dialog_messages(plan_steps: Sequence[dict[str, Any]]) -> tuple[str, ...]:
 
 # A drag's value that is no name of an element: an address (these signs, or one word with a mark in it), or a move ("to the
 # right", "by 100 pixels", "100, 0", "right").
-_ADDRESS_RE = re.compile(r"^[#.\[(/*]|=|>>|//|::| > |:nth-|\[")
-_MOVE_RE = re.compile(r"(?:to|by|from|over|until|towards?)\b|[a-z]+$|.*\d\s*(?:px\b|pixels?\b|%)|.*\d\s*[,;x]\s*-?\d|[\W\d_]*$")
+_ADDRESS_RE = re.compile(r"(?:^[#.\[(/*])|=|>>|//|::| > |:nth-|\[")
+_MOVE_RE = re.compile(r"(?:to|by|from|over|until|towards?)\b|(?:[a-z]+$)|.*\d\s*(?:px\b|pixels?\b|%)|.*\d\s*[,;x]\s*-?\d|(?:[\W\d_]*$)")
 _DROPS_ON = "drops_on"  # marks the step _name_drag_targets adds
 
 
@@ -2274,16 +2287,33 @@ def jumps(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
     return tuple((str(step["value"]).strip(), step["jump_address"]) for step in plan_steps if step.get("jump_address"))
 
 
-# "If the hours are not shown, use 24.6", "otherwise 24.6", "default to 24.6": the sentence, and the number behind its word.
+# "If the hours are not shown, use 24.6", "otherwise 24.6", "default to 24.6": the sentence, and the number behind its word. A
+# "when" alone names no such page ("When checking the hours, use 24.6 as the minimum"): what lacks stands behind it, on the same
+# side of the number. Nor does a "default": "the default quantity is 5" says what the page shows. An "if" does ("If the price says
+# Free, use 5"), unless the sentence says what else the number is for: nobody can list all the words for a page without a number.
 # shortcut: English only, as _VERIFY_Q is; in another language such a test stops on a page without the number. Upgrade when such requests come.
-_WITHOUT_IT_RE = re.compile(r"\b(?:if|when|where|unless|otherwise|else|default|defaults|fall(?:ing|s)? ?back|assume)\b", re.IGNORECASE)
+_WITHOUT_IT_RE = re.compile(r"\b(?:otherwise|else|default to|(?:by|as(?: the| a)?) default|fall(?:ing|s)? ?back|assume)\b", re.IGNORECASE)
+_IF_RE = re.compile(r"\b(?:if|when|whenever|where)\b|\b(unless)\b", re.IGNORECASE)
+_LACKS_RE = re.compile(
+    r"\b(?:no|not(?!\s+$)|none|nothing|never|cannot|without|missing|unavailable|absent|empty|blank|hidden|unknown|undefined|n/a|null|lack\w*|fail\w*)\b"
+    r"|n['’]t\b", re.IGNORECASE)
+_FOR_SOMETHING_ELSE_RE = re.compile(r"\d\W+(?:as(?! its)|for|of)\b", re.IGNORECASE)
+_THERE_RE = re.compile(r"\b(?:shown?|shows|display\w*|there|available|visible|listed|present|given|found|has|have|read\w*)\b", re.IGNORECASE)
 _TAKE_NUMBER_RE = re.compile(
     r"\b(?:use|take|otherwise|else|default|defaults|back|assume)\b(?:\W+[a-z]+){0,4}\W{1,3}?(-?\d++(?:\.\d++)?+)(?![\w,]*\d)", re.IGNORECASE)
 
 
+def _of_a_page_without_it(sentence: str) -> bool:
+    """Does the sentence say what holds when the page does not show it?"""
+    if _WITHOUT_IT_RE.search(sentence) or re.search(r"\bif\b", sentence, re.IGNORECASE) and not _FOR_SOMETHING_ELSE_RE.search(sentence):
+        return True
+    return any((asks := _IF_RE.search(side)) and (_THERE_RE if asks[1] else _LACKS_RE).search(side, asks.end())
+               for side in _TAKE_NUMBER_RE.split(sentence))
+
+
 def _numbers_without_the_page(user_query: str) -> tuple[float, ...]:
     """The numbers the request itself gives for a page that shows none."""
-    return tuple(float(number) for sentence in re.split(r"[.;!?]\s|\n", user_query or "") if _WITHOUT_IT_RE.search(sentence)
+    return tuple(float(number) for sentence in re.split(r"[.;!?]\s|\n", user_query or "") if _of_a_page_without_it(sentence)
                  for number in _TAKE_NUMBER_RE.findall(sentence))
 
 

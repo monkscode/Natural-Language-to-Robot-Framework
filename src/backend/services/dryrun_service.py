@@ -365,7 +365,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
                           ("refuse_unfound_checks", lambda code: refuse_unfound_checks(code, waits_until_gone(plan_steps))),
                           ("check_unread_texts", lambda code: check_unread_texts(
                               code, checked_without_words(plan_steps), words_to_demand(plan_steps))),
-                          ("leave_number_boxes", leave_number_boxes),
+                          ("leave_number_boxes", lambda code: leave_number_boxes(code, messages_to_see(plan_steps))),
                           ("look_for_messages", lambda code: look_for_messages(code, messages_to_see(plan_steps))),
                           ("add_value_waits", lambda code: add_value_waits(code, awaited_values(plan_steps))),
                           ("check_texts_as_shown", lambda code: check_texts_as_shown(code, texts_as_shown(plan_steps))),

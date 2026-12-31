@@ -4151,6 +4151,22 @@ def _needs_a_text(operator: str, expected: str) -> bool:
 # Options of a check that its copy in `Get Text    <element>    <operator>    <text>` has not: a right page would take the whole wait.
 _NOT_IN_THE_WAIT = ("strip_spaces=", "collapse_spaces=", "ignore_case=", "flags=")
 
+_IN_ANY_CASE = {"==": "==", "contains": "in", "not contains": "not in"}
+
+
+def _is_on(option: str) -> bool | None:
+    """Is `ignore_case=…` and the like switched on, as Robot reads its value? None when only the run knows."""
+    value = option.partition("=")[2].lower()
+    if value in ("false", "no", "off", "0", "none", "", "${false}", "${none}", "${empty}", "${0}"):
+        return False
+    return None if _ANY_VARIABLE_RE.search(value) and value not in ("${true}", "${1}") else True
+
+
+def _any_case_check(operator: str, text: str) -> tuple[str, str]:
+    """The last two cells of a `Get Text` that asks what a check with `ignore_case=True` asks, in Robot's own way: both sides
+    case-folded, a part or the whole. No pattern: "$" also stands before a line break, and (?i) does not know that ß is ss."""
+    return "validate", f"{text.casefold()!r} {_IN_ANY_CASE[operator]} value.casefold()".replace("\\", "\\\\")
+
 
 def _text_check(steps: list[_Step], resolved: list[list[str | None]], paths: list[tuple[int, ...]],
                 i: int) -> tuple[str, str, str | None, tuple[str, ...]] | None:
@@ -4182,8 +4198,8 @@ def _awaited_text_waits(
     The check stands in the read's own block: one below the loop would hold up every try. A read nobody asked to wait for
     ("refused") waits for a text that must come, never until one is gone: an error message that the page takes away after 4
     seconds was there. Nor does it wait for a check that forgives spaces: the wait forgives none, a right page would take 30
-    seconds. One that only forgives the letter case (`ignore_case=`) is waited for as a pattern that does too, written as
-    rewrite_text_checks_whole_word writes it."""
+    seconds. One that only forgives the letter case (`ignore_case=`) is waited for by a condition that does too, and for the same
+    text: a part of a word stays one (_any_case_check)."""
     steps = test.steps
     in_body = {name for step in steps for name in step.assigns}
     reads = []  # (index, element, operator, the wait's operator and cell, the expected text, the check's options)
@@ -4191,10 +4207,11 @@ def _awaited_text_waits(
         found = _text_check(steps, resolved, paths, i)
         if found and found[2] is not None and not any(_mentions_variable(found[1], name) for name in in_body):
             operator, cell, text, options = found
-            asked = (operator, cell)
-            if operator in ("==", "contains") and text and not re.search(r"[\\{}^\[\]]", text) and any(
-                    option.startswith("ignore_case=") for option in options):
-                asked = ("matches", f"(?i)^{_spelled(text)}$" if operator == "==" else _whole_word_pattern(text))
+            asked, options = (operator, cell), tuple(option for option in options if _is_on(option) is not False)
+            case = [_is_on(option) for option in options if option.startswith("ignore_case=")]
+            # Not known: the stricter one of the two, which never ends too early.
+            if case and (case[0] or operator == "not contains") and operator in _IN_ANY_CASE and text and not re.search(r"[\\{}]", text):
+                asked = _any_case_check(operator, text)
                 options = tuple(option for option in options if not option.startswith("ignore_case="))
             reads.append((i, _change_wait_key(resolved[i][0]), operator, asked, text, options))
     waits = {}
@@ -4623,11 +4640,12 @@ def _as_shown_rewrites(suite: _Suite, shown) -> dict[int, str]:
 
     def put_waits(above: list[tuple[_Step, list[str | None]]], value: str, pattern: str, parts: list[str]) -> None:
         """The waits add_value_waits copied from the check: `Get Text    <element>    contains    <the text>`, `matches    <its
-        pattern>`, or the text in `:has-text(…)`."""
+        pattern>`, the text in any letter case (_any_case_check), or in `:has-text(…)`."""
+        copied = {cell.casefold() for cell in (value, _whole_word_pattern(value), _any_case_check("contains", value)[1])}
         spelled = re.compile(rf""":has-text\((["']){re.escape(value)}\1\)""", re.IGNORECASE)
         for step, known in above:
             cells = [spelled.sub(lambda whole: "".join(f":has-text({whole[1]}{part}{whole[1]})" for part in parts), cell) for cell in step.args]
-            if step.args[-4:-3] == ["Get Text"] and (known[-1] or "").casefold() in (value.casefold(), _whole_word_pattern(value).casefold()):
+            if step.args[-4:-3] == ["Get Text"] and (known[-1] or "").casefold() in copied:
                 cells[-2:] = ["matches", pattern]
             if _is_value_wait_step(step) and cells != step.args:
                 put(step, 0, cells)
@@ -4827,17 +4845,18 @@ def _with_check_below(suite: _Suite, step: _Step, call: list[str], fresh: str, c
 _LETS_IT_FAIL = frozenset({"run keyword", "run keyword and continue on failure", "run keyword if", "run keyword unless", "if"})
 
 
-def _is_compared(test: _Test, variables: dict[str, str | None], text: str, answer: str | None = None, whole: bool = False) -> bool:
+def _is_compared(test: _Test, variables: dict[str, str | None], text: str, answer: str | None = None, check: str = "") -> bool:
     """Does a `Should ...` of the test compare this text, its own or a variable's? What stands in the message of a check is
-    none, and a line that sets a variable compares nothing. `answer`: only a check that reads this variable too. `whole`: only
-    one that asks whether both are equal, or any that wants another name."""
+    none, and a line that sets a variable compares nothing. `answer`: only a check that reads this variable too. `check`: only
+    this keyword, one that asks whether both are equal, or any that wants another name."""
     wanted = text.casefold()
+    fits = re.compile(rf"should (?:not |be equal|{check.lower().removeprefix('should ')})" if check else "should ")
     names = {name for name, value in variables.items() if wanted in (value or "").casefold()}
     for step, values in zip(test.steps, _follow(test, variables)):
         keyword, at = step.keyword, 0
         if keyword in _LETS_IT_FAIL:
             keyword, at = _keyword_run(step), _NAME_OF_THE_KEYWORD_RUN[keyword] + 1
-        if step.assigns or not re.match(r"should (?:not |be equal)" if whole else r"should ", keyword):
+        if step.assigns or not fits.match(keyword):
             continue
         end = at + (1 if keyword.endswith(("true", "empty")) else 2)
         cells = [(raw, value or raw) for raw, value in zip(step.args[at:end], values[at:end]) if not raw.startswith("msg=")]
@@ -5853,26 +5872,26 @@ def click_to_download(robot_code: str, locators) -> str:
 def check_download_name(robot_code: str, names) -> str:
     """Put `Should Be Equal    ${file.suggestedFilename}    <name>    ignore_case=True` below the line that has the download's
     answer, when the request asks for the name of the file and no line of the test compares the two: a `Download` of an element
-    with "webdrivermanager.png" as its value became a click, and any file passed. `Should Contain` only where the request asks
-    for a part of the name: "report.csv.exe" holds "report.csv" too.
+    with "webdrivermanager.png" as its value became a click, and any file passed. `Should Start With`, `Should End With` or
+    `Should Contain` only where the request asks for that part of the name: "report.csv.exe" holds "report.csv" too.
 
-    `names`: element_identification.download_names. Left alone: several names, a test with no answer or several of them,
-    templated tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
+    `names`: element_identification.download_names, each with its keyword. Left alone: several names, a test with no answer or
+    several of them, templated tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
     names = set(names or ())
     suite = _parse_suite(robot_code) if len(names) == 1 and "language:" not in robot_code.casefold() else None
     if suite is None or len(suite.tests) != 1 or _is_templated(suite.tests[0]):
         return robot_code
-    test, (name, whole) = suite.tests[0], names.pop()
+    test, (name, check) = suite.tests[0], names.pop()
     answers = _answers_of(test, suite.lines, "wait for download", "download")
     if len(answers) != 1:
         return robot_code
     answer = answers[0]
-    if answer.assigns and _is_compared(test, suite.variables, name, answer.assigns[0], whole):
+    if answer.assigns and _is_compared(test, suite.variables, name, answer.assigns[0], "" if check == "Should Contain" else check):
         return robot_code
     line = _with_check_below(suite, answer, [answer.parts[answer.keyword_idx].strip(), *answer.args], "${nlrf_file}",
-                             lambda variable: ["Should Be Equal" if whole else "Should Contain", variable[:-1] + ".suggestedFilename}", name, "ignore_case=True"])
+                             lambda variable: [check, variable[:-1] + ".suggestedFilename}", name, "ignore_case=True"])
     return _apply_rewrites(robot_code, suite, {answer.line_no: line},
-                           ("Download", "Promise To Wait For Download", "Wait For", "Should Contain", "Should Be Equal"),
+                           ("Download", "Promise To Wait For Download", "Wait For", check),
                            "Download name", "line(s)", "a check of the file's name (signal: download-name)")
 
 
@@ -6071,18 +6090,21 @@ _READS_AN_ELEMENT = ("get text", "get attribute", "get property")
 _STANDS_BETWEEN = ("sleep", "log", "take screenshot", "wait for load state")
 
 
-def leave_number_boxes(robot_code: str) -> str:
+def leave_number_boxes(robot_code: str, messages=()) -> str:
     """Put `Evaluate JavaScript    ${box}    <leave it when it is a number box>` below a `Fill Text    ${box}    20` when the
-    next step reads another element: a page hears that the number changed when the box is left.
+    next step reads another element: a page hears that the number changed when the box is left. A look for one of the `messages`
+    (element_identification.messages_to_see) is the first half of such a read: look_for_messages wrote it, and a repaired test
+    still has it, or the writer did.
 
     browser-service does not tell a number box from another input, so the line itself asks the page; in every other field it
     does nothing. Left alone: anything typed but a plain number, a next step that reads the box itself, clicks, types, presses
-    a key or waits for an element (a list of suggestions closes when the box is left), a read in another block, templated
+    a key or waits for another element (a list of suggestions closes when the box is left), a read in another block, templated
     tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
     suite = _parse_suite(robot_code) if re.search(r"(?:fill|type)[ _]?text", robot_code or "", re.IGNORECASE) else None
     if suite is None:
         return robot_code
     rewrites = {}
+    looked_for = {_change_wait_key(locator) for locator, _ in messages} - {None}
     for test in suite.tests:
         steps = test.steps
         resolved = _follow(test, suite.variables)
@@ -6092,8 +6114,10 @@ def leave_number_boxes(robot_code: str) -> str:
                 continue
             then = next((j for j in range(i + 1, len(steps)) if steps[j].keyword not in _STANDS_BETWEEN
                          and not (_is_value_wait_step(steps[j]) and steps[j].args[-1] != LEAVE_NUMBER_BOX)), None)
-            if (then is None or steps[then].keyword not in _READS_AN_ELEMENT or not resolved[then]
-                    or None in (box := _change_wait_key(resolved[i][0]), read := _change_wait_key(resolved[then][0])) or box == read):
+            if (then is None or not resolved[then]
+                    or None in (box := _change_wait_key(resolved[i][0]), read := _change_wait_key(resolved[then][0])) or box == read
+                    or not (steps[then].keyword in _READS_AN_ELEMENT
+                            or steps[then].keyword == "wait for elements state" and steps[then].args[1:2] in ([], ["visible"]) and read in looked_for)):
                 continue
             eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
             line = suite.lines[step.line_no].removesuffix("\r")

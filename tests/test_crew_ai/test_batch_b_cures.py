@@ -302,6 +302,18 @@ def test_only_this_exact_form(expression, check):
     ("Get the hours of Mars and default to 24.6 when they are missing", True), ("If there are no hours, fall back to the value 24.6", True),
     ("Get the hours of Mars", False), ("Check that Mars has 24.6 hours", False), ("If the page has no hours, use 24.65", False),
     ("If Mars shows 24.6 hours, open its page", False), ("Use 24.6 as the hours of Venus. If the hours of Mars are missing, stop", False),
+    ("Use 24.6 if the hours of Mars aren't there", True), ("If the hours of Mars, the red planet, cannot be read, take 24.6", True),
+    ("Unless the hours of Mars are shown, use 24.6", True), ("Where the page is empty, use 24.6", True),
+    ("If the page has no hours, the default is 24.6", True), ("Get the hours of Mars, use 24.6 as the default", True),
+    # an "if" in words no list holds, and what lacks behind a "when"
+    ("If the price is N/A, use 24.6", True), ("If the page says Coming soon, use 24.6", True), ("If the price says TBD, use 24.6 instead", True),
+    ("If the item is sold out, use 24.6 as its price", True), ("When the price is n/a, use 24.6", True),
+    ("If the hours are above 30, use 24.6 as the limit", False), ("If a popup opens, close it and use 24.6 for the quantity", False),
+    # a limit, and what a box holds: nothing is said of a page without the number
+    ("When checking the hours of Mars, use 24.6 as the minimum", False), ("Unless they are above 30, use 24.6 as the minimum", False),
+    ("When checking the hours of Mars, use 24.6 as the minimum, it must not be empty", False),
+    ("When the page opens, check that the default hours are 24.6", False), ("When checking the hours of Mars, do not use 24.6", False),
+    ("Check that the hours of Mars default is 24.6", False), ("Check that the page defaults to 24.6 hours", False),
 ])
 def test_a_number_the_request_gives_for_such_a_page_stays(query, stays):
     steps = _plan([_step("Get Text", "hours of Mars")], query, ["id=mars"])["plan_steps"]
@@ -349,6 +361,19 @@ def test_the_box_is_left_before_the_test_looks_for_the_message():
     lines = _done("Fill Text    ${box}    5", "${t}=    Get Text    id=error", "Should Contain    ${t}    Only 3 left", steps=steps, variables=BOX)
     assert lines[:2] == ["Fill Text    ${box}    5", LEFT]
     assert "Wait For Elements State    id=error    visible" in lines[2:lines.index("${t}=    Get Text    id=error")]
+
+
+def test_a_repaired_test_still_leaves_the_box_before_it_looks_for_the_message():
+    """The repair model gets the look for the message without the line above it, and the same test must come back."""
+    steps = _plan([_step("Fill Text", "quantity field", "5"),
+                   _step("Get Text", "error message", "Only 3 left", step_description="Check that the error message shows Only 3 left")],
+                  "Type 5 and check the message Only 3 left", ["id=n", "id=error"])["plan_steps"]
+    done = _chain(_test("Fill Text    ${box}    5", "${t}=    Get Text    id=error", "Should Contain    ${t}    Only 3 left", variables=BOX), steps)
+    handed = remove_row_click_guard(done)
+    assert "blur" not in handed and "Wait For Elements State    id=error    visible" in handed
+    assert _chain(handed, steps) == done
+    # the writer's own look for the message, too; a look for anything else may be for suggestions
+    assert _chain(handed, steps).count("blur") == 1 and "blur" not in _chain(handed.replace("id=error", "id=list"), steps)
 
 
 def test_a_stored_secret_is_not_touched_and_learning_never_sees_the_line():

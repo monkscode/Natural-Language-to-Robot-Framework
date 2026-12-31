@@ -121,10 +121,10 @@ _ACTION_Q = re.compile(
 # of a Given / When / Then with the "And" after it. `expectations` is the one place that reads them.
 _EXPECTED_Q = re.compile(
     r"\bexpected(?:\s+(?:results?|outcomes?|outputs?|behaviou?rs?)(?:\s+\d{1,3})?)?[*_]*\s*(?::|\s[-–—]\s)"
-    r"|^[^\w\n]*expected\s+(?:results?|outcomes?|outputs?|behaviou?rs?)[*_ \t\r]*$", re.IGNORECASE | re.MULTILINE)
+    r"|(?:^[^\w\n]*expected\s+(?:results?|outcomes?|outputs?|behaviou?rs?)[*_ \t\r]*$)", re.IGNORECASE | re.MULTILINE)
 _LINE_START = r"^(?:[^\w\n]|\d)*"  # "  2. "; never over a line break: a page of empty lines would take minutes
 _GIVEN_WHEN = re.compile(_LINE_START + r"(?:given|when)\b", re.IGNORECASE | re.MULTILINE)
-_PART = re.compile(rf"(?:{_LINE_START}|[,;.]\s+|(?<!and )(?=\bthen\b))(given|when|then|and|but)\b[,:]?", re.IGNORECASE | re.MULTILINE)
+_PART = re.compile(rf"(?:(?:{_LINE_START})|[,;.]\s+|(?<!and )(?=\bthen\b))(given|when|then|and|but)\b[,:]?", re.IGNORECASE | re.MULTILINE)
 # "Then I click Save": an action behind a "Then" is a step, as long as it says nothing about the page.
 _TAKES_A_STEP = re.compile(
     r"(?:(?:i|we|you|he|she|they|the (?:user|customer|tester))\s+)?(?:(?:also|finally|again|now)\s+)?(?:" + _ACTION_Q.pattern

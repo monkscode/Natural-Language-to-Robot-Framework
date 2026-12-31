@@ -83,19 +83,38 @@ def test_also_where_the_writer_waits_for_the_download_itself():
     assert lines[2:] == ["${file} =    Wait For    ${p}", f"Should Be Equal    ${{file.suggestedFilename}}    {NAME}"]
 
 
-@pytest.mark.parametrize("query, part", [
-    ("Download the logo and check that the file name contains webdrivermanager.png", True),
-    ("Download the logo. Expected: the name of the file ends with webdrivermanager.png", True),
-    ("Download the logo and check that the file has webdrivermanager.png in its name", True),
-    ("Download the logo and check that the name of the downloaded file should contain webdrivermanager.png", True),
-    ("Download the logo and check that webdrivermanager.png is part of the file name", True),
-    ("Download the logo and check that the file name is webdrivermanager.png and it contains a picture", False),
-    ("Download the logo and check that the file name is webdrivermanager.png", False),
-    ("Download the logo and check that a file named webdrivermanager.png arrives", False),
+@pytest.mark.parametrize("query, check", [
+    ("Download the logo and check that the file name contains webdrivermanager.png", "Contain"),
+    ("Download the logo and check that the file has webdrivermanager.png in its name", "Contain"),
+    ("Download the logo and check that the name of the downloaded file should contain webdrivermanager.png", "Contain"),
+    ("Download the logo and check that webdrivermanager.png is part of the file name", "Contain"),
+    ("Download the logo. Expected: the name of the file ends with webdrivermanager.png", "End With"),
+    ("Download the logo. Expected: the file name starts with a date and ends with the text 'webdrivermanager.png'.", "End With"),
+    ("Download the logo and check that the file name starts with webdrivermanager.png", "Start With"),
+    ("Download the logo and check that its name is one beginning with webdrivermanager.png", "Start With"),
+    # which end is not sure for this text: the looser one
+    ("Download the logo. Expected: the name starts or ends with webdrivermanager.png", "Contain"),
+    ("Download the logo. Expected: the name starts with a date, webdrivermanager.png behind it", "Contain"),
+    ("Download the logo. Expected: the name starts with webdrivermanager.png. Expected: it ends with webdrivermanager.png", "Contain"),
+    ("Download the logo and check that the file name is webdrivermanager.png and it contains a picture", "Be Equal"),
+    ("Download the logo and check that the file name is webdrivermanager.png", "Be Equal"),
+    ("Download the logo and check that a file named webdrivermanager.png arrives", "Be Equal"),
 ])
-def test_a_part_of_the_name_is_asked_for_as_a_part(query, part):
-    """"report.csv.exe" is not called report.csv."""
-    assert _logo("Download    ${logo}", query=query)[-1] == f"Should {'Contain' if part else 'Be Equal'}    ${{nlrf_file.suggestedFilename}}    {NAME}"
+def test_a_part_of_the_name_is_asked_for_as_a_part(query, check):
+    """"report.csv.exe" is not called report.csv, nor does it end with that."""
+    assert _logo("Download    ${logo}", query=query)[-1] == f"Should {check}    ${{nlrf_file.suggestedFilename}}    {NAME}"
+
+
+@pytest.mark.parametrize("asked, enough", [
+    ("contains", ("Contain", "Start With", "End With", "Be Equal")), ("starts with", ("Start With", "Be Equal")),
+    ("ends with", ("End With", "Be Equal")), ("is", ("Be Equal",)),
+])
+def test_the_writers_own_check_is_enough_when_it_is_at_least_as_strict(asked, enough):
+    query = f"Download the logo and check that the file name {asked} webdrivermanager.png"
+    for check in ("Contain", "Start With", "End With", "Be Equal"):
+        before = ["${p}=    Promise To Wait For Download", "Click    ${logo}", "${file}=    Wait For    ${p}",
+                  f"Should {check}    ${{file.suggestedFilename}}    webdrivermanager.png"]
+        assert (_logo(*before, query=query) == before) == (check in enough), check
 
 
 @pytest.mark.parametrize("line, row", [
