@@ -43,6 +43,13 @@ class TestExtractUrlFullProtocol:
         url = extract_url_from_query("Navigate to https://example.com, then click login")
         assert url == "https://example.com"
 
+    @pytest.mark.parametrize("query", [
+        "Open https://example.com: the title is Example", "1. Open https://example.com:\n2. Click More", 'Open "https://example.com" and look',
+        "Compare A (https://example.com) and B (https://second.example.com)", "Given the page https://example.com\nWhen I look\nThen it is there",
+    ])
+    def test_marks_of_the_sentence_are_no_part_of_the_host(self, query):
+        assert extract_url_from_query(query) == "https://example.com"
+
     def test_first_url_returned_when_multiple(self):
         """When multiple full URLs appear, the first one is returned."""
         url = extract_url_from_query(

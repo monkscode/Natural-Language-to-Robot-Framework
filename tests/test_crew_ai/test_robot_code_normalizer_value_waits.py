@@ -431,14 +431,14 @@ def test_a_refused_change_wait_becomes_a_wait_for_the_tests_own_check():
     assert _added(*body, awaited=waits) == [f"{_WAIT}Get Text    css=.screen    matches    {_PATTERN.format(n)}" for n in (5, 9)]
 
 
-@pytest.mark.parametrize("marks", [
-    {},                                                    # nothing changed late
-    {"elem_10": {"came_back": True}},
-    {"elem_5": {"changed_by_action": "elem_4"}},           # it has its change-wait
+@pytest.mark.parametrize("marks, awaited", [
+    ({}, ["5", "9"]),                                       # behind a click (test_qa_cures.py)
+    ({"elem_10": {"came_back": True}}, ["5", "9"]),
+    ({"elem_5": {"changed_by_action": "elem_4"}}, ["9"]),   # the first has its change-wait
 ])
-def test_a_plan_whose_change_waits_stand_waits_for_nothing_more(marks):
+def test_a_read_whose_change_wait_stands_waits_for_nothing_more(marks, awaited):
     result = _calculator(**marks)
-    assert awaited_values(result["plan_steps"]) == ()
+    assert [value for _, value, *_ in awaited_values(result["plan_steps"])] == awaited
     assert len(result["change_waits"]) == ("elem_5" in marks)
 
 
@@ -500,6 +500,9 @@ def test_two_reads_of_the_same_words_wait_each():
     assert _added(*body, awaited=read * 2) == [wait, wait] == _added(*body, awaited=read * 3)
     long = wait.replace("30s", "120s")
     assert _added(*body, awaited=asked + read) == [long, wait] and _added(*body, awaited=read + asked) == [wait, long]
+    # each right above its own read
+    for waits, first, last in ((read * 2, wait, wait), (asked + read, long, wait), (read + asked, wait, long)):
+        assert add_value_waits(_test(*body), waits) == _test(f"    {first}", _READ, body[1], second[0], f"    {last}", *second[1:])
     # one read only: the limit the request names, whatever the order
     for waits in (asked + read * 2, read * 2 + asked, read + asked + read):
         assert _added(*body[:2], awaited=waits) == [long]
@@ -521,9 +524,9 @@ def test_a_read_in_a_loop_does_not_wait_for_a_check_below_it():
         assert len(_added("    FOR    ${i}    IN RANGE    2", f"    {_READ}", f"    {check}", "    END", awaited=waits)) == 1
 
 
-@pytest.mark.parametrize("option, waits", [("collapse_spaces=True", 0), ("strip_spaces=True", 0), ("ignore_case=True", 1), ("msg=x", 1)])
+@pytest.mark.parametrize("option, waits", [("collapse_spaces=True", 0), ("strip_spaces=True", 0), ("ignore_case=True", 0), ("msg=x", 1)])
 def test_a_check_that_forgives_spaces_gives_no_wait(option, waits):
-    """The wait compares as written: a right page would cost the whole 30 seconds. (`ignore_case` stays: a stated limit.)"""
+    """The wait compares as written: a right page would cost the whole 30 seconds."""
     body = [_READ, f"    Should Contain    ${{a}}    March 2027    {option}"]
     assert len(_added(*body, awaited=_refused("March 2027"))) == waits
     assert len(_added(*body, awaited=_refused("March 2027", "Wait until it shows March 2027"))) == 1  # control: the plan asked to

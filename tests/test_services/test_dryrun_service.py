@@ -1862,7 +1862,15 @@ class TestAPlanRepairMayOnlyAdd:
             first, out = self._gate(self._HEAD + written, answer)
         assert (out["code"], out["dryrun_repairs"], out["dryrun_attempts"]) == (first, 1, 1)  # no second container for it
         (line,) = [r.getMessage() for r in caplog.records if "plan-check-repair-refused" in r.getMessage()]
+        assert ("is gone or changed: " in line) is not ("may not be added: " in line)
         assert "placed" not in line and "buy" not in line and "msg" not in line
+
+    def test_the_line_that_refused_it_holds_no_password(self, caplog):
+        written = self._HEAD + "    Fill Text    id=pw    hunter2\n" + self._BODY
+        with caplog.at_level(logging.INFO):
+            self._gate(written, lambda code: code.replace("hunter2", "hunter3") + self._CHECK)
+        (line,) = [r.getMessage() for r in caplog.records if "plan-check-repair-refused" in r.getMessage()]
+        assert "is gone or changed: fill text" in line and "hunter" not in line
 
     @pytest.mark.parametrize("planned, taken", [(1, False), (2, True)])
     def test_a_repair_that_also_doubles_a_click_leaves_the_first_test(self, planned, taken, caplog):

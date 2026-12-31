@@ -38,6 +38,9 @@ SAID = "You logged into a secure area!"
     ("check the login success notification at the top and check for a confirmation", {"login success notification", "confirmation"}),
     ("Submit it, verify the message.", {"message"}),
     ("check the  error message; then check the welcome message", {"error message", "welcome message"}),
+    ("1. Open https://x.test\n2. Click Send\nExpected: a success message", {"success message"}),
+    ("Click Send.\nExpected result: Error message at the top, the form stays", {"error message"}),
+    ("Given I am on https://x.test\nWhen I click Send\nThen the thank-you message", {"thank you message"}),
 ])
 def test_a_request_that_checks_a_message_and_says_no_words(text, found):
     assert message_checks(text) == found
@@ -49,6 +52,8 @@ def test_a_request_that_checks_a_message_and_says_no_words(text, found):
     "check the last message", "check the chat message", "check the message in the inbox", "check the commit message", "check the status message",
     "check the messages", "check the error messages", "read the success message", "check the login page", "check the products heading",
     "check the first row", "check the price", "", None,
+    "1. Click Send\nExpected: a success message is shown", "Click Send\nExpected: the message \"Saved\"", "Click Send, then the success message",
+    "Given a\nWhen b\nThen a message says that the cart is empty", "Expected: the last message",
 ])
 def test_a_request_that_does_not(text):
     """Words that are new every day, words the request says itself, and a message that only has to appear."""

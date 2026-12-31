@@ -1,12 +1,13 @@
 """Does the written test hold what the plan asked for? Pure text checks beside the dryrun gate.
 
 `robot --dryrun` cannot see a dropped step, a dropped check or a misspelt variable: the first two pass on any page, the
-last one shows only when the test runs. Five questions, each answered from the test, the plan and the request alone:
+last one shows only when the test runs. Six questions, each answered from the test, the plan and the request alone:
   - unset_names: does every variable the test reads get a value somewhere?
   - dropped_steps: does the test use the locator of every element that was found?
   - missing_checks: does every value the plan wants checked stand in a check line, its variables resolved?
   - lost_tab_lines: does the test hold every line that moves it to another browser tab?
-  - checks_nothing: does the test of a request that says "check" compare anything at all?
+  - checks_nothing: does the test of a request that says "check" or "Expected:" compare anything at all?
+  - unused_texts: does the test of a written test case use every text it reads?
 Silence means "nothing to say", never "the test is right": what this module cannot read is no finding, because a finding
 costs a model call, and a check nobody asked for breaks a right test. `only_adds` judges the repair a finding led to.
 
@@ -36,6 +37,7 @@ from src.backend.core.pass_quality import (
     _keyword_key,
     _parse,
     _resolve,
+    _split_calls,
     _squash,
     _Statement,
     _targets,
@@ -43,6 +45,7 @@ from src.backend.core.pass_quality import (
     _var_key,
     UNREAD_TEXT_MESSAGE,
     check_pass_quality,
+    expectations,
     norm_locator,
 )
 from src.backend.crew_ai.element_identification import _NO_TEXT_RE, _STATE_WORDS, action_for_keyword, step_needs_locator
@@ -161,8 +164,9 @@ def _locators_for(step: dict, steps: list[dict]) -> set[str]:
     name = step.get("element_description")
     if not name or action_for_keyword(_step_keyword(step)) != "get_text":
         return {step["locator"]}
-    return {other["locator"] for other in steps if other.get("locator") and other.get("element_description") == name
-            and action_for_keyword(_step_keyword(other)) == "get_text"}
+    return {address for other in steps if other.get("locator") and other.get("element_description") == name
+            and action_for_keyword(_step_keyword(other)) == "get_text"
+            for address in (other["locator"], other.get("gone_address")) if address}
 
 
 def _locator_text(text: str) -> str:
@@ -263,6 +267,10 @@ def _compared_words(expression: str) -> set[str]:
 
 def _wanted_words(step: dict) -> set[str]:
     """The words a check of this plan step must hold; empty when it checks no text this module can name."""
+    if step.get("dialog_message"):  # of a popup (element_identification._named_checks)
+        return _words(step["dialog_message"])
+    if step.get("jump_address"):  # the test asks for the last piece only (element_identification._jump_addresses)
+        return _words(step["jump_address"])
     keyword = _step_keyword(step)
     if keyword == "wait for elements state" and not _STATE_VALUE_RE.fullmatch(str(step.get("value") or "").strip()):
         return _words(str(step["value"]))  # "wait until it reaches 100%": the keyword cannot say it, a text check must
@@ -281,6 +289,7 @@ def _wanted_words(step: dict) -> set[str]:
 def _check_lines(statements: list[_Statement], plan_branches: bool) -> list[_Statement]:
     """The lines that can fail on what the page shows. A condition alone decides, it checks nothing: it counts when it
     runs a check or a `Fail`, or when the plan itself branches (there the value decides which step runs)."""
+    statements = [call for statement in statements for call in _split_calls(statement) or [statement]]
     failing = {statement.body for statement in statements if statement.keyword == "fail"}
 
     def is_check(statement: _Statement) -> bool:
@@ -372,6 +381,41 @@ def missing_checks(robot_code: str, steps: list[dict]) -> list[dict]:
     return missing
 
 
+def _number_behind(step: dict) -> str:
+    """The number a check's sentence ends with, right behind the value: "contains Clark Evans, 18", value "Clark Evans". ""
+    for any other: only there is it plain that the number is a part of the text. "The first 3 rows", "within 5 seconds",
+    "step 2" and "Report 2026" have other words around the number, or no comma."""
+    value = " ".join(str(step.get("value") or "").split())
+    said = " ".join(str(step.get("step_description") or "").split())
+    if (not value or step.get("found") is False or any(step.get(key) for key in ("condition_expression", "condition_type", "loop_type"))
+            or _step_keyword(step) not in ("get text", "should contain") or not _VERIFY_Q.search(said) or not _wanted_words(step)):
+        return ""
+    match = re.search(rf"(?<!\w){re.escape(value)}['\"”’]?(?:,| and|, and) ['\"“‘]?(\d+(?:[.,]\d+)*)['\"”’]?[.!]?$", said, re.IGNORECASE)
+    return match[1] if match else ""
+
+
+def lost_numbers(robot_code: str, steps: list[dict]) -> list[tuple[dict, str]]:
+    """The checks whose sentence ends with a number (_number_behind) that stands in no value of the plan and nowhere in the
+    test: "Clark Evans" is compared, the 18 is lost. Any 18 in the test, in a locator too, counts as an answer: a finding
+    costs a model call."""
+    if _OWN_KEYWORDS_RE.search(robot_code):
+        return []
+    held = _words(robot_code.replace("${", " ").replace("}", " ")).union(*(
+        _words(str(step.get(key) or "")) for step in steps for key in ("value", "condition_expression", "condition_value")))
+    return [(step, number) for step in steps if (number := _number_behind(step)) and not _words(number) <= held]
+
+
+# The element types of browser-service that hold the words and the number both. A name alone may stand in any other: there the
+# number would be asked of a text that never has it.
+_HOLDS_MORE = frozenset({"table-row", "tr", "list-item", "li", "table", "tbody"})
+
+
+def numbers_to_check(robot_code: str, steps) -> tuple[tuple[str, str, str], ...]:
+    """`(address, value, number)` of each lost number of a row, for robot_code_normalizer.check_lost_numbers."""
+    return tuple((step["locator"], str(step["value"]), number) for step, number in lost_numbers(robot_code, list(steps))
+                 if step.get("locator") and step.get("element_type") in _HOLDS_MORE)
+
+
 # ---------------------------------------------------------------------------
 # 4. Every line that moves the test to another browser tab is there
 # ---------------------------------------------------------------------------
@@ -417,7 +461,23 @@ def checks_nothing(robot_code: str, steps: list[dict], query: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# All five, in words for the repair call
+# 6. Every text a written test case has the test read is used
+# ---------------------------------------------------------------------------
+
+def unused_texts(robot_code: str, query: str) -> list[str]:
+    """The variables filled by a `Get Text` that no other line names, in the test of a request that says what it expects
+    (`Expected:`): the names of both products were read, and "exactly these two are listed" was never checked. A log line
+    counts as a use, and so does our own line that wants a text not to be empty."""
+    if not expectations(query) or _OWN_KEYWORDS_RE.search(robot_code):
+        return []
+    lines = [line for line in _lines(robot_code) if line.section in ("testcases", "testcase", "tasks", "task")]
+    reads = [line for line in lines if line.call.keyword == "get text" and len(line.call.args) == 1 and line.call.targets]
+    return [read.call.targets[0].rstrip(" =") for read in reads
+            if not any(_base_name(read.call.targets[0].strip("$@ ={}")) in line.names for line in lines if line is not read)]
+
+
+# ---------------------------------------------------------------------------
+# All six, in words for the repair call
 # ---------------------------------------------------------------------------
 
 # A stored secret in a plan value, as the chain writes it into a test.
@@ -446,7 +506,10 @@ def plan_misses(robot_code: str, steps, query: str = "") -> list[PlanMiss]:
                        + ". Add the step in that place.") for step in dropped_steps(robot_code, steps)),
             *(PlanMiss("missing check", f"The test does not make the check of the step {shown(step)}. What it must check: "
                        f"{step.get('condition_expression') or step.get('value') or 'the element is visible'}. Add the check "
-                       "right after the element is read.") for step in missing_checks(robot_code, steps)),
+                       + ("on what `Wait For` of a `Promise To    Wait For Alert` returns: the message." if step.get("dialog_message")
+                          else "right after the element is read.")) for step in missing_checks(robot_code, steps)),
+            *(PlanMiss("missing check", f"The test checks only a part of the step {shown(step)}: the number {number} is not checked. "
+                       "Add a check of it right after the other one, on the same text.") for step, number in lost_numbers(robot_code, steps)),
             *(PlanMiss("lost tab line", f"The test leaves out the step {shown(step)}. Its whole line is `{step['line']}`. "
                        "Add this line in that place, as it is.") for step in lost_tab_lines(robot_code, steps)),
         ]
@@ -454,6 +517,12 @@ def plan_misses(robot_code: str, steps, query: str = "") -> list[PlanMiss]:
             misses.append(PlanMiss("test without a check", "The test compares nothing, so it passes whatever the page shows. The "
                                    f"request is \"{query.strip()}\". Add the check it asks for, on the values the test reads, "
                                    "right after they are read."))
+        elif not any(miss.kind == "missing check" for miss in misses):
+            misses += [PlanMiss("unused text", f"The test reads a text into {name} and never uses it. The request expects: "
+                                f"\"{' '.join(expectations(query))}\". When that says something about this text, add the check right after "
+                                "the last text it needs is read; it may be a comparison with another text of the test. Never guess a value: compare only "
+                                "with what the request names or the test reads. When it says nothing "
+                                f"about it, or not what it must be, add `Log    {name}` and no check.") for name in unused_texts(robot_code, query)]
         return [miss._replace(text=_SECRET_RE.sub(r"{{\1}}", miss.text)) for miss in misses]
     except Exception:
         logger.warning("Plan check: skipped, it raised (signal: plan-check-failed)", exc_info=True)
@@ -477,6 +546,7 @@ _HARMLESS = frozenset({
     "set variable", "set variable if", "evaluate", "create list", "create dictionary", "append to list", "catenate",
     "format string", "replace string", "replace string using regexp", "remove string", "remove string using regexp",
     "strip string", "split string", "split to lines", "fetch from left", "fetch from right", "wait for elements state",
+    "convert date", "subtract date from date", "add time to date", "subtract time from date",
     "wait for condition", "wait for load state", "scroll to element", "log", "log to console", "sleep", "no operation",
     "take screenshot", "[documentation]"})
 _LOOP_ENDS = ("break", "continue", "exit for loop", "exit for loop if", "continue for loop", "continue for loop if")
@@ -515,6 +585,11 @@ def _lines(code: str) -> list[_Line]:
     return lines
 
 
+def _named(line: _Line) -> str:
+    """The line for a log: its keyword alone, or the name of a Variables row. Any other cell may hold a typed text or a password."""
+    return line.call.targets[0] if line.section == "variables" and line.call.targets else line.call.keyword
+
+
 def _acts(keyword: str) -> bool:
     return keyword.startswith("keyboard ") or action_for_keyword(keyword) != "get_text"
 
@@ -524,9 +599,9 @@ def _takes_an_action(call: _Statement) -> bool:
     return any(map(_acts, (call.keyword, *map(_keyword_key, wrapped))))
 
 
-def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset: set[str]) -> bool:
-    """True when no added line (its place is not in `old`) can switch off, skip, repeat or change what an old line does: an
-    allowlist. An IF or a FOR only as a whole new block; a name of an old line keeps its value; an action only for a step
+def _first_harmful(lines: list[_Line], old: set[int], before: str, steps, unset: set[str]) -> str | None:
+    """The first added line (its place is not in `old`) that can switch off, skip, repeat or change what an old line does:
+    all but an allowlist. None when there is none. An IF or a FOR only as a whole new block; a name of an old line keeps its value; an action only for a step
     that was left out, or while the test takes fewer actions than the plan; Close Browser only behind every old line.
     shortcut: beside a step that was left out a stray action passes too, and an unset name may be filled with the very text
     its check expects; upgrade on a real repair that does it."""
@@ -570,7 +645,8 @@ def _only_harmless(lines: list[_Line], old: set[int], before: str, steps, unset:
                 or keyword == "for" or (keyword == "if" and len(call.args) == 1 and not call.targets)
                 or (keyword == "fail" and bool(inside)) or (keyword == "close browser" and at > max(old)))
 
-    return all(set(line.blocks) <= old if at in old else may_be_added(at) for at, line in enumerate(lines))
+    return next((_named(line) for at, line in enumerate(lines)
+                 if not (set(line.blocks) <= old if at in old else may_be_added(at))), None)
 
 
 def _repeats_an_action(before: str, after: str, steps) -> bool:
@@ -591,8 +667,13 @@ def _repeats_an_action(before: str, after: str, steps) -> bool:
 
 
 def only_adds(before: str, after: str, steps=None) -> bool:
-    """True when every line of `before` stands in `after`, in the same order, every added line is a harmless one
-    (_only_harmless), and no action of the plan (`steps`) is taken once more than the plan asks.
+    """True when the repair `after` changed nothing that stood in `before` (what_it_changed)."""
+    return not what_it_changed(before, after, steps)
+
+
+def what_it_changed(before: str, after: str, steps=None) -> str:
+    """"" when every line of `before` stands in `after`, in the same order, every added line is a harmless one
+    (_first_harmful), and no action of the plan (`steps`) is taken once more than the plan asks. Else what differs first.
 
     One thing may change: a name nothing sets, where it stands; the rest of its line may not. The spaces between cells,
     comments and blank lines do not count. The indent does.
@@ -607,6 +688,8 @@ def only_adds(before: str, after: str, steps=None) -> bool:
                        for at, part in enumerate(_ANY_NAME_RE.split(line.text)))
         place = next((at for at, other in left if other.section == line.section and re.fullmatch(form, other.text)), None)
         if place is None:
-            return False
+            return f"is gone or changed: {_named(line)}"
         old.add(place)
-    return _only_harmless(lines, old, before, steps, unset | unset_rows) and not _repeats_an_action(before, after, steps)
+    if (harmful := _first_harmful(lines, old, before, steps, unset | unset_rows)) is not None:
+        return f"may not be added: {harmful}"
+    return "takes an action of the plan once more" if _repeats_an_action(before, after, steps) else ""

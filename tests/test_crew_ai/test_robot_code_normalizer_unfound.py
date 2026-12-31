@@ -141,6 +141,24 @@ def test_one_line_for_two_checks_and_one_for_each_branch():
     assert branches.count("msg=Error") == 2 and refuse_unfound_checks(branches) == branches
 
 
+_COPY = ["${copy}=    Set Variable    ${mum}"]
+_ZERO = "Get Element Count    ${copy}    ==    0"
+
+
+@pytest.mark.parametrize("steps, guards", [
+    # found, perhaps set to the lost address in a branch, then set to it for sure (the review of 30 Dec 2026)
+    (["${copy}=    Set Variable    id=done", "IF    ${flag}", f"    {_COPY[0]}", "END", "Get Element Count    ${copy}    ==    1", *_COPY, _ZERO], 2),
+    (["${copy}=    Set Variable    id=done", "IF    ${flag}", f"    {_COPY[0]}", "END", "Get Element Count    ${copy}    ==    1",
+      "IF    ${other}", f"    {_COPY[0]}", "END", _ZERO], 2),
+    # another name gets a new value, or none does
+    ([*_COPY, _ZERO, "${n}=    Get Element Count    id=done", _ZERO], 1),
+    ([*_COPY, _ZERO, "${copy2}=    Set Variable    ${mum}", _ZERO], 1),
+])
+def test_a_new_value_ends_the_line_written_for_the_old_one(steps, guards):
+    code = refuse_unfound_checks(_file(*steps))
+    assert code.count("msg=Error") == guards and refuse_unfound_checks(code) == code
+
+
 def _gone(sentence: str, **more) -> dict:
     return {"keyword": "Wait For Elements State", "step_description": sentence, "value": "hidden", "locator": None, "found": False, **more}
 

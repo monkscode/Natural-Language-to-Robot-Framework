@@ -281,6 +281,11 @@ class TestLocatorMappingFoundEntries:
         mapping = _run_mapping(tool, [_found("elem_1", "id=kind", option_label="Set to 75%"), _found("elem_2", "id=x")])
         assert mapping["elem_1"]["option_label"] == "Set to 75%" and "option_label" not in mapping["elem_2"]
 
+    def test_the_shown_text_passes_through_only_when_sent(self, tool):
+        mapping = _run_mapping(tool, [_found("elem_1", "id=r2", shown_text="11012", shown_tail="2"), _found("elem_2", "id=x")])
+        assert (mapping["elem_1"]["shown_text"], mapping["elem_1"]["shown_tail"]) == ("11012", "2")
+        assert not {"shown_text", "shown_tail"} & set(mapping["elem_2"])
+
     def test_came_back_never_carried_on_a_not_found_entry(self, tool):
         result = _not_found("elem_1")
         result["came_back"] = True

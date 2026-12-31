@@ -22,6 +22,7 @@ import src.backend.core.pass_quality as pass_quality
 import src.backend.crew_ai.robot_code_normalizer as normalizer
 from src.backend.core.pass_quality import SELECT_CHECK_CANNOT_FAIL, check_pass_quality, hollow_shapes
 from src.backend.crew_ai.robot_code_normalizer import (
+    _is_quick_pattern,
     rewrite_select_text_reads,
     rewrite_text_checks_whole_word,
     rewrite_typed_value_reads,
@@ -212,6 +213,29 @@ _SEMANTICS = [
     # a number without a sign stays as it was
     ("1698.50", "1698", True),
     ("1698.00", "1698", True),
+    # a long whole number with a space between its groups of three (physics.nist.gov writes "299 792 458")
+    ("c = 299\u00a0792\u00a0458 m s-1", "299792458", True),
+    ("299\u202f792\u202f458", "299792458", True),
+    ("12 345 votes", "12345", True),
+    ("299792458", "299792458", True),
+    ("Qty 2 12345", "12345", True),
+    ("Paid 12 345.", "Paid 12345.", True),
+    # another number, and no group of three
+    ("1 299 792 458", "299792458", False),
+    ("12 345 678", "12345", False),
+    ("29 9792 458", "299792458", False),
+    ("123 45", "12345", False),
+    ("12\n345", "12345", False),
+    ("12  345", "12345", False),
+    ("7\t12 345", "12345", False),
+    ("112 345", "12345", False),
+    # none of these is a whole number of five digits
+    ("1 234", "1234", False),
+    ("12 345.67", "12345.67", False),
+    ("00 012 345", "00012345", False),
+    ("A 12 345", "A12345", False),
+    ("tel. +49 123 456", "+49123456", False),
+    ("20 270-05", "20270-05", False),
     # a line break is no space, and no space is none
     ("Qty 2\nItems per page 10", "2 items", False),
     ("Qty 2\r\nItems per page 10", "2 items", False),
@@ -228,6 +252,10 @@ class TestThePatternMatchesWholeWordsInAnyCase:
                              ids=[f"{lit} in {text!a}" for text, lit, _ in _SEMANTICS])
     def test_search(self, text, literal, matches):
         assert (re.search(_pattern_of(literal), text) is not None) is matches
+
+    def test_a_long_number_is_still_a_pattern_that_cannot_run_long(self):
+        """A wait may stand above such a check: only for a pattern whose form is known (_is_quick_pattern)."""
+        assert _is_quick_pattern(_pattern_of("Paid 299792458 in all")) and not _is_quick_pattern("(?:12345|(1+)+)")
 
     def test_every_pattern_compiles_without_a_warning(self):
         patterns = [_pattern_of(lit) for lit in [lit for lit, _ in _PATTERNS] + [lit for _, lit, _ in _SEMANTICS]]
