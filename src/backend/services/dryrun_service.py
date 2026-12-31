@@ -51,6 +51,7 @@ from src.backend.core.workflow_metrics import calculate_crewai_cost
 from src.backend.crew_ai.robot_code_normalizer import (
     add_value_waits,
     check_unread_texts,
+    click_to_download,
     drop_empty_names,
     drop_one_element_reads,
     ensure_browser_timeout,
@@ -60,10 +61,12 @@ from src.backend.crew_ai.robot_code_normalizer import (
     normalize_robot_code,
     read_box_states,
     read_short_numbers,
+    refuse_unfound_checks,
     remove_change_waits,
     remove_row_click_guard,
     restore_secret_placeholders,
     warn_missing_option_locators,
+    read_loop_texts,
     rewrite_check_expressions,
     rewrite_dialog_lines,
     rewrite_empty_loop_checks,
@@ -84,7 +87,9 @@ from src.backend.crew_ai.element_identification import (
     box_locators,
     checked_without_words,
     example_upload,
+    text_fields,
     typed_texts,
+    waits_until_gone,
     words_to_demand,
 )
 from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
@@ -240,8 +245,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
       Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → make_upload_file → read_box_states → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → rewrite_check_expressions → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → drop_one_element_reads → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_unread_texts → add_value_waits → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → click_to_download → make_upload_file → read_box_states → rewrite_select_text_reads →
+            rewrite_typed_value_reads → rewrite_text_checks_whole_word → read_loop_texts → rewrite_check_expressions → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → drop_one_element_reads → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → refuse_unfound_checks → check_unread_texts → add_value_waits → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -259,10 +264,11 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Two reads that cannot see what the test just did to the element (see
     # robot_code_normalizer): `Get Text` on a <select> the test just set returns
     # every option, so its Should Contain cannot fail (q08); `Get Attribute …
-    # value` after typing returns the initial value, not the typed one (N1).
+    # value` after typing, or after a click that let a script fill the field, returns the initial value (N1).
     # Then a text check on a Get Text read becomes a whole-word, any-letter-case
     # Should Match Regexp — after the select rewrite, which must see the
-    # select's Should Contain first.
+    # select's Should Contain first. In a loop of tries, which that rule cannot follow, the text is found whatever
+    # kind of space the page writes.
     # Then a check's expression or pattern that Robot hands Python as something else is repaired (before the
     # rules below, which read expressions).
     # Then the prompt's number line learns that 12k is no 12.
@@ -278,7 +284,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
     # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
-    # Then a test keeps one answer for each dialog, and a text the plan checks without naming its words must not be empty;
+    # Then a test keeps one answer for each dialog, a check that an element which was never found is gone stops the test, and a text the plan checks without naming its words must not be empty;
     # a message must hold the words the page showed.
     # Then a count, a list or an awaited text that a check compares gets a never-failing wait above its read; last, so it
     # copies the comparison as the rules above left it.
@@ -291,16 +297,19 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Then the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
     # Then a field typed from a name nothing sets gets the plan's own text, a file the plan does not name is made by the
-    # test, and a box the plan names is read as it stands now.
+    # test, and a box the plan names is read as it stands now. A `Download` of an element becomes a click.
     for name, rewrite in (("rewrite_keyword_names", rewrite_keyword_names),
                           ("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
                           ("type_planned_texts",
                            lambda code: type_planned_texts(code, typed_texts(plan_steps), unset_names)),
+                          ("click_to_download", lambda code: click_to_download(
+                              code, [step["locator"] for step in plan_steps if step.get("found") and step.get("locator")])),
                           ("make_upload_file", lambda code: make_upload_file(code, example_upload(plan_steps))),
                           ("read_box_states", lambda code: read_box_states(code, box_locators(plan_steps))),
                           ("rewrite_select_text_reads", rewrite_select_text_reads),
-                          ("rewrite_typed_value_reads", rewrite_typed_value_reads),
+                          ("rewrite_typed_value_reads", lambda code: rewrite_typed_value_reads(code, text_fields(plan_steps))),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
+                          ("read_loop_texts", read_loop_texts),
                           ("rewrite_check_expressions", rewrite_check_expressions),
                           ("read_short_numbers", read_short_numbers),
                           ("drop_empty_names", drop_empty_names),
@@ -310,6 +319,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
                           ("rewrite_opening", rewrite_opening),
                           ("rewrite_dialog_lines", rewrite_dialog_lines),
+                          ("refuse_unfound_checks", lambda code: refuse_unfound_checks(code, waits_until_gone(plan_steps))),
                           ("check_unread_texts", lambda code: check_unread_texts(
                               code, checked_without_words(plan_steps), words_to_demand(plan_steps))),
                           ("add_value_waits", lambda code: add_value_waits(code, awaited_values(plan_steps))),
@@ -691,7 +701,7 @@ def _refusal(exc: Exception, model_provider: str) -> str | None:
 
 
 def validate_and_repair(run_id, robot_code, model_provider, model_name, progress_queue,
-                        change_waits=None, secret_fields=(), option_cells=(), plan_steps=(), write_again=None) -> dict:
+                        change_waits=None, secret_fields=(), option_cells=(), plan_steps=(), write_again=None, user_query="") -> dict:
     """Dryrun gate + bounded Assembler repair loop + one new writing (generation path only).
 
     `write_again` (`RunCrewResult.write_again`): the assembler's own call. When the loop ends without a test that passed,
@@ -703,7 +713,8 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     the same MAX_DRYRUN_FIXES budget: it adds nothing to the most model calls a generation can cost. A test that passed
     the dryrun is only replaced by one that passes too, lacks less, still holds its every line and takes no action of the
     plan once more than the plan does (`plan_check.only_adds`).
-    What is still missing at the end is delivered, with one WARNING.
+    What is still missing at the end is delivered, with one WARNING. `user_query`: the request; when it asks for a check
+    and the test makes none at all, that is one more thing the test lacks.
 
     `option_cells` (`RunCrewResult.option_cells`, Task 6): every repaired test is checked for them
     right after `insert_change_waits`; a lost one logs a WARNING and the code is never changed.
@@ -764,7 +775,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
 
     def _misses_of(text) -> list:
         """What the plan asked for and `text` lacks, read without the framework's own change-wait lines."""
-        return plan_misses(remove_change_waits(text) if change_waits else text, plan_steps)
+        return plan_misses(remove_change_waits(text) if change_waits else text, plan_steps, user_query)
 
     def _handed(text) -> str:
         """`text` as the repair LLM gets it: WITHOUT the two change-wait lines (it would edit, copy or "fix" them; only

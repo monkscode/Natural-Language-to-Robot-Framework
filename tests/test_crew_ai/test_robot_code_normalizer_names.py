@@ -40,6 +40,11 @@ def _chain(code: str, fields=()) -> str:
     ("Upload File    id=file    a.txt", "Upload File By Selector    id=file    a.txt"),
     ("Set Input Files    id=file    a.txt", "Upload File By Selector    id=file    a.txt"),
     ("Mouse Over    id=menu", "Hover    id=menu"),
+    # a click with an option is a keyword of its own: `Click` takes `clickCount=2` for its mouse button and stops
+    ("Double Click Element    id=buy", "Click With Options    id=buy    clickCount=2"),
+    ("Click    ${button}    clickCount=2    # twice", "Click With Options    ${button}    clickCount=2    # twice"),
+    ("Click    id=buy    right    delay=100ms", "Click With Options    id=buy    right    delay=100ms"),
+    ("Browser.Click    id=buy    force=True", "Browser.Click With Options    id=buy    force=True"),
     ("Scroll Element Into View    id=end", "Scroll To Element    id=end"),
     ("@{rows}=    Get WebElements    css=tr", "@{rows}=    Get Elements    css=tr"),
     ("${row}=    Get WebElement    css=tr", "${row}=    Get Element    css=tr"),
@@ -81,6 +86,10 @@ def test_bare_words_in_a_variable_are_no_locator_either():
 
 @pytest.mark.parametrize("step", [
     "Click    id=buy",
+    "Click    id=buy    right",
+    "Click    id=buy    button=right",
+    "Click    text=clickCount=2",
+    "Click With Options    id=buy    clickCount=2",
     "Handle Alert    ACCEPT",  # no Browser keyword with this meaning in the table
     "Check Element    id=terms",  # tick it, or check it?
     "Click Element    id=buy    modifier=CTRL",

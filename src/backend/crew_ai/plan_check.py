@@ -1,11 +1,12 @@
 """Does the written test hold what the plan asked for? Pure text checks beside the dryrun gate.
 
 `robot --dryrun` cannot see a dropped step, a dropped check or a misspelt variable: the first two pass on any page, the
-last one shows only when the test runs. Four questions, each answered from the test and the plan alone:
+last one shows only when the test runs. Five questions, each answered from the test, the plan and the request alone:
   - unset_names: does every variable the test reads get a value somewhere?
   - dropped_steps: does the test use the locator of every element that was found?
   - missing_checks: does every value the plan wants checked stand in a check line, its variables resolved?
   - lost_tab_lines: does the test hold every line that moves it to another browser tab?
+  - checks_nothing: does the test of a request that says "check" compare anything at all?
 Silence means "nothing to say", never "the test is right": what this module cannot read is no finding, because a finding
 costs a model call, and a check nobody asked for breaks a right test. `only_adds` judges the repair a finding led to.
 
@@ -29,6 +30,7 @@ from src.backend.core.pass_quality import (
     _REPOINTING_KEYWORDS,
     _SHOULD,
     _VERIFY_Q,
+    VERIFY_WITHOUT_ASSERTION,
     _cells,
     _is_assertion,
     _keyword_key,
@@ -39,6 +41,8 @@ from src.backend.core.pass_quality import (
     _targets,
     _used_variables,
     _var_key,
+    UNREAD_TEXT_MESSAGE,
+    check_pass_quality,
     norm_locator,
 )
 from src.backend.crew_ai.element_identification import _NO_TEXT_RE, _STATE_WORDS, action_for_keyword, step_needs_locator
@@ -142,7 +146,7 @@ _KIND_OF = {"check": "click", "uncheck": "click", "hover": "get_text", "upload":
 
 def _kind(keyword: str) -> str:
     """Click, input, select or get_text: what a plan step and the line that takes it have in common."""
-    action = action_for_keyword(keyword)
+    action = "click" if _keyword_key(keyword) == "download" else action_for_keyword(keyword)  # click_to_download writes a Click for it
     return _KIND_OF.get(action, action)
 
 
@@ -392,16 +396,38 @@ def _tab_line_args(step: dict) -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
-# All four, in words for the repair call
+# 5. A request that says "check" gets a test that can fail
+# ---------------------------------------------------------------------------
+
+def checks_nothing(robot_code: str, steps: list[dict], query: str) -> bool:
+    """The pass checker's VERIFY_WITHOUT_ASSERTION, asked before the test is handed over: here it can still be mended. Not
+    for a test with an element that was not found, which cannot pass, nor for one that fails on an empty text
+    (check_unread_texts) or when what it waits for does not come (a download, a dialog, an answer of the server), nor for one
+    that reads nothing: "confirm the order" may be a click, and a check would need an address nobody proved.
+    `Wait For All Promises` waits for nothing in a test without a `Promise To`."""
+    lines = _parse(robot_code)[1]
+    idle = {"wait for load state"}
+    if not any(line.keyword.startswith("promise to") for line in lines):
+        idle.add("wait for all promises")
+    if UNREAD_TEXT_MESSAGE in robot_code or any(step.get("found") is False for step in steps) or any(
+            line.keyword.startswith("wait for") and line.keyword not in idle for line in lines) or not any(
+            line.keyword.startswith("get ") and line.assigned for line in lines):
+        return False
+    return any(finding.shape == VERIFY_WITHOUT_ASSERTION for finding in check_pass_quality(robot_code, query))
+
+
+# ---------------------------------------------------------------------------
+# All five, in words for the repair call
 # ---------------------------------------------------------------------------
 
 # A stored secret in a plan value, as the chain writes it into a test.
 _SECRET_RE = re.compile(r"%\{?NLRF_SECRET_(\w+)\}?")
 
 
-def plan_misses(robot_code: str, steps) -> list[PlanMiss]:
-    """What the plan asked for that the test does not hold: names, steps, checks. [] without a plan or a test. Never
-    raises: a reader that fails says nothing (one WARNING)."""
+def plan_misses(robot_code: str, steps, query: str = "") -> list[PlanMiss]:
+    """What the plan asked for that the test does not hold: names, steps, checks; without a missing check of the plan also
+    any check at all, when the request (`query`) wants one. [] without a plan or a test. Never raises: a reader that fails
+    says nothing (one WARNING)."""
     steps = list(steps or ())
     if not steps or not (robot_code or "").strip():
         return []
@@ -424,6 +450,10 @@ def plan_misses(robot_code: str, steps) -> list[PlanMiss]:
             *(PlanMiss("lost tab line", f"The test leaves out the step {shown(step)}. Its whole line is `{step['line']}`. "
                        "Add this line in that place, as it is.") for step in lost_tab_lines(robot_code, steps)),
         ]
+        if not any(miss.kind == "missing check" for miss in misses) and checks_nothing(robot_code, steps, query):
+            misses.append(PlanMiss("test without a check", "The test compares nothing, so it passes whatever the page shows. The "
+                                   f"request is \"{query.strip()}\". Add the check it asks for, on the values the test reads, "
+                                   "right after they are read."))
         return [miss._replace(text=_SECRET_RE.sub(r"{{\1}}", miss.text)) for miss in misses]
     except Exception:
         logger.warning("Plan check: skipped, it raised (signal: plan-check-failed)", exc_info=True)

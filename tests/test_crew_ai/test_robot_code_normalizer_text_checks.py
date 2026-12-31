@@ -75,10 +75,14 @@ _NEW = _new("Active", _ACTIVE)
 
 # A space of the literal, as it stands in the file (Robot halves the backslashes).
 _SPACE = r"[^\\S\\r\\n]+"
-# The brief's five pattern examples, exact.
+# Behind a currency sign, and behind the number of an amount.
+_MAYBE_SPACE = r"[^\\S\\r\\n]*"
+_NO_CENTS = "(?:[.,]00?)?(?![.,]?[0-9])"
+# The brief's five pattern examples, exact, and an amount in a sentence.
 _PATTERNS = [
     ("Active", "(?i)(?<![0-9a-z_])Active(?![0-9a-z_])"),
-    ("$29.99", "(?i)[$]29[.]99(?![0-9a-z_])"),
+    ("$29.99", f"(?i)[$]{_MAYBE_SPACE}29[.]99{_NO_CENTS}(?![0-9a-z_])"),
+    ("Pay $5.00 now", f"(?i)(?<![0-9a-z_])Pay{_SPACE}[$]{_MAYBE_SPACE}5{_NO_CENTS}{_SPACE}now(?![0-9a-z_])"),
     ("Hello World!", f"(?i)(?<![0-9a-z_])Hello{_SPACE}World!"),
     ("Products (6)", f"(?i)(?<![0-9a-z_])Products{_SPACE}[(]6[)]"),
     ("a|b?", "(?i)(?<![0-9a-z_])a[|]b[?]"),
@@ -142,15 +146,15 @@ class TestTextCheckRewritten:
         source = _suite(_READ, *(f"Should Contain    ${{status}}    {lit}" for lit, _ in _PATTERNS))
         out = rewrite_text_checks_whole_word(source)
         assert out.count("Should Match Regexp") == len(_PATTERNS)
-        assert out.count(_SPACE) == 2
-        assert "\\" not in out.replace(_SPACE, "")
+        assert out.count(_SPACE) == 4 and out.count(_MAYBE_SPACE) == 2
+        assert "\\" not in out.replace(_SPACE, "").replace(_MAYBE_SPACE, "")
 
     def test_the_typed_value_rewrite_still_reads_a_file_with_the_space_class(self):
         """A repaired test comes back with the pattern in it; any other backslash still stops that rewrite."""
         checked = rewrite_text_checks_whole_word(_suite(
             "Fill Text    id=q    Two", "${v}=    Get Attribute    id=q    value", "Should Be Equal    ${v}    Two",
-            _READ, "Should Contain    ${status}    Order placed"))
-        assert _SPACE in checked
+            _READ, "Should Contain    ${status}    Order placed for €5"))
+        assert _SPACE in checked and _MAYBE_SPACE in checked
         assert "${v}=    Get Property    id=q    value\n" in rewrite_typed_value_reads(checked)
         other = checked.replace("Close Browser", "Log    a\\x24b\n    Close Browser")
         assert rewrite_typed_value_reads(other) == other
@@ -180,6 +184,34 @@ _SEMANTICS = [
     ("2\titems", "2 items", True),
     ("Order \u00a0 PLACED today", "Order placed today", True),
     ("Total: ₹\u00a01,299", "₹ 1,299", True),
+    # one amount in the spellings of a shop (a real cart wrote "$ 1698.00" on 30 Dec 2026)
+    ("SUBTOTAL $ 1698.00", "$1698", True),
+    ("$\u00a01698", "$1698", True),
+    ("$1698.00", "$1698", True),
+    ("€1698,00", "€1698", True),
+    ("$1698.0", "$1698", True),
+    ("$1698.05", "$1698", False),
+    ("$1698", "$1698.00", True),
+    ("$1698", "$ 1698", True),
+    ("Total $1698.", "$1698", True),
+    ("₹1,00,000.00", "₹1,00,000", True),
+    ("€ 1.698,00", "€1.698", True),
+    ("Pay $ 5 now", "Pay $5.00 now", True),
+    ("$5.00 - $10.00", "$5 - $10", True),
+    # another amount
+    ("$1698.50", "$1698", False),
+    ("$1698.5", "$1698", False),
+    ("$1698,50", "$1698", False),
+    ("$1698.50", "$1698.00", False),
+    ("$1,698,000", "$1,698", False),
+    ("$1698.000", "$1698", False),
+    ("$16980", "$1698", False),
+    ("$21698", "$1698", False),
+    ("$12.05", "$12.50", False),
+    ("$\n1698", "$1698", False),
+    # a number without a sign stays as it was
+    ("1698.50", "1698", True),
+    ("1698.00", "1698", True),
     # a line break is no space, and no space is none
     ("Qty 2\nItems per page 10", "2 items", False),
     ("Qty 2\r\nItems per page 10", "2 items", False),

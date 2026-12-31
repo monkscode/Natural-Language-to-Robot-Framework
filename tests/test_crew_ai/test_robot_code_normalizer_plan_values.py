@@ -1,4 +1,5 @@
-"""Tests for the two rewrites that need the plan beside the test: type_planned_texts and read_box_states.
+"""Tests for the rewrites that need the plan beside the test: type_planned_texts, read_box_states and, for a field that a
+click filled, rewrite_typed_value_reads.
 
 A typing line that names a variable nothing sets (`Fill Secret    id=password    $secret_sauce`) stops the test with
 "Direct assignment of values ... as 'secret' is not allowed", and `robot --dryrun` sees nothing: the plan knows the text.
@@ -192,3 +193,97 @@ def test_a_drawn_box_gets_a_check_that_can_fail(locator):
 
 def test_an_attribute_check_on_the_next_line_stays():
     _same_as_without_a_plan(_suite("Get Attribute    id=box    checked    ==", "...    true"), (_box(),))
+
+
+# --- rewrite_typed_value_reads: a field that a click filled -----------------------------------------------------------
+
+_READ = "${v}=    Get Attribute    id=day    value"
+_PROPERTY = "${v}=    Get Property    id=day    value"
+_CLICK = "Click    text=20"
+
+
+def _field(element_type="input", locator="id=day", **more):
+    return _step(None, keyword="Get Attribute", locator=locator, element_type=element_type, **more)
+
+
+def test_the_date_a_click_wrote_is_read():
+    """Run c145a0ed-ad8f-4512-af41-27de0e86a247 (29 Dec 2026), the model's own lines: red with "Attribute 'value' not found!"."""
+    field, day = "iframe.demo-frame >>> id=datepicker", 'iframe.demo-frame >>> text="20"'
+    read = "${field_value}=    Get %s    ${date_input_locator}    value"
+    code = _suite("Click    ${date_input_locator}", "Click    ${day_20_locator}", read % "Attribute",
+                  "Should Be True    len($field_value) > 0", rows=f"${{date_input_locator}}    {field}\n${{day_20_locator}}    {day}\n")
+    plan = (_step(None, "Click", field, element_type="input"), _step(None, "Click", day, element_type="a"),
+            _step(None, "Get Text", field, element_type="input"), _step(None, "Should Be True", None, found=False))
+    assert _chain(code, plan) == _chain(code, ()).replace(read % "Attribute", read % "Property")
+    assert read % "Property" in _chain(code, plan)
+
+
+@pytest.mark.parametrize("element_type", ["input", "INPUT", "textarea", "date-picker"])
+@pytest.mark.parametrize("click", [_CLICK, "Click    id=day", "Browser.Click    text=20", "Click With Options    text=20    clickCount=2"])
+def test_a_text_field_is_read_by_what_it_shows_after_a_click(click, element_type):
+    code = _suite(click, _READ, "Should Not Be Empty    ${v}")
+    assert _chain(code, (_field(element_type),)) == _chain(code, ()).replace(_READ, _PROPERTY) != _chain(code, ())
+
+
+@pytest.mark.parametrize("read, new", [
+    ("Get Attribute    css=#day    value    ==    05/20/2027", "Get Property    css=#day    value    ==    05/20/2027"),
+    ("${v}=    Browser.Get Attribute    ${day}    attribute=value", "${v}=    Browser.Get Property    ${day}    property=value"),
+])
+def test_the_read_keeps_its_form(read, new):
+    code = _suite(_CLICK, read, rows="${day}    id=day\n")
+    assert _chain(code, (_field(),)) == _chain(code, ()).replace(read, new) != _chain(code, ())
+
+
+@pytest.mark.parametrize("lines, plan", [
+    ((_READ,), (_field(),)),  # the start value, on purpose: "the field is prefilled with ..."
+    ((_READ, _CLICK), (_field(),)),
+    (("Hover    text=20", _READ), (_field(),)),
+    (("Other.Click    text=20", _READ), (_field(),)),
+    ((_CLICK, _READ), (_field(found=False),)),
+    ((_CLICK, _READ), (_field(locator="id=other"),)),
+    ((_CLICK, _READ), (_field(), _field("li"))),  # one address, two kinds of element
+    ((_CLICK, "${v}=    Get Attribute    id=day    placeholder"), (_field(),)),
+    ((_CLICK, "${v}=    Get Attribute    ${unknown}    value"), (_field(),)),
+    ((_CLICK, "IF    True", "    Log    x", "END", _READ), (_field(),)),
+])
+def test_every_other_value_read_stays(lines, plan):
+    _same_as_without_a_plan(_suite(*lines), plan)
+
+
+@pytest.mark.parametrize("element_type", [None, "", "li", "option", "progress", "button", "div", "my-field", "select", "dropdown", "checkbox",
+                                          "radio", "file-upload", "collection", "textbox"])
+def test_an_element_that_is_no_proven_text_field_stays(element_type):
+    _same_as_without_a_plan(_suite(_CLICK, _READ), (_field(element_type),))
+
+
+@pytest.mark.parametrize("words", ["the checkbox INPUT element for 'terms'", "the radio button INPUT element for 'male'"])
+def test_a_box_that_goes_by_its_tag_only_stays(words):
+    """The property of a box without a `value` is "on", ticked or not."""
+    _same_as_without_a_plan(_suite(_CLICK, _READ), (_field(element_description=words),))
+    _same_as_without_a_plan(_suite(_CLICK, _READ), (_field(element_description=words), _field()))
+
+
+def test_a_text_field_beside_a_box_is_read_by_what_it_shows():
+    assert _PROPERTY in _chain(_suite(_CLICK, _READ), (_field(element_description="date input beside the checkbox"),))
+
+
+_CHECK = "Should Be True    len($v) > 0    msg=empty"
+
+
+@pytest.mark.parametrize("before, plan", [(_CLICK, (_field(),)), ("Fill Text    id=day    x", ())])
+@pytest.mark.parametrize("line, extra, cured", [
+    (_CHECK, "", True),
+    ("BuiltIn.Should Be True    $v != ''", "", True),
+    # each of these can hand a secret to the page, and the new read would log it
+    ("Run Keyword    Fill ${EMPTY}Secret    id=day    $pw", "", False),
+    ("Run Keyword    Should Be True    $v", "", False),
+    ("Should Be True    $v != '\\x24'", "", False),
+    ("Should Be True    $v != '%PW'", "", False),
+    ("Should Be True    '$5' in $v", "", False),
+    ("Fill Secret    id=password    ${pw}", "", False),
+    (_CHECK, "\n*** Keywords ***\nShould Be True\n    [Arguments]    @{a}\n    Log    own\n", False),
+])
+def test_a_condition_may_name_the_value_and_a_secret_still_stops_the_rule(before, plan, line, extra, cured):
+    code = _suite(before, _READ, line, extra=extra)
+    assert (_PROPERTY in _chain(code, plan)) is cured
+    assert (_READ in _chain(code, plan)) is not cured

@@ -228,6 +228,56 @@ def test_a_wrong_page_never_passes_a_number_check(text, said):
             assert eval(expression, {"re": re, "x": text}) is right
 
 
+# ---------------------------------------------------------------------------
+# A computed sum of decimals (a real test on 29 Dec 2026: 62.1371192237 against 10 * 6.2137119224)
+# ---------------------------------------------------------------------------
+
+_SUMS = ("${a}=    Evaluate    float($s.replace('$', ''))", "${b}=    Convert To Number    ${t}")
+
+
+def _holds(check: str, **values: float) -> bool:
+    for name, value in values.items():
+        check = check.replace(f"${{{name}}}", repr(value)).replace(f"${name}", repr(value))
+    return eval(check.removeprefix("Should Be True    "))
+
+
+@pytest.mark.parametrize("old, new", [
+    ("${a} == ${b} * 10", "abs(${a} - (${b} * 10)) <= min(1e-5, 1e-9 * abs(${a}))"),
+    ("$a == $b * 10", "abs($a - ($b * 10)) <= min(1e-5, 1e-9 * abs($a))"),
+    ("${a} + ${b} == 0.3", "abs(${a} + ${b} - 0.3) <= min(1e-5, 1e-9 * abs(0.3))"),
+    ("sum($all) == ${a}", "abs(sum($all) - ${a}) <= min(1e-5, 1e-9 * abs(${a}))"),
+    ("float($s) / 3 == $a", "abs(float($s) / 3 - $a) <= min(1e-5, 1e-9 * abs($a))"),
+    ("${a} == ${ten}", "abs(${a} - ${ten}) <= min(1e-5, 1e-9 * abs(${a}))"),  # computed a line above
+])
+def test_a_computed_sum_may_differ_by_the_rounding(old, new):
+    steps = [*_SUMS, "${ten}=    Evaluate    ${b} * 10"]
+    after = rewrite_check_expressions(_file(*steps, f"Should Be True    {old}"))
+    assert after == _file(*steps, f"Should Be True    {new}") and rewrite_check_expressions(after) == after
+
+
+@pytest.mark.parametrize("a, b, equal", [
+    (62.1371192237, 6.2137119224, True), (62.1371192337, 6.2137119224, True), (62.1372, 6.2137119224, False), (0.3, 0.03, True), (0.0, 0.0, True),
+    (199.9, 19.99, True), (200.0, 19.99, False), (199.91, 19.99, False), (20.0, 2.1, False),
+    # whole numbers and money stay exact at any size
+    (1e12, 1e11, True), (1e12 + 1, 1e11, False), (1e10 + 0.01, 1e9, False), (0.00000012, 0.000000011, False), (0.0001, 0.0, False), (-5.0, 0.5, False),
+])
+def test_no_real_difference_passes_as_rounding(a, b, equal):
+    after = rewrite_check_expressions(_file(*_SUMS, "Should Be True    ${a} == ${b} * 10")).splitlines()[-1].strip()
+    assert _holds(after, a=a, b=b) is equal
+
+
+@pytest.mark.parametrize("check", [
+    "${a} == ${b}", "${a} == 19.99", "${a} != ${b} * 10", "${a} < ${b} * 10", "round(${a} * 3, 2) == ${b}", "${a} == ${b} * 10 and ${a} > 5",
+    "int(${a}) + int(${b}) == 1300", "$s + $t == '53'", "$s + $t == $u", "${n} == ${before} + 1", "'${a}' == '1' + '2'", "${a} == ${b} ** 2",
+    # the page's own 0 leaves no room: a longer line that forgives nothing
+    "${a} - ${b} == 0", "0 == ${a} - ${b}", "${a} - ${b} * 10 == 0.0",
+    "len($all) == ${n} + 1", "${a} == ${twice} * 10", "${a} == ${b} * 10 == ${n}"])
+def test_every_other_comparison_stays_exact(check):
+    code = _file(*_SUMS, "${n}=    Get Element Count    li", "${before}=    Get Element Count    li", "${twice}=    Convert To Number    1",
+                 "${twice}=    Get Text    id=z", f"Should Be True    {check}")
+    assert rewrite_check_expressions(code) == code
+
+
 def test_a_pattern_held_in_a_variable_is_doubled_where_it_is_written():
     code = _file(_READ, "Should Match Regexp    ${x}    ${pattern}", variables="${pattern}    \\d{2} items\n")
     assert rewrite_check_expressions(code) == code.replace("\\d", "\\\\d")

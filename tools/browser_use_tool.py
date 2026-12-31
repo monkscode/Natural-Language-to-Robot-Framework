@@ -524,10 +524,10 @@ class BatchBrowserUseTool(BaseTool):
                         # Counted elements: the page's own number when the test expects another one, and
                         # whether bs proved it. The browser tab it was found on, and the element whose click opened it.
                         # What the browser AI did by itself after a typing step (own_steps.py). The words of a message
-                        # the request checks without saying them (page_words.py).
+                        # the request checks without saying them (page_words.py). The page's own words of a picked option.
                         for key in ("option_locator", "option_typed", "read_locator", "read_stability",
                                     "page_count", "page_count_sure", "tab", "tab_opened_by", "own_step", "idle_enter",
-                                    "page_text"):
+                                    "page_text", "option_label"):
                             if key in elem_result:
                                 locator_mapping[element_id][key] = elem_result[key]
                     else:

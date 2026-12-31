@@ -14,6 +14,7 @@ import pytest
 
 from bench.bench_lib import (
     CSV_COLUMNS,
+    OLD_STEP_BUDGET_PER_ELEMENT,
     build_csv_row,
     extract_metrics_fields,
     step_budget_cap,
@@ -27,7 +28,7 @@ VENDORED_WORKFLOW = (
 
 
 class TestStepBudgetExhausted:
-    """Shapes are real rows from bench/baselines/astpp-2026-07-28-post-timeout-fix.csv."""
+    """Shapes are real rows from bench/baselines/astpp-2026-07-28-post-timeout-fix.csv, run under the old limit of 3 per element."""
 
     @pytest.mark.parametrize("elements,steps", [
         (5, 25),   # astpp_q03 rep1 and astpp_q05 rep3 — exactly on the cap
@@ -36,7 +37,7 @@ class TestStepBudgetExhausted:
     ])
     def test_fires_on_the_real_miss_shapes(self, elements, steps):
         """Three distinct shapes across the four miss rows; two rows share (5, 25)."""
-        assert step_budget_exhausted(elements, steps) == 1
+        assert step_budget_exhausted(elements, steps, OLD_STEP_BUDGET_PER_ELEMENT) == 1
 
     @pytest.mark.parametrize("elements,steps", [
         (5, 8),    # astpp_q01 rep1
@@ -44,7 +45,7 @@ class TestStepBudgetExhausted:
         (5, 7),    # astpp_q04 rep1
     ])
     def test_does_not_fire_on_clean_shapes(self, elements, steps):
-        assert step_budget_exhausted(elements, steps) == 0
+        assert step_budget_exhausted(elements, steps, OLD_STEP_BUDGET_PER_ELEMENT) == 0
 
     def test_does_not_fire_one_step_short_of_the_cap(self):
         """cap-1 is treated as a DIFFERENT mechanism: the agent called done
@@ -67,13 +68,16 @@ class TestStepBudgetExhausted:
         accepted pre-Phase-2 gate baseline. Read the exhaustion line beside
         the unresolved-elements line, which does catch these 11.
         """
-        assert step_budget_cap(4) == 22
-        assert step_budget_exhausted(4, 21) == 0
+        assert step_budget_cap(4, OLD_STEP_BUDGET_PER_ELEMENT) == 22
+        assert step_budget_exhausted(4, 21, OLD_STEP_BUDGET_PER_ELEMENT) == 0
 
-    def test_cap_is_three_per_element_plus_ten(self):
-        assert step_budget_cap(1) == 13
-        assert step_budget_cap(4) == 22
-        assert step_budget_cap(5) == 25
+    def test_cap_is_six_per_element_plus_ten(self):
+        assert step_budget_cap(1) == 16
+        assert step_budget_cap(4) == 34
+        assert step_budget_cap(5) == 40
+
+    def test_a_run_past_the_old_limit_is_not_exhausted_now(self):
+        assert [step_budget_exhausted(5, steps) for steps in (25, 39, 40)] == [0, 0, 1]
 
 
 class TestUnmeasurable:
@@ -97,7 +101,7 @@ class TestUnmeasurable:
 class TestExtractAndSerialise:
     def test_extract_sets_the_flag(self):
         fields = extract_metrics_fields(
-            {"total_elements": 5, "browser_use_llm_calls": 25}
+            {"total_elements": 5, "browser_use_llm_calls": 40}
         )
         assert fields["step_budget_exhausted"] == 1
 
@@ -111,7 +115,7 @@ class TestExtractAndSerialise:
 
     def test_row_carries_one_zero_or_empty_never_a_bool(self):
         exhausted = build_csv_row(
-            extract_metrics_fields({"total_elements": 5, "browser_use_llm_calls": 25})
+            extract_metrics_fields({"total_elements": 5, "browser_use_llm_calls": 40})
         )
         clean = build_csv_row(
             extract_metrics_fields({"total_elements": 5, "browser_use_llm_calls": 8})
@@ -141,13 +145,12 @@ class TestCrossRepoDrift:
         match = re.search(r"dynamic_max_steps\s*=\s*(.+)", source)
         assert match, "dynamic_max_steps assignment not found — the cap moved"
         expression = re.sub(r"\s+", "", match.group(1))
-        assert expression == "1+(len(elements)*3)+1+8", (
+        assert expression == "1+(len(elements)*6)+1+8+until_steps(elements)", (
             f"browser-service step budget changed to `{match.group(1).strip()}`. "
             "step_budget_cap() in bench/bench_lib.py mirrors it and must be "
             "updated, or step_budget_exhausted silently reports the wrong thing. "
-            "Updating the constants also retroactively re-scores every baseline "
-            "CSV that lacks a stored step_budget_exhausted column, since those "
-            "rows are derived at read time with whatever constants are current."
+            "CSVs without a stored step_budget_exhausted column keep "
+            "OLD_STEP_BUDGET_PER_ELEMENT (bench/report.py): they ran under it."
         )
 
 

@@ -463,25 +463,27 @@ def code_performs_read(code: str) -> bool:
 # CSV schema
 # ---------------------------------------------------------------------------
 
-# The browser service caps its agent at `1 + (len(elements) * 3) + 1 + 8` steps
-# (tools/browser_service/tasks/workflow.py:538) and never reports that cap, so
-# the formula is mirrored here. TestCrossRepoDrift asserts the two still agree.
-# Baselines predating the stored step_budget_exhausted column are scored by
-# read-time derivation (bench/report.py exhaustion_counts) using whatever these
-# constants are at read time — changing them retroactively re-scores every such
-# CSV, not just new runs. Rows that DO carry a stored value are read from it and
-# are unaffected.
-STEP_BUDGET_PER_ELEMENT = 3
+# The browser service caps its agent at `1 + (len(elements) * 6) + 1 + 8 +
+# until_steps(elements)` steps (tools/browser_service/tasks/workflow.py) and never
+# reports that cap, so the formula is mirrored here. TestCrossRepoDrift asserts the
+# two still agree.
+# shortcut: until_steps (12 more for a "click it again until ..." step) is not known
+# here, so such a run can be flagged too early; upgrade when browser-service reports its cap.
+# Baselines predating the stored step_budget_exhausted column ran under the old limit
+# and are scored with it at read time (bench/report.py exhaustion_counts).
+STEP_BUDGET_PER_ELEMENT = 6
+OLD_STEP_BUDGET_PER_ELEMENT = 3
 STEP_BUDGET_BASE = 10
 
 
-def step_budget_cap(total_elements: int) -> int:
+def step_budget_cap(total_elements: int, per_element: int = STEP_BUDGET_PER_ELEMENT) -> int:
     """The browser-use max_steps the agent ran under, for `total_elements`."""
-    return STEP_BUDGET_PER_ELEMENT * total_elements + STEP_BUDGET_BASE
+    return per_element * total_elements + STEP_BUDGET_BASE
 
 
 def step_budget_exhausted(
-    total_elements: int | None, browser_use_llm_calls: int | None
+    total_elements: int | None, browser_use_llm_calls: int | None,
+    per_element: int = STEP_BUDGET_PER_ELEMENT,
 ) -> int | None:
     """1 when the run consumed its whole step budget, 0 when it did not.
 
@@ -494,7 +496,7 @@ def step_budget_exhausted(
     """
     if not total_elements or browser_use_llm_calls is None:
         return None
-    return int(browser_use_llm_calls >= step_budget_cap(total_elements))
+    return int(browser_use_llm_calls >= step_budget_cap(total_elements, per_element))
 
 
 CSV_COLUMNS = (

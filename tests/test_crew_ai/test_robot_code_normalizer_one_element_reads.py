@@ -272,3 +272,86 @@ def test_an_if_beside_the_flag_is_no_check_of_its_words():
     body = ["    ${t}=    Get Text    ${names}", "    IF    'Combination Pliers' in $t", "        Log    a", "    END",
             "    ${ok}=    Set Variable    ${True}", "    Should Be True    ${ok}"]
     assert [miss.kind for miss in plan_misses(_test(*body), _PLAN)] == ["missing check"]
+
+
+# --- the same loop with its comparison in the IF (a real run of 30 Dec 2026: a right test, asked for "the missing check") ----
+
+def _if_loop(condition: str) -> list[str]:
+    return [f"        IF    {condition}" if line == _FOUND[0] else line for line in _LOOP if line != _LOOK]
+
+
+_REAL = '"Combination Pliers".lower() in $text.lower()'
+_HOLDS = [_REAL, "'Combination Pliers' in $text", "'Combination Pliers' in $text.strip()", "'combination pliers' in $text.lower()",
+          "'Combination Pliers'.casefold() in $text.strip().casefold()", "'COMBINATION PLIERS' in $text.upper().strip()"]
+
+
+@pytest.mark.parametrize("condition", _HOLDS)
+def test_a_text_compared_in_the_if_is_the_check_and_gets_its_wait(condition):
+    code = _test(*_if_loop(condition))
+    assert plan_misses(code, _PLAN) == []
+    said = condition[1:condition.index(condition[0], 1)]
+    after = add_value_waits(code)
+    assert after == code.replace(_GET, f'{_WAIT}${{names}} >> css=:scope:has-text("{said}")    >    0\n{_GET}')
+    assert add_value_waits(after) == after and remove_row_click_guard(after) == code
+    assert drop_one_element_reads(_test(_LINE.replace("Combination Pliers", said), *_if_loop(condition))) == code
+    for query in (None, "Search for pliers and check that Combination Pliers is in the results"):
+        assert check_pass_quality(after, query) == check_pass_quality(code, query)
+
+
+@pytest.mark.parametrize("condition", [
+    "'Combination Pliers' in $text.lower()",             # never true
+    "'Combination Pliers'.lower() in $text",             # another text than the page's
+    "'Combination Pliers'.lower() in $text.upper()",
+    "'straße'.casefold() in $text.lower()",
+    "'Combination Pliers ' in $text.strip()",            # never true at the end of a row
+    "'Combination Pliers' not in $text",
+    "not 'Combination Pliers' in $text",
+    "'Combination Pliers' in $other",
+    "$wanted.lower() in $text.lower()",
+    "'${wanted}' in $text",
+    "'Combination Pliers' in $text or True",
+    "'Combination Pliers' in $text and 'Bolt' in $text",
+    "'Combination Pliers' in '${text}'",
+    "'Combination\\nPliers' in $text",
+    "$text == 'Combination Pliers'",                     # a right one, in no stored test
+    "' ' in $text",
+])
+def test_any_other_condition_stays_unknown(condition):
+    loop = _if_loop(condition)
+    assert add_value_waits(_test(*loop)) == _test(*loop)
+    assert drop_one_element_reads(_test(_LINE, *loop)) == _test(_LINE, *loop)
+    assert [miss.kind for miss in plan_misses(_test(*loop), _PLAN) if miss.kind == "missing check"] == ["missing check"]
+
+
+@pytest.mark.parametrize("old, new", [
+    (_CHECK, "    Should Be True    ${other}"),
+    (_FLAG, "    ${found}=    Set Variable    ${True}"),
+    (_BREAK, "            ${found}=    Set Variable    ${False}"),
+    (_READ, "        ${text}=    Get Text    id=other"),
+    (_FOUND[1], "            Log    ${text}"),
+])
+def test_the_loop_around_the_if_is_read_as_strictly(old, new):
+    loop = [new if line == old else line for line in _if_loop(_REAL)]
+    assert drop_one_element_reads(_test(_LINE, *loop)) == _test(_LINE, *loop) and add_value_waits(_test(*loop)) == _test(*loop)
+
+
+def test_the_loop_with_the_if_may_be_shorter():
+    code = _test(*[line for line in _if_loop(_REAL) if line not in (_SKIP, _BREAK)], "    Close Browser")
+    assert plan_misses(code, _PLAN) == [] and add_value_waits(code) != code
+
+
+def test_an_apostrophe_in_the_text_of_the_if():
+    code = _test(*_if_loop('"Men\'s Shoes".lower() in $text.lower()'))
+    assert "has-text(\"Men\'s Shoes\")" in add_value_waits(code)
+    assert plan_misses(code, [{**_PLAN[0], "value": "Men's Shoes"}]) == []
+
+
+def test_the_real_run_stays_as_it_was_first_written():
+    """The whole chain on the first writing: no repair is asked, so the line that ended the test never comes."""
+    from types import SimpleNamespace
+
+    from src.backend.services.dryrun_service import extract_and_normalize_robot_code
+
+    done = extract_and_normalize_robot_code(SimpleNamespace(pydantic=SimpleNamespace(code=_test(*_if_loop(_REAL)) + "\n")), (), _PLAN)
+    assert plan_misses(done, _PLAN, "Search for pliers and check that Combination Pliers is in the results") == []
+    assert "contains" not in done and ':has-text("Combination Pliers")' in done

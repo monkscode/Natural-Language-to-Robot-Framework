@@ -284,6 +284,8 @@ def is_value_wait(cells: tuple[str, ...]) -> bool:
     if check[0] == "Run Keywords":
         check = cells[5:9]
         return check[0] == "Get Element Count" and cells[4:] == held_check(check)
+    if check == ("Get Page Ids", "ALL", "ALL", "ALL"):
+        return len(cells) == 10 and cells[8] == "validate"
     return len(cells) == 8 and (check[0] == "Get Element Count" or (
         check[0] == "Get Text" and not (check[2] == "!=" and check[3].endswith("}[1]"))))
 
@@ -291,6 +293,9 @@ def is_value_wait(cells: tuple[str, ...]) -> bool:
 # The last cell of the line robot_code_normalizer.check_unread_texts writes. No check of the test's own: the text may be a
 # whole section, which is never empty. Its other line, with the words the page showed, is a check like any other.
 UNREAD_TEXT_MESSAGE = "msg=The element shows no text, so there was nothing to check"
+# The last cell of the line robot_code_normalizer.refuse_unfound_checks writes: it stops the test, it checks nothing.
+# "Error: " is how Playwright's messages begin: with it failure_analyzer knows the placeholder, for the user's sentence and for learning.
+UNFOUND_MESSAGE = "msg=Error: this element was not found when the test was written, so nothing can be checked on it"
 
 # The comment robot_code_normalizer.note_page_counts writes above a count check whose number is the page's, not the
 # request's. A run of such a test is no pass of its request: the bench gate, the sweep and learning look for it.
@@ -462,7 +467,7 @@ def _parse(code: str, unread: list[str] | None = None) -> tuple[dict[str, str], 
         statements.append((body, last))
     parsed = []
     for body, cells in statements:
-        if tuple(cells) in ROW_CLICK_LINES or is_value_wait(tuple(cells)) or cells[-1] == UNREAD_TEXT_MESSAGE:
+        if tuple(cells) in ROW_CLICK_LINES or is_value_wait(tuple(cells)) or cells[-1] in (UNREAD_TEXT_MESSAGE, UNFOUND_MESSAGE):
             continue  # the framework's own lines: never the test's step
         assigned: list[str] = []
         i = 0
@@ -534,6 +539,9 @@ def _is_assertion(stmt: _Statement) -> bool:
         return False
     if stmt.keyword.startswith(_ASSERTION_PREFIXES) or _SHOULD.search(stmt.keyword):
         return True
+    if stmt.keyword == "if":  # a one-line IF: the keyword of each branch, as in the block form
+        starts = [1, *(i + (2 if arg == "ELSE IF" else 1) for i, arg in enumerate(stmt.args) if arg in ("ELSE", "ELSE IF"))]
+        return any(_is_assertion(_Statement((), _keyword_key(stmt.args[i]), stmt.args[i + 1:])) for i in starts if i < len(stmt.args))
     return stmt.keyword.startswith("get ") and any(
         a.strip().lower() in _OPERATORS for a in stmt.args[:4])
 

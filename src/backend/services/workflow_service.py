@@ -831,7 +831,7 @@ def run_agentic_workflow(natural_language_query: str, model_provider: str, model
         gate = validate_and_repair(
             workflow_id, robot_code, model_provider, model_name,
             progress_queue=progress_queue, change_waits=change_waits, secret_fields=secret_fields,
-            option_cells=option_cells, plan_steps=plan_steps, write_again=write_again,
+            option_cells=option_cells, plan_steps=plan_steps, write_again=write_again, user_query=natural_language_query,
         )
         # Last: nothing changes the test after this, so the comment and the user's line say what it checks.
         robot_code, page_counts = note_page_counts(gate["code"], page_counts)
