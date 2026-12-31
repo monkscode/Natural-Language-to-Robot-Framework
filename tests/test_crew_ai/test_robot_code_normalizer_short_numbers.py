@@ -116,6 +116,10 @@ def test_every_letter_of_the_latin_greek_and_cyrillic_alphabets_is_one():
     ("Sprite Yoga Strap 6 foot\n$14.00", 14), ("$8.00 x 1", 8), ("Pack of 3 for ₹1,299.50", 1299.5), ("2 pcs, Rs.500", 500), ("2 pcs, Rs 500", 500),
     ("Gym bag 24\n$ 14.00", 14), ("5 stars £\u00a014 each", 14), ("$8.00 each, 2 for you, $8.00", 8), ("XL 2 US$5", 5), ("4 items EUR 12.50", 12.5),
     # whole numbers beside it, however they are written
+    # a minus that belongs to a word: a list, a name, a size
+    ("2 - Box $5.00", 5), ("2\n-Tea $5.00", 5), ("1 Blu-ray $14.00", 14), ("1 T-XL $14.00", 14), ("1 Shirt - XL $14.00", 14), ("6-pack $14.00", 14),
+    # the same in another script, in front of stars, and a word that the page writes right against the price
+    ("2 पीस - कॉटन साड़ी ₹499", 499), ("Tシャツ 2枚-ブルー ¥1,200", 1200), ("3 шт - Чехол €500", 500), ("2 Mugs - ★★★★★ $14.00", 14), ("2 Carry-on$59.00", 59), ("1 T-XL€25", 25),
     ("1,200 reviews $14.00", 14), ("1,20,000 sold, 5 left, ₹1,20,000", 120000), ("No.5 candle 6 oz $14.00", 14), ("$14.00\n$14.00", 14),
 ])
 def test_the_one_amount_of_money_is_read(text, number, checks):
@@ -125,6 +129,7 @@ def test_the_one_amount_of_money_is_read(text, number, checks):
 @pytest.mark.parametrize("text", [
     "$5.00 $6.00", "was $20.00 now $14.00", "$8.00 x 1 = 8.00 €", "3 for $5 or 4 USD", "$10-20 a day", "$10 - $20", "$10 – 20",
     "$14 99", "$14\n99", "$1 299.00", "$1\u00a0299.00", "$1.299,50", "3 x $1.299", "$14,00 for 2", "2 for $12k", "2 for $1.2 million", "2 pcs -$5.00",
+    "1 item -US$5.00", "2 pcs -    $5.00", "2 pcs -\n\n\n\n\n$5.00", "2 pcs −  \u00a0 US$5.00", "1 item -US $5.00", "1 item −CA\u00a0$5.00", "2 pcs - - $5.00",
     "2 pcs $-5.00", "Balance: - $5.00", "Discount - $5.00", "Balance: − $5.00", "Balance: - Rs 5", "2 pcs -\n$5.00", "2 pcs -\u00a0$5.00", "2 pcs - ($5.00)",
     # another number with decimals: a rating, a weight, a price without its sign
     "Yoga Strap, rating 3.2 / $14.00", "Yoga Strap $14.00, rating 3.2", "4,5 von 5, €14.00", "$14.00 4,75", "0.5 oz $14.00", ".5 oz $14.00", "$8.00 x 1 = 8.00",
@@ -135,11 +140,12 @@ def test_two_amounts_or_none_stay_refused(text):
 
 
 def test_one_amount_is_searched_in_a_long_text_at_once():
-    text = "$ 1 " * 20_000 + "$" * 20_000 + "1" * 20_000
-    start = time.perf_counter()
-    with pytest.raises(KeyError):
-        _read(text)
-    assert time.perf_counter() - start < 2
+    for text in ("$ 1 " * 20_000 + "$" * 20_000 + "1" * 20_000, "1 2 " + "-" * 60_000, "1 2 -" + " " * 60_000, "1 2 " + "- $ " * 20_000,
+                 "1 2 " + "-US " * 20_000):
+        start = time.perf_counter()
+        with pytest.raises(KeyError):
+            _read(text)
+        assert time.perf_counter() - start < 2
 
 
 # ---------------------------------------------------------------------------

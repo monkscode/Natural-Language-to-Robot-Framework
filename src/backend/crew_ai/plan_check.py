@@ -403,10 +403,14 @@ def checks_nothing(robot_code: str, steps: list[dict], query: str) -> bool:
     """The pass checker's VERIFY_WITHOUT_ASSERTION, asked before the test is handed over: here it can still be mended. Not
     for a test with an element that was not found, which cannot pass, nor for one that fails on an empty text
     (check_unread_texts) or when what it waits for does not come (a download, a dialog, an answer of the server), nor for one
-    that reads nothing: "confirm the order" may be a click, and a check would need an address nobody proved."""
+    that reads nothing: "confirm the order" may be a click, and a check would need an address nobody proved.
+    `Wait For All Promises` waits for nothing in a test without a `Promise To`."""
     lines = _parse(robot_code)[1]
+    idle = {"wait for load state"}
+    if not any(line.keyword.startswith("promise to") for line in lines):
+        idle.add("wait for all promises")
     if UNREAD_TEXT_MESSAGE in robot_code or any(step.get("found") is False for step in steps) or any(
-            line.keyword.startswith("wait for") and line.keyword != "wait for load state" for line in lines) or not any(
+            line.keyword.startswith("wait for") and line.keyword not in idle for line in lines) or not any(
             line.keyword.startswith("get ") and line.assigned for line in lines):
         return False
     return any(finding.shape == VERIFY_WITHOUT_ASSERTION for finding in check_pass_quality(robot_code, query))

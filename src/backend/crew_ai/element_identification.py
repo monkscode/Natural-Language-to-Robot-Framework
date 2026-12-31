@@ -1371,13 +1371,18 @@ def _use_option_labels(
     """The plan's words of a picked option become the page's (`option_label`) in `steps`, the merged ones, in place: in
     the select step (browser-service matches loosely, the test selects by the exact label) and in the checks of the text
     of the same dropdown up to its next pick; in an expression only where they stand in quotes. A plan that picks by
-    `value` or `index` stays, and so does a label that a Robot cell would change."""
+    `value` or `index`, in the value or in the keyword's name, stays, and so does a label that a Robot cell would change.
+    On a page of another address the same locator may be another dropdown: there it must have the same description too.
+    shortcut: a page that a click or a tab brought is not told apart; upgrade when browser-service says so."""
+    pages = [_address_key(_url_candidate(step.get("value")) or "") if _normalize_keyword(step.get("keyword")) in _NAVIGATION_KEYWORDS
+             else None for step in steps]
     for index, role in _choice_roles(steps, step_element_ids).items():
         label = (locator_mapping.get(step_element_ids[index]) or {}).get("option_label")
         planned, own = str(steps[index].get("value") or ""), _canon_locator(steps[index].get("locator"))
         said = _as_typed_by_bs(planned)
         strategy = "" if said == " ".join(planned.split()) else planned.split()[0].lower()
         if (role != "choose" or not own or not said or strategy in ("value", "index") or _VARIABLE_RE.search(planned)
+                or _normalize_keyword(steps[index].get("keyword")).endswith((" by value", " by index"))
                 or not isinstance(label, str) or label == said or not 0 < len(label) <= 100
                 or not label.isprintable() or robot_cell(label, typed=True) != label):
             continue
@@ -1386,12 +1391,15 @@ def _use_option_labels(
         other = re.compile(rf"(?!{re.escape(said)})(?:value|index)\b", re.IGNORECASE)
         python = re.compile(rf"(?:(?:label|text)\s+)?(?!{re.escape(said)})(?:validate|then|evaluate)\s", re.IGNORECASE)
         in_it = True
+        here = page = next((page for page in reversed(pages[:index]) if page is not None), None)
         for at in range(index, len(steps)):
             step, keyword = steps[at], _normalize_keyword(steps[at].get("keyword"))
             if at > index:
+                page = page if pages[at] is None else pages[at]
                 locator = str(step.get("locator") or "")
                 if locator:  # "#kind option:checked" is read in the dropdown too
-                    in_it = own in (_canon_locator(locator), _canon_locator(locator.split(" ")[0]))
+                    in_it = own in (_canon_locator(locator), _canon_locator(locator.split(" ")[0])) and (
+                        page == here or _element_name(step) == _element_name(steps[index]))
                 elif not keyword.startswith("should "):
                     in_it = False  # a `Should ...` checks what the step before it read
                 if in_it and action_for_keyword(keyword) == "select":
@@ -1638,8 +1646,16 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
     return out
 
 
+# The strings of a found entry that are no text of the page (browser-service's own words, ids of elements), and those that
+# _swap_entry or the rule for the recorded locators treats. A new key is a text of the page until it stands here.
+_NO_PAGE_TEXT = frozenset({
+    "best_locator", "option_locator", "read_locator", "select_id", "element_type", "dropdown_framework",
+    "datepicker_framework", "stability", "read_stability", "changed_by_action", "tab_opened_by"})
+
+
 def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[str, Any]:
-    """`entry` without a recorded option / read locator holding any stored value, the element's own included
+    """`entry` without a text of the page (`option_label`, `page_text`: every string that is not in _NO_PAGE_TEXT) and
+    without a recorded option / read locator holding any stored value, the element's own included
     (option_typed goes with option_locator, read_stability with read_locator). A reference inside an option
     locator would be escaped by robot_cell and break, and a read locator that names a stored value reads text
     holding it, so neither is swapped: option_locator is dropped (no expansion); read_locator is set to "", so
@@ -1647,6 +1663,11 @@ def _drop_recorded_secrets(entry: dict[str, Any], name_of_value: dict[str, str])
     Unchanged: the same dict."""
     drop = [key for key in ("option_locator", "read_locator")
             if isinstance(entry.get(key), str) and _swap_text(entry[key], "locator", name_of_value) != entry[key]]
+    texts = [key for key, value in entry.items() if key not in _NO_PAGE_TEXT and isinstance(value, str)
+             and _swap_text(value, "words", name_of_value) != value]
+    if texts:
+        logger.info("A text of the page holds a stored value and is not used: %s (signal: page-text-secret)", ", ".join(texts))
+        drop += texts
     if "option_locator" in drop:
         drop.append("option_typed")
     if "read_locator" in drop:
@@ -1664,7 +1685,8 @@ def _swap_values_back(
     text, classes and select id written as `%{NLRF_SECRET_NAME}` (whole word only; see `_swap_text`).
     Never dict keys, bs vocabulary (status, element_type, ...), not-found entries, or the element that
     types that NAME (plan value exactly `{{NAME}}`; `link_secret_fields` owns its field). A recorded option /
-    read locator holding any stored value, that element's own included, is dropped / emptied (`_drop_recorded_secrets`).
+    read locator or a text of the page holding any stored value, that element's own included, is dropped / emptied
+    (`_drop_recorded_secrets`).
     Entries that change are copies; every other top-level key stays as sent."""
     mapping = response.get("locator_mapping")
     if not name_of_value or not isinstance(mapping, dict):
@@ -1679,6 +1701,8 @@ def _swap_values_back(
     for element_id, entry in mapping.items():
         if isinstance(entry, dict) and entry.get("found"):
             entry = _drop_recorded_secrets(entry, name_of_value)
+            if isinstance(entry.get("own_step"), dict):  # the button beside the field: the field's own value is swapped there too
+                entry = {**entry, "own_step": _swap_entry(entry["own_step"], name_of_value)}
             own = typed.get(element_id, ())
             others = {v: ref for v, ref in name_of_value.items() if ref not in own}
             if others:
@@ -2014,10 +2038,13 @@ def _name_the_way_back(
     A plan wrote `Switch Page    FIRST`: Browser knows `NEW`, `CURRENT` and page ids only. A click that opens a tab leaves the
     test where it was (Browser 19.14.2, tried), so before any `NEW` the way back is `CURRENT`; after one it is the id that
     `NEW` gives back.
-    Only where browser-service found every element up to the next switch on the first tab (`tab` 1), never by the word: "LAST"
-    may mean the new one, and one element alone may have been looked up before that tab was there. All else stays: two `NEW`,
-    a page id or a variable, a switch of a context, a loop, a plan that opens pages itself.
+    Only where browser-service found every element up to the next switch on the first tab (`tab` 1) and looked at one of them
+    after the switch, never by the word: "LAST" may mean the new one, and the mark of an element used before says where it
+    was then. All else stays: two `NEW`, a page id or a variable, a switch of a context, a loop, a plan that opens pages itself.
     """
+    first_look: dict[str, int] = {}
+    for index, element_id in sorted(step_element_ids.items()):
+        first_look.setdefault(element_id, index)
     keywords = [_normalize_keyword(step.get("keyword")) for step in steps]
     switches = [index for index, keyword in enumerate(keywords) if keyword.startswith("switch ")]
     start = min(step_element_ids, default=0)
@@ -2033,9 +2060,9 @@ def _name_the_way_back(
                 return
             away = at
             continue
-        entries = [locator_mapping.get(step_element_ids.get(index, "")) for index in range(at + 1, following)]
-        tabs = [entry.get("tab") for entry in entries if _entry_found(entry)]
-        if (not tabs or any(tab != 1 for tab in tabs)
+        ids = {step_element_ids.get(index, "") for index in range(at + 1, following)}
+        tabs = {element_id: locator_mapping[element_id].get("tab") for element_id in ids if _entry_found(locator_mapping.get(element_id))}
+        if (all(first_look[element_id] < at for element_id in tabs) or any(tab != 1 for tab in tabs.values())
                 or value.lower().startswith("page=") or _VARIABLE_RE.search(value)):
             return
         if away is None:

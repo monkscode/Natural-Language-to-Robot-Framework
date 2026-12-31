@@ -3313,15 +3313,17 @@ _SHORT_NUMBER = ("^[^0-9−-]*(?<![.,])(?P<n>[0-9]{1,3}(?:[.,][0-9]{1,2})?)(?P<s
 # stand right before the same amount: `$5.00 $6.00`, `45 USD ($50)`, `12 € 3 pieces` are refused, and so is an amount with a
 # number behind it and no word between (`$10-20`, `$14 99`, `$1.299,50`), a shortened one, and one right behind another
 # number and a space (`$14.00 $14.00`; on two lines it is read). Each part behind the first `|` finds nothing in its group,
-# which refuses the text: a sign without its amount or behind a minus (`- $5.00`), and another number with decimals, which may
-# be what was asked for ("rating 3.2 / $14.00").
+# which refuses the text: a sign without its amount or behind a minus (`- $5.00`, `-US$5.00`, `-US $5.00`; `- Box $5.00` is
+# read), and another number with decimals, which may be what was asked for ("rating 3.2 / $14.00").
 # shortcut: a whole number beside the amount is not asked about ("rating 4 / $14.00" reads 14). Upgrade when the plan says
 # which number it wants.
 # A space never stands beside a no-break space: Robot would end the cell there.
+# Behind a minus: a run of blanks and three signs at most. A longer one is a word in another script ("2 पीस - कॉटन ₹499") or stars.
+_BEHIND_A_MINUS = "[^!-~¡-￮]*[^0-9A-Za-z−-]{0,3}"
 _CURRENCY = "[$£¥₠-⃏]|(?<![A-Za-z])(?:Rs|INR|USD|EUR|GBP)(?![A-Za-z])[.]?"
 _ONE_AMOUNT = (f"re.fullmatch('([0-9.,]+)', '|'.join(set(re.findall('(?<![0-9])(?<![0-9] )(?<![0-9]\u00a0)(?:{_CURRENCY})(?: |\u00a0)?([0-9]+(?:(?:,[0-9]{{2,3}})*"
                f",[0-9]{{3}})?(?:[.][0-9]+)?)(?<![0-9][.][0-9]{{3}}){_NO_SHORT_NUMBER}(?![^0-9{_LETTERS}$£¥₠-⃏]*[0-9])"
-               f"|(?:[−-][^0-9A-Za-z]{{0,3}})?(?:{_CURRENCY})|(?<![A-Za-z])[.][0-9]|[0-9],[0-9]{{1,2}}(?![0-9]|,[0-9])', $NAME))))")
+               f"|(?:[−-]{_BEHIND_A_MINUS}|(?<![0-9A-Za-z])[−-](?:{_BEHIND_A_MINUS}[A-Za-z]{{1,3}}|[A-Z]{{2}}(?: |\u00a0)))?(?:{_CURRENCY})|(?<![A-Za-z])[.][0-9]|[0-9],[0-9]{{1,2}}(?![0-9]|,[0-9])', $NAME))))")
 _LIMIT_CHECK_RE = re.compile(r"\$\{?(\w+)\}?\s*(<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
 
 
@@ -3740,10 +3742,10 @@ def _awaited_text_waits(
         if refused:
             fit = [read for read in fit if _needs_a_text(read[2], read[4])
                    and not any(option.startswith(("strip_spaces=", "collapse_spaces=")) for option in read[5])]
+        # One read per step, in order. Without a free one a wait the request asked for takes its read, with its own limit.
+        fit = [read for read in fit if read[0] not in waits] or (fit if not refused else [])
         if fit and value:
             i, _, operator, cell, *_ = fit[0]
-            if refused and i in waits:
-                continue  # the request asked to wait for this read, with its own limit
             waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], operator, cell)
     return waits
 
@@ -5006,7 +5008,8 @@ def click_to_download(robot_code: str, locators) -> str:
     `${file.suggestedFilename}` as before, and both take saveAs, wait_for_finished and download_timeout after it.
     `locators`: the plan's. Only a cell that is one of them, or a placeholder for one, is an element; an address, also one the
     test read into a variable, is left alone. So are one-line IFs, `Run Keyword …`, a continued line, templated tests, user
-    keywords, files with a TRY or an own keyword of these names. Idempotent.
+    keywords, files with a TRY or an own keyword of these names, and in a test with an IF or a loop a variable that is set there
+    or more than once: that line may not have run. Idempotent.
     shortcut: a test that clicks the button and then says `Download` of it now presses it twice: two requests, the second file
     is read. Upgrade when that shows on a real page."""
     suite = _parse_suite(robot_code) if robot_code and "download" in robot_code.casefold() else None
@@ -5015,8 +5018,9 @@ def click_to_download(robot_code: str, locators) -> str:
     elements = {_field_key(locator) for locator in locators}
     rewrites = {}
     for test in suite.tests:
+        unsure = () if test.followable else _set_in_the_body(test.steps) - _set_for_sure(test.steps)
         for step, resolved in () if _is_templated(test) else zip(test.steps, _follow(test, suite.variables)):
-            address = resolved[0] if resolved else None
+            address = resolved[0] if resolved and not any(_mentions_variable(step.args[0], name) for name in unsure) else None
             if (step.keyword != "download" or step.prefix not in _BROWSER_PREFIXES or not address or step.continued
                     or _is_continued_below(suite.lines, step.line_no) or not (_UNFOUND in address or _field_key(address) in elements)):
                 continue
@@ -5068,7 +5072,8 @@ def _reaches_a_check(steps: list[_Step], at: int) -> bool:
             if paths[at][:len(paths[i])] == paths[i]:
                 names -= set(step.assigns)  # set anew from something else, and not in a branch that may not run
             continue
-        if _CHECKING_KEYWORD_RE.fullmatch(_keyword_run(step)) or _asserts_itself(step) or (
+        # a check inside _NEVER_FAIL stops no test: what compares its answer does
+        if (step.keyword not in _NEVER_FAIL and _CHECKING_KEYWORD_RE.fullmatch(_keyword_run(step))) or _asserts_itself(step) or (
                 step.keyword in _CONDITIONS and may_fail(i)):
             return True
         names.update(step.assigns)
@@ -5116,6 +5121,8 @@ def refuse_unfound_checks(robot_code: str, only_waits: bool = False) -> str:
         for i, step in enumerate(steps):
             cell = next((arg for arg in step.args if _UNFOUND in arg or any(_mentions_variable(arg, name) for name in unfound)), None)
             if cell is None or step.setting:
+                if not paths[i] and not step.continued:
+                    unfound.difference_update(step.assigns)  # set anew from something else, and not in a branch that may not run
                 continue
             if step.keyword == "set variable":
                 unfound.update(step.assigns)

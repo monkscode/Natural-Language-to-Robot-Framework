@@ -72,6 +72,16 @@ def _chain(code: str, plan=()) -> str:
          "    Should Not Contain    ${text}    Call mum", "END"]),
     (0, ["@{rows}=    Get Elements    ${mum}", "${n}=    Get Length    ${rows}", "${none}=    Evaluate    ${n} == 0", "Should Be True    ${none}"]),
     (1, ["${copy}=    Set Variable    ${mum}", "Wait For Elements State    ${copy}    hidden"]),
+    # a check inside a keyword that never fails, and its answer compared
+    (0, ["${n}=    Get Element Count    ${mum}", "${ok}=    Run Keyword And Return Status    Should Be True    ${n} == 0", "Should Be True    ${ok}"]),
+    (0, ["${n}=    Get Element Count    ${mum}", "${ok}    ${why}=    Run Keyword And Ignore Error    Should Be True    ${n} == 0",
+         "Run Keyword If    '${ok}' == 'FAIL'    Fail    still there"]),
+    (0, ["${n}=    Get Element Count    ${mum}", "Run Keyword And Continue On Failure    Should Be True    ${n} == 0"]),
+    # set anew in a branch only, and from the same address, on the line below too
+    (2, ["${mum}=    Catenate    SEPARATOR=", "...    ${mum}    >> nth=0", "Wait For Elements State    ${mum}    hidden"]),
+    (4, ["${copy}=    Set Variable    ${mum}", "IF    ${flag}", "    ${copy}=    Set Variable    ${done}", "END",
+         "Wait For Elements State    ${copy}    hidden"]),
+    (2, ["${copy}=    Set Variable    ${done}", "${copy}=    Set Variable    ${mum}", "Wait For Elements State    ${copy}    hidden"]),
     # in its own place: under a change-wait pair, in a branch
     (1, ["Run Keyword And Ignore Error    Wait Until Keyword Succeeds    30s    250ms    Get Element Count    ${mum}    ==    0",
          "Get Element Count    ${mum}    ==    0"]),
@@ -108,6 +118,12 @@ def test_a_check_no_page_can_fail_is_stopped(at, steps, eol):
      "${shown}=    Run Keyword And Return Status    Wait For Elements State    ${done}    visible    2s", "Should Be True    ${shown}"],
     ["IF    ${flag}", "    ${n}=    Get Element Count    ${mum}", "    Run Keyword If    ${n} > 0    Click    ${mum}", "END",
      "${n}=    Get Element Count    ${done}", "Should Be True    ${n} > 0"],
+    # the check inside a keyword that never fails decides about a popup, too
+    *(["${n}=    Get Element Count    ${mum}", f"{answer}=    Run Keyword And {kind}    Should Be True    ${{n}} > 0", "Run Keyword If    ${ok}    Click    ${mum}"]
+      for answer, kind in (("${ok}", "Return Status"), ("${ok}    ${why}", "Ignore Error"), ("${ok}    ${why}", "Warn On Failure"))),
+    # a copy of the address that holds something found by then
+    ["${copy}=    Set Variable    ${mum}", "${copy}=    Get Element Count    ${done}", "Should Be Equal As Integers    ${copy}    1"],
+    ["${mum}=    Get Element Count    ${done}", "Should Be True    ${mum} == 1"],
     # a line for the reader of the log
     ["Log    no popup at ${mum}"], ["Log To Console    no popup at ${mum}"],
     # nothing compares it
@@ -192,10 +208,24 @@ def test_a_download_of_an_element_is_a_click(line, new, eol):
     ["${file}=    Download    https://x.test/a.csv"], ["${file}=    Download    /files/a.csv"],
     ["${href}=    Get Attribute    ${button}    href", "Download    ${href}"], ["Download    ${done}"],
     ["Run Keyword And Ignore Error    Download    ${button}"],
+    ["${target}=    Set Variable    https://x.test/a.csv", "IF    ${flag}", "    ${target}=    Set Variable    id=server-download", "END",
+     "Download    ${target}"],
 ])
-def test_a_download_of_an_address_stays(steps):
+def test_a_download_of_an_address_stays(steps):  # and one whose cell a branch may have set
     assert click_to_download(_file(*steps), ["id=server-download"]) == _file(*steps)
     assert click_to_download(_file("Download    ${button}"), []) == _file("Download    ${button}")  # no plan names it
+
+
+def test_a_download_of_a_loops_variable_stays():
+    code = _file("FOR    ${button}    IN    https://x.test/a.csv    https://x.test/b.csv", "    Download    ${button}", "END")
+    assert click_to_download(code, ["id=server-download"]) == code
+
+
+@pytest.mark.parametrize("cell", ["${button}", "id=server-download", "${set}"])
+def test_a_download_beside_a_popups_branch_is_still_a_click(cell):
+    popup = ["${set}=    Set Variable    id=server-download", "${n}=    Get Element Count    ${done}", "IF    ${n} > 0", "    Click    ${done}", "END"]
+    assert click_to_download(_file(*popup, f"Download    {cell}"), ["id=server-download"]) == _file(
+        *popup, "${nlrf_download}=    Promise To Wait For Download", f"Click    {cell}", "Wait For    ${nlrf_download}")
 
 
 def test_libdoc_still_says_what_the_two_rules_rest_on():

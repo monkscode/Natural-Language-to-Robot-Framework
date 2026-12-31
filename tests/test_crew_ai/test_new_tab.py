@@ -168,7 +168,18 @@ def test_a_step_back_with_an_element_used_before_and_one_not_found():
     assert _values(BOX, CLICK, _own("FIRST"), BOX, READ, FILL, tabs=[(1, None), (1, None), None, (1, None)]) == ["CURRENT"]
 
 
+def test_an_element_seen_before_the_switch_does_not_say_where_the_test_is():
+    """The heading stands on both pages: its mark is the one of the first look, and `CURRENT` is the new tab."""
+    go = _step("Switch Page", value="NEW")
+    plan, tabs = (BOX, CLICK, go, READ, _own("CURRENT"), BOX), [(1, None), (1, None), (2, "elem_2")]
+    assert _values(*plan, tabs=tabs) == ["NEW", "CURRENT"]
+    assert _values(*plan, FILL, tabs=[*tabs, (1, None)]) == [NEW, BACK]                          # looked at after the switch
+    assert _values(*plan, FILL, tabs=[*tabs, None]) == ["NEW", "CURRENT"]                      # and not found
+    assert _values(*plan[:-1], READ, FILL, tabs=[*tabs, (1, None)]) == ["NEW", "CURRENT"]      # one of the new tab beside it
+
+
 @pytest.mark.parametrize("steps, tabs", [
+    ((BOX, CLICK, _own("LAST"), BOX), [(1, None), (1, None)]),                               # only an element used before
     ((CLICK, _own("LAST"), READ), [(1, None), (2, "elem_1")]),                               # it means the new tab
     ((CLICK, _step("Switch Page", value="NEW"), READ, _own("CURRENT"), END), [(1, None), (2, "elem_1"), (2, "elem_1")]),
     ((CLICK, _own("FIRST"), _step("Get Title", value="Reports")), [(1, None)]),               # nothing says where it is

@@ -78,6 +78,32 @@ def test_a_check_of_the_plan_that_is_missing_is_asked_for_alone():
     assert [miss.kind for miss in plan_misses(_file(*_PRICES, "${m}=    Get Text    id=m"), plan, _ASKS)] == ["missing check"]
 
 
+_TOTAL = [_step("Get Text", None, "id=m")]
+
+
+@pytest.mark.parametrize("line", [
+    "IF    $m != 'Ready'    Fail    Wrong status", "IF    $m == 'Ready'    Log    ok    ELSE    Fail    Wrong status",
+    "IF    $m == 'a'    Log    a    ELSE IF    $m == 'b'    BuiltIn.Fail    b    ELSE    Log    c",
+    "IF    $m    Should Be Equal    ${m}    Ready", "IF    $m    Get Text    id=m    ==    Ready"])
+def test_a_check_in_a_one_line_if_is_one(line):
+    assert not checks_nothing(_file("${m}=    Get Text    id=m", line), _TOTAL, "check the status")
+
+
+@pytest.mark.parametrize("line", [
+    "IF    $m    Log    Fail", "IF    $m    Click    id=fail    ELSE    Log    Should be ready", "IF    $m    BREAK",
+    "IF    $m != 'Ready'    Log    a    ELSE", "IF    $m == 'ELSE'    Log    Fail"])
+def test_any_other_one_line_if_is_none(line):
+    assert checks_nothing(_file("${m}=    Get Text    id=m", line), _TOTAL, "check the status")
+
+
+def test_to_wait_for_all_promises_without_one_is_no_check():
+    read = "${m}=    Get Text    id=m"
+    assert checks_nothing(_file(read, "Wait For All Promises"), _TOTAL, "check the total")
+    for promise in ("Promise To    Wait For Response    **/total", "${p}=    Promise To Wait For Download"):
+        assert not checks_nothing(_file(promise, read, "Wait For All Promises"), _TOTAL, "check the total")
+    assert not checks_nothing(_file(read, "Wait For Response    **/total"), _TOTAL, "check the total")
+
+
 def test_a_waiting_step_alone_is_no_check():
     code = _file("Wait For Load State    networkidle", "${m}=    Get Text    id=m")
     assert checks_nothing(code, [_step("Get Text", None, "id=m")], "check the total")

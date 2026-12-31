@@ -539,6 +539,9 @@ def _is_assertion(stmt: _Statement) -> bool:
         return False
     if stmt.keyword.startswith(_ASSERTION_PREFIXES) or _SHOULD.search(stmt.keyword):
         return True
+    if stmt.keyword == "if":  # a one-line IF: the keyword of each branch, as in the block form
+        starts = [1, *(i + (2 if arg == "ELSE IF" else 1) for i, arg in enumerate(stmt.args) if arg in ("ELSE", "ELSE IF"))]
+        return any(_is_assertion(_Statement((), _keyword_key(stmt.args[i]), stmt.args[i + 1:])) for i in starts if i < len(stmt.args))
     return stmt.keyword.startswith("get ") and any(
         a.strip().lower() in _OPERATORS for a in stmt.args[:4])
 

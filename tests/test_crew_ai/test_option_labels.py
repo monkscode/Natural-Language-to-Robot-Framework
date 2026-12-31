@@ -53,6 +53,13 @@ def test_a_pick_by_value_or_index_stays(planned):
     assert identified(pick(planned)) == identified(pick(planned), label=None)
 
 
+@pytest.mark.parametrize("keyword", ["Select From List By Value", "Select From List By Index", "select  from list by value"])
+def test_a_pick_by_value_or_index_that_the_keyword_says_stays(keyword):
+    plan = (pick("3", keyword), read("3"))
+    assert identified(*plan, label="3 stars") == identified(*plan, label=None)
+    assert identified(pick("3", "Select From List By Label"), label="3 stars")[0]["value"] == "3 stars"
+
+
 @pytest.mark.parametrize("label", [
     None, "75%", "", 5, ["Set to 75%"], "Set  to 75%", "Set to\n75%", "Set to\u00a075%", "Set ${x} 75%", "a\\b", "x" * 101])
 def test_no_label_the_same_or_a_strange_one_changes_nothing(label):
@@ -156,6 +163,22 @@ GO = _step("Go To", value="https://example.com/again")
 ])
 def test_the_label_goes_to_its_own_step_beside_a_second_look(plan, at, values):
     assert [s["value"] for s in identified(*plan, at=at)] == values
+
+
+INSIDE = "the selected option inside the type dropdown"
+OTHER = _step("Go To", value="https://example.com/other")
+BACK = _step("Go To", value=OPEN["value"] + "/")
+
+
+@pytest.mark.parametrize("between, description, expected", [
+    ((OTHER,), "volume dropdown", "75%"),         # another page, another dropdown: the same id says nothing
+    ((OTHER,), KIND, LABEL),                      # the same dropdown opened again
+    ((BACK,), INSIDE, LABEL), ((), INSIDE, LABEL), ((OTHER, BACK), INSIDE, LABEL),  # the same page
+    ((BACK, OTHER), INSIDE, "75%"),
+])
+def test_the_same_locator_on_another_page_may_be_another_dropdown(between, description, expected):
+    steps = identified(pick(), *between, read("75%", description), should("75%"))
+    assert [step["value"] for step in steps[-2:]] == [expected, expected]
 
 
 def test_another_element_that_shows_the_plans_words_stays():

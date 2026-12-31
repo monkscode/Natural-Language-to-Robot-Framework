@@ -490,6 +490,23 @@ def test_the_limit_the_request_names_stays(order):
     assert _added(*body, awaited=waits) == [_WAIT.replace("30s", "120s") + "Get Text    ${bar}    contains    Done"]
 
 
+def test_two_reads_of_the_same_words_wait_each():
+    """"Save, check that it shows Saved, clear, save, check it again": the second text comes as late as the first."""
+    second = ["    Click    id=clear", "    ${b}=    Get Text    ${bar}", "    Should Contain    ${b}    Saved"]
+    body = [_READ, "    Should Contain    ${a}    Saved", *second]
+    wait = _WAIT + "Get Text    ${bar}    contains    Saved"
+    read, asked = _refused("Saved"), awaited_values([_step("Wait up to 2 minutes until it shows Saved", "Saved", "Get Text")])
+    assert _added(*body, awaited=read) == [wait]
+    assert _added(*body, awaited=read * 2) == [wait, wait] == _added(*body, awaited=read * 3)
+    long = wait.replace("30s", "120s")
+    assert _added(*body, awaited=asked + read) == [long, wait] and _added(*body, awaited=read + asked) == [wait, long]
+    # one read only: the limit the request names, whatever the order
+    for waits in (asked + read * 2, read * 2 + asked, read + asked + read):
+        assert _added(*body[:2], awaited=waits) == [long]
+    code = add_value_waits(_test(*body), read * 2)
+    assert add_value_waits(code, read * 2) == code
+
+
 def test_a_read_in_a_loop_does_not_wait_for_a_check_below_it():
     """Each try of the calendar loop waited 30 seconds for the last month: 93 seconds for 2 clicks (tried, 30 Dec 2026)."""
     loop = ["    FOR    ${i}    IN RANGE    10", f"    {_READ}", "        ${ok}=    Run Keyword And Return Status    Should Contain    ${a}    March 2027",

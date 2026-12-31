@@ -3276,6 +3276,36 @@ def test_no_secret_in_the_read_locator_keeps_read_stability():
     assert out["read_stability"] == "positional"
 
 
+@pytest.mark.parametrize("typed", [("elem_1",), ("elem_2",)])  # typed elsewhere, or this element's own value
+@pytest.mark.parametrize("key", ["option_label", "page_text", "a_key_of_a_later_browser_service"])
+def test_a_text_of_the_page_with_a_stored_value_is_dropped(key, typed, caplog):
+    entry = _found(tab=1, page_count=3, **{key: "Signed in as alice!"})
+    with caplog.at_level(logging.INFO, logger="src.backend.crew_ai.element_identification"):
+        assert _swap("alice", entry, typed=typed) == _found(tab=1, page_count=3)
+    assert f"{key} (signal: page-text-secret)" in caplog.text and "alice" not in caplog.text
+    # a part of a word, another letter case (the stated limits of every swap), and no value at all
+    for text in ("Signed in as alice2", "Signed in as Alice", "Saved"):
+        assert _swap("alice", _found(**{key: text}), typed=typed)[key] == text
+
+
+def test_a_label_with_a_stored_value_never_reaches_the_plan(signed_in):
+    plan = [OPEN, _step("Fill Text", "user field", "{{PW}}"), _step("Select Options By", "account dropdown", "Main")]
+    answer = {"status": "success", "locator_mapping": {"elem_1": _found("id=user"), "elem_2": _found("id=acc", option_label=f"Main {_MARKER}")}}
+    with patch(f"{_SECRETS}.org_of", return_value="org-1"), patch(f"{_SECRETS}.get_values", return_value={"PW": _MARKER}):
+        out = identify_elements(plan, "log in and pick Main", run_tool=lambda *a, **k: answer)
+    assert _MARKER not in str(out) and out["steps"][2]["value"] == "Main"
+
+
+@pytest.mark.parametrize("typed", [("elem_1",), ("elem_2",)])
+def test_the_browser_ais_own_step_swaps_a_stored_value_the_fields_own_too(typed):
+    own = {"action": "click", "instead_of": "press Enter", "best_locator": 'text="Go on as alice"', "stability": "stable",
+           "element_info": {"tagName": "button", "className": "btn alice"}}
+    out = _swap("alice", _found(own_step=own), typed=typed)
+    assert out["own_step"] == {**own, "best_locator": f'text="Go on as {_REF}"', "element_info": {"tagName": "button", "className": f"btn {_REF}"}}
+    for other in (None, "click", {"action": "none", "instead_of": "press Enter"}):
+        assert _swap("alice", _found(own_step=other), typed=typed)["own_step"] == other
+
+
 def test_no_secret_in_the_new_keys_keeps_them_unchanged():
     entry = _found(option_locator='role=option[name="Germany"]', option_typed=True, read_locator="")
     out = _swap("alice", entry)
@@ -3343,11 +3373,11 @@ def test_a_not_found_entry_keeps_its_text():
 
 
 def test_bs_vocabulary_and_other_keys_never_swap():
-    entry = _found("#nav", status=None, stability="stable", reason="input")
+    entry = _found("#nav", status=None, stability="stable", read_stability="input", changed_by_action="input")
     for value in ("input", "stable", "found", "element_type", "id"):
         out = _swap(value, entry)
         assert out["element_type"] == "input" and out["found"] is True
-        assert out["stability"] == "stable" and out["reason"] == "input"
+        assert out["stability"] == "stable" and out["read_stability"] == "input" and out["changed_by_action"] == "input"
         assert out["element_info"]["tagName"] == "input"
         assert set(out) == set(entry)
 
