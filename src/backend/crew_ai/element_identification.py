@@ -767,6 +767,9 @@ def _says_it_shows(said: str, text: str, beside: Collection[str] = ()) -> bool:
     With `beside` the sentence may name these texts too: "shows <text> with the file name <another>".
     shortcut: English only, a plan in another language sends no text; upgrade when such plans come.
     """
+    said = " ".join(said.split())
+    if len(said) > 1000 + sum(map(len, (text, *beside))):
+        return False  # the time grows with the cube of the words around the text: 5 s for 10,000 characters
     named, are = rf"{_BEFORE_TEXT}{_QUOTE}{re.escape(text)}{_QUOTE}{_AFTER_TEXT}", "is"
     if beside:
         texts = "|".join(map(re.escape, sorted(beside, key=len, reverse=True)))
@@ -777,7 +780,7 @@ def _says_it_shows(said: str, text: str, beside: Collection[str] = ()) -> bool:
         rf"{_ANY_WORDS}(?:{_VERIFY_Q.pattern}|\buntil\b)(?: that| if| whether)?"
         rf"(?:{_ANY_WORDS}\b{_SHOWS}:? {named}(?: (?:in|on|inside) {_TO_THE_END})?"
         rf"|(?:{_ANY_WORDS} with)? {named} {are} (?:{_IS_SHOWN}(?: (?:in|on|inside|as|by) {_TO_THE_END})?|(?:in|on|inside) {_TO_THE_END}))[.!]?",
-        " ".join(said.split()), re.IGNORECASE) is not None
+        said, re.IGNORECASE) is not None
 
 
 def _checked_text(step: dict[str, Any]) -> str | None:
@@ -2290,22 +2293,28 @@ def jumps(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
 # "If the hours are not shown, use 24.6", "otherwise 24.6", "default to 24.6": the sentence, and the number behind its word. A
 # "when" alone names no such page ("When checking the hours, use 24.6 as the minimum"): what lacks stands behind it, on the same
 # side of the number. Nor does a "default": "the default quantity is 5" says what the page shows. An "if" does ("If the price says
-# Free, use 5"), unless the sentence says what else the number is for: nobody can list all the words for a page without a number.
+# Free, use 5"), unless the sentence gives the number to another thing ("use 5 as the limit"): not to "it", "its price", "the value" or a word
+# the request uses elsewhere too. Nobody can list all the words for a page without a number.
 # shortcut: English only, as _VERIFY_Q is; in another language such a test stops on a page without the number. Upgrade when such requests come.
 _WITHOUT_IT_RE = re.compile(r"\b(?:otherwise|else|default to|(?:by|as(?: the| a)?) default|fall(?:ing|s)? ?back|assume)\b", re.IGNORECASE)
 _IF_RE = re.compile(r"\b(?:if|when|whenever|where)\b|\b(unless)\b", re.IGNORECASE)
 _LACKS_RE = re.compile(
     r"\b(?:no|not(?!\s+$)|none|nothing|never|cannot|without|missing|unavailable|absent|empty|blank|hidden|unknown|undefined|n/a|null|lack\w*|fail\w*)\b"
     r"|n['’]t\b", re.IGNORECASE)
-_FOR_SOMETHING_ELSE_RE = re.compile(r"\d\W+(?:as(?! its)|for|of)\b", re.IGNORECASE)
+_GIVEN_TO_RE = re.compile(r"\W+(?:as|for|of)\s+(?:(its?|th(?:at|is|em|eir|ese|ose)|(?:(?:the|an?)\s+)?(?:value|number|result|answer|missing))\b|(?:(?:the|an?)\s+)?(\w+))", re.IGNORECASE)
 _THERE_RE = re.compile(r"\b(?:shown?|shows|display\w*|there|available|visible|listed|present|given|found|has|have|read\w*)\b", re.IGNORECASE)
 _TAKE_NUMBER_RE = re.compile(
     r"\b(?:use|take|otherwise|else|default|defaults|back|assume)\b(?:\W+[a-z]+){0,4}\W{1,3}?(-?\d++(?:\.\d++)?+)(?![\w,]*\d)", re.IGNORECASE)
 
 
-def _of_a_page_without_it(sentence: str) -> bool:
-    """Does the sentence say what holds when the page does not show it?"""
-    if _WITHOUT_IT_RE.search(sentence) or re.search(r"\bif\b", sentence, re.IGNORECASE) and not _FOR_SOMETHING_ELSE_RE.search(sentence):
+def _of_a_page_without_it(sentence: str, request: str) -> bool:
+    """Does the sentence of the request say what holds when the page does not show it?"""
+    def for_another(number: re.Match[str]) -> bool:
+        to = _GIVEN_TO_RE.match(sentence, number.end())
+        return bool(to and to[2]) and len(re.findall(rf"\b{to[2]}\b", request, re.IGNORECASE)) < 2
+
+    if _WITHOUT_IT_RE.search(sentence) or (re.search(r"\bif\b", sentence, re.IGNORECASE)
+                                           and not all(map(for_another, _TAKE_NUMBER_RE.finditer(sentence)))):
         return True
     return any((asks := _IF_RE.search(side)) and (_THERE_RE if asks[1] else _LACKS_RE).search(side, asks.end())
                for side in _TAKE_NUMBER_RE.split(sentence))
@@ -2313,7 +2322,7 @@ def _of_a_page_without_it(sentence: str) -> bool:
 
 def _numbers_without_the_page(user_query: str) -> tuple[float, ...]:
     """The numbers the request itself gives for a page that shows none."""
-    return tuple(float(number) for sentence in re.split(r"[.;!?]\s|\n", user_query or "") if _of_a_page_without_it(sentence)
+    return tuple(float(number) for sentence in re.split(r"[.;!?]\s|\n", user_query or "") if _of_a_page_without_it(sentence, user_query)
                  for number in _TAKE_NUMBER_RE.findall(sentence))
 
 

@@ -3,6 +3,8 @@ above its author, 1101 with a small 2 behind it. browser-service says what it sa
 for the parts in one element and in order, and only where nothing the user asked for gets lost."""
 
 import re
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +33,7 @@ def finds(pattern, text):
     ("Anna Berg, New York, flat 7b", "Anna Berg\nNew York | flat 7b", ["Anna Berg", "New York", "flat 7b"]),
     ("Order 5 shipped", "Order 5 is late. Order 5: shipped", ["Order 5", "shipped"]),  # the second place
     ("Заказ 5 отправлен вчера", "Заказ 5\nотправлен вчера", ["Заказ 5", "отправлен вчера"]),
+    ("Alpha one by by Bravo two", "Alpha one\nby by Bravo two", ["Alpha one", "Bravo two"]),
 ])
 def test_the_parts_the_page_sets_apart(value, text, parts):
     pattern, *found = shown_as(value, text)
@@ -96,11 +99,28 @@ def test_the_parts_the_page_sets_apart(value, text, parts):
     ("Item [1] of Anna", "Item [1]\nAnna"),
     ("Order 5 new items", "Order 5\nNew items per page"),
     ("Status Active", "Status: Active" + " x" * 1200),
+    # a small word that stands there twice may not be missing (test_a_long_text_is_compared_in_no_time)
+    ("Alpha one by by Bravo two", "Alpha one\nBravo two"),
+    ("Songs from the The Band", "Songs from\nThe Band"),
     ("", "a\nb"),
     (", ,", "a\nb"),
 ])
 def test_no_cut_where_the_check_would_say_less(value, text):
     assert shown_as(value, text) is None
+
+
+@pytest.mark.parametrize("call", [
+    # the page has another name behind sixty words that are the same
+    "shown_as('word ' * 60 + 'Bob', 'word ' * 60 + 'Ann')",
+    "shown_as('one by ' * 60 + 'Bob', 'one by ' * 60 + 'Ann')",
+    # the pattern of the test on a page full of words that may be missing
+    "re.search(shown_as('Alpha one ' + 'by ' * 40 + 'Bravo two', 'Alpha one\\n' + 'by ' * 40 + 'Bravo two')[0]"
+    ".replace(chr(92) * 2, chr(92)), 'Alpha one ' + 'by ' * 39 + 'x')",
+])
+def test_a_long_text_is_compared_in_no_time(call):
+    """In a process of its own, for a match cannot be interrupted: it takes milliseconds, and before took years."""
+    code = f"import re\nfrom src.backend.crew_ai.robot_code_normalizer import shown_as\nassert ({call}) is None"
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
 
 
 def test_the_label_is_the_same_one_later():

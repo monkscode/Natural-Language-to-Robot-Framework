@@ -317,6 +317,12 @@ def test_a_noun_may_stand_behind_the_text(said, shows):
     assert _says_it_shows(said, "Catalan numbers") is shows
 
 
+def test_only_the_words_around_a_text_have_a_limit():
+    text = "All the terms you agree to. " * 100
+    assert _says_it_shows(f"Verify the page shows {text}", text.strip())
+    assert not _says_it_shows("Verify the page shows " + "the " * 300 + "Saved", "Saved")
+
+
 def test_number_and_name_get_an_element_each():
     hit = "first hit result in the search results"
     steps = [_step("Get Text", hit, "A000108", step_description="Check that the first hit contains A000108, the Catalan numbers"),

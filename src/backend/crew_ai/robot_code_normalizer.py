@@ -1850,11 +1850,15 @@ def shown_as(value: str, text: str, tail: str = "") -> tuple[str, ...] | None:
         return None  # it begins or ends with a mark
     first = _NOT_BEHIND_A_WORD + first
     joins = []  # between two words: as the value writes it, and as a cut
-    for (_, end), (start, _) in pairwise(kept):
+    for (_, end), (start, stop) in pairwise(kept):
         small = [value[a:b] for a, b in words if end <= a < b <= start]
-        joins.append((_spelled(value[end:start]), _PART_GAP + "".join(f"(?:{word}{_PART_GAP})?" for word in small)))
+        # "by by": were each free to be missing, a page full of them would fit in endless ways, in the test too.
+        doubled = len({*small, value[start:stop].split("-")[0].casefold()}) <= len(small)
+        joins.append((_spelled(value[end:start]), _PART_GAP + "".join(
+            f"{word}{_PART_GAP}" if doubled else f"(?:{word}{_PART_GAP})?" for word in small)))
+    # Atomic, each gap with its word: a space is both, and trying the two at every word doubled the time with each.
     either = first + _spelled(value[:kept[0][1]]) + "".join(
-        f"(?:{whole}|(?P<g{i}>{cut})){_spelled(value[a:b])}" for i, ((whole, cut), (a, b)) in enumerate(zip(joins, kept[1:]))) + last
+        f"(?>(?:{whole}|(?P<g{i}>{cut})){_spelled(value[a:b])})" for i, ((whole, cut), (a, b)) in enumerate(zip(joins, kept[1:]))) + last
     for match in re.finditer(_whole_word_pattern(value, either).replace("\\\\", "\\"), text):
         cuts = [i for i in range(len(joins)) if match[f"g{i}"] is not None]
         parts = [value[a:b] for a, b in zip([0, *(kept[i + 1][0] for i in cuts)], [*(kept[i][1] for i in cuts), len(value)])]

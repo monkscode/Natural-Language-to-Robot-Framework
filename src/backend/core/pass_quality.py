@@ -133,10 +133,19 @@ _TAKES_A_STEP = re.compile(
 _SAYS_WHAT_IS = re.compile(r"\b(?:is|are|was|were|has|shows|says|appears?|fails?|opens|contains|must|should)\b", re.IGNORECASE)
 # "The total must be 56", "The page should open": what must BE, never what the user has to do ("you must log in").
 _MUST_Q = re.compile(
-    r"\b(?:must|should|ha(?:s|ve) to)\s+(?:(?:not|still|now|only|also|already|no longer)\s+)*"
-    r"(?:be(?!\s+(?:filled|entered|typed|clicked|pressed|logged)\b)|have|show|say|come|stay|remain|open|contain|read|appear|equal|match"
+    r"\b(?:must|(should)|ha(?:s|ve) to)\s+(?:(?:not|still|now|only|also|already|no longer)\s+)*"
+    r"(be(?!\s+(?:filled|entered|typed|clicked|pressed|logged)\b)|have|show|say|come|stay|remain|open|contain|read|appear|equal|match"
     r"|see|display|disappear|become|close|redirect|list|change|fail)\b",
     re.IGNORECASE)
+# "You have to close the banner", "the user must be on page 2": with a person as its subject (not in "the page of the user") it
+# counts only when it says what he sees, what the page does with him, or how he "should" end up ("should be on the dashboard").
+_A_PERSON = re.compile(
+    r"(\b(?:of|to|by|for)\s+(?:(?:the|an?)\s+(?:\w+\s+)?(?=user|customer|tester))?)?\b(?:you|i|we|he|she|user|customer|tester)"
+    r"(?:['’]ll|\s+(?:will|may|first|then|also|now|still|only))*\s+$", re.IGNORECASE)
+_HE_SEES = re.compile(
+    r"(?:see|appear|disappear|be\s+(?:able\s+to|shown|displayed|visible|listed|redirected|taken|sent|brought|asked|told|warned|informed"
+    r"|notified))\b", re.IGNORECASE)
+_ENDS_UP = ("be", "have", "stay", "remain")
 _FIRST_LINE = re.compile(r"\s*([^\r\n]{0,500})")  # a bound: one line may hold thousands of "then"
 
 # Reader keywords, matched as a prefix of the normalised keyword name ("get text"
@@ -899,7 +908,10 @@ def _clauses_after(matches: list[re.Match[str]], text: str) -> list[str]:
 def expectations(request: str) -> list[str]:
     """What a written test case expects, one line each: the words behind an "Expected:", those from a "must be" on, and
     those of each "Then" and the "And" after it. A "Then" only where a line begins with Given or When: elsewhere "then" is the next step ("then click Save")."""
-    said = [m.end() for m in _EXPECTED_Q.finditer(request)] + [m.start() for m in _MUST_Q.finditer(request)]
+    said = [m.end() for m in _EXPECTED_Q.finditer(request)] + [
+        m.start() for m in _MUST_Q.finditer(request)
+        if (m[1] and m[2].lower() in _ENDS_UP) or _HE_SEES.match(request, m.start(2))
+        or not (who := _A_PERSON.search(request, max(0, m.start() - 40), m.start())) or who[1]]
     thens = []
     if _GIVEN_WHEN.search(request):
         expects = False

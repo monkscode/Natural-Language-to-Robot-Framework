@@ -308,6 +308,12 @@ def test_only_this_exact_form(expression, check):
     # an "if" in words no list holds, and what lacks behind a "when"
     ("If the price is N/A, use 24.6", True), ("If the page says Coming soon, use 24.6", True), ("If the price says TBD, use 24.6 instead", True),
     ("If the item is sold out, use 24.6 as its price", True), ("When the price is n/a, use 24.6", True),
+    # the number stands in for the missing value, unless it is given to another thing
+    ("If the item is sold out, use 24.6 for its price", True), ("If the price says TBD, use 24.6 for it", True),
+    ("Get the price of the book. If it is sold out, use 24.6 for the price.", True),
+    ("If the price says TBD, use 24.6 as the price", True), ("Use 24.6 as the price if the price says TBD", True), ("If room 3 of the hotel is full, use 24.6", True),
+    ("If the item is sold out, use 24.6 as the value", True), ("If the item is sold out, use 24.6 for the missing price", True),
+    ("If the hours are above 30, use 24.6 for the limit", False), ("If the hours are above 30, use 24.6 as limit", False),
     ("If the hours are above 30, use 24.6 as the limit", False), ("If a popup opens, close it and use 24.6 for the quantity", False),
     # a limit, and what a box holds: nothing is said of a page without the number
     ("When checking the hours of Mars, use 24.6 as the minimum", False), ("Unless they are above 30, use 24.6 as the minimum", False),
