@@ -95,6 +95,14 @@ def test_a_hover_and_a_read_never_share_an_address(steps):
     assert _locators(steps, {"elem_1": _mapping_entry("id=a"), "elem_2": LOST}) == ["id=a", None]
 
 
+def test_a_read_that_names_no_text_gets_no_address_of_the_first():
+    """A click may open another page in the same tab: a text that stands at that address there would pass "it changed"."""
+    text = _step("Get Text", SLIDER)
+    assert _locators([CLICK, text], {"elem_1": _mapping_entry("id=a"), "elem_2": LOST}) == ["id=a", None]
+    named = _step("Get Text", SLIDER, "Clicked", step_description="Check that it shows Clicked")
+    assert _locators([CLICK, named], {"elem_1": _mapping_entry("id=a"), "elem_2": LOST}) == ["id=a", "id=a"]
+
+
 def test_a_tool_that_answers_nothing_stays_without_addresses():
     assert _locators([CLICK, READ], {}) == [None, None]
 
@@ -217,6 +225,19 @@ def test_every_wait_until_it_is_gone(gone):
     assert _looked_at(*ADD, CLEAR, gone)[1] == gone["element_description"]
 
 
+@pytest.mark.parametrize("name", [
+    "message 'Call mum' in the chat", "message 'Call mum' that was sent", "completed todo item 'Call mum'", "in progress card Call mum", "Call mum",
+    "card Call mum in the Processing column", "Call mum with status Saving", "'Call mum' entry of the saving account",
+])
+def test_an_entry_is_there_before_the_click_whatever_it_is_called(name):
+    assert _looked_at(*ADD, CLEAR, {**GONE, "element_description": name})[1] == name
+
+
+def test_a_text_that_only_sounds_busy_is_an_entry():
+    add = [_step("Fill Text", NEW, "Loading dock"), ADD[1]]
+    assert _looked_at(*add, CLEAR, {**GONE, "element_description": "todo item 'Loading dock'"})[1] == "todo item 'Loading dock'"
+
+
 def test_a_second_round_keeps_its_click():
     """The entry has its element by now: moving that look would cut the words "click elem_3 again"."""
     elements = build_elements([OPEN, *ADD, CLEAR, GONE, CLEAR, GONE])[0]
@@ -243,6 +264,16 @@ def test_a_text_the_plan_checked_before_counts_too():
     [ADD[0], _step("Click", "add button"), {**GONE, "element_description": "notice 'Call mum was added'"}],    # the click makes it
     [ADD[0], _step("Fill Text", "mail field", "x"), CLEAR, {**GONE, "element_description": "'Saving Call mum'"}],
     [_step("Fill Text", NEW, "Call"), CLEAR, {**GONE, "element_description": "Calling sign"}],                 # no whole word
+    # typed and sent, and yet the click brings it
+    [*ADD, _step("Click", "refresh button"), {**GONE, "element_description": "Loading Call mum overlay"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "spinner of 'Call mum'"}],
+    [_step("Fill Text", NEW, "Load"), ADD[1], CLEAR, {**GONE, "element_description": "Loading Load"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "notice 'Call mum was deleted'"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "toast that says 'Call mum' deleted"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "message 'Entry Call mum successfully deleted'"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "notice 'Call mum is deleted'"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "Deleting entry Call mum"}],
+    [*ADD, CLEAR, {**GONE, "element_description": "Call mum saving overlay"}],
     [_step("Fill Text", NEW, "2"), CLEAR, {**GONE, "element_description": "row 2"}],                           # a number is no name
     [_step("Fill Text", NEW, "{{NAME}}"), CLEAR, {**GONE, "element_description": "row of {{NAME}}"}],
     [*ADD, CLEAR, {**GONE, "value": "visible"}],

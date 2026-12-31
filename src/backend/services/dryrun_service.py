@@ -111,6 +111,7 @@ from src.backend.crew_ai.element_identification import (
     gone_entries,
     jumps,
     messages_to_see,
+    numbers_of_the_request,
     text_fields,
     texts_as_shown,
     typed_texts,
@@ -271,7 +272,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
             rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → use_drag_target → click_to_download → check_download_name → read_download_answer → make_upload_file → read_box_states → rewrite_select_text_reads → read_chosen_options →
-            rewrite_typed_value_reads → check_lost_numbers → rewrite_text_checks_whole_word → read_loop_texts → rewrite_check_expressions → drop_made_up_numbers → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → guard_collected_lists → drop_one_element_reads → rewrite_should_be_true_messages → fit_plan_expressions → follow_gone_entries → follow_jumps → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_dialog_message → refuse_unfound_checks → check_unread_texts → look_for_messages → add_value_waits → check_texts_as_shown → bring_drag_into_view → leave_number_boxes → wait_for_sent_requests → try_ticks_again → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_typed_value_reads → check_lost_numbers → rewrite_text_checks_whole_word → read_loop_texts → rewrite_check_expressions → drop_made_up_numbers → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → guard_collected_lists → drop_one_element_reads → rewrite_should_be_true_messages → fit_plan_expressions → follow_gone_entries → follow_jumps → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_dialog_message → refuse_unfound_checks → check_unread_texts → leave_number_boxes → look_for_messages → add_value_waits → check_texts_as_shown → bring_drag_into_view → wait_for_sent_requests → try_ticks_again → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -312,9 +313,10 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
     # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
     # Then a test keeps one answer for each dialog, a check that an element which was never found is gone stops the test, and a text the plan checks without naming its words must not be empty;
-    # a message must hold the words the page showed, and one the plan names must be seen, not only stand in the page.
+    # a message must hold the words the page showed, and one the plan names must be seen, not only stand in the page. A number box
+    # is left before that look: some pages show their message only then.
     # Then a count, a list, an awaited text or one behind an action that a check compares gets a never-failing wait above its read; last, so it
-    # copies the comparison as the rules above left it. Then a planned text is asked for as the page shows it. Then a drag gets both its ends into the window, and a number box is left before another element is read. Then a click waits for what the click before it sent.
+    # copies the comparison as the rules above left it. Then a planned text is asked for as the page shows it. Then a drag gets both its ends into the window. Then a click waits for what the click before it sent.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
     # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
@@ -346,7 +348,7 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
                           ("read_loop_texts", read_loop_texts),
                           ("rewrite_check_expressions", rewrite_check_expressions),
-                          ("drop_made_up_numbers", drop_made_up_numbers),
+                          ("drop_made_up_numbers", lambda code: drop_made_up_numbers(code, numbers_of_the_request(plan_steps))),
                           ("read_short_numbers", read_short_numbers),
                           ("drop_empty_names", drop_empty_names),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
@@ -363,11 +365,11 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
                           ("refuse_unfound_checks", lambda code: refuse_unfound_checks(code, waits_until_gone(plan_steps))),
                           ("check_unread_texts", lambda code: check_unread_texts(
                               code, checked_without_words(plan_steps), words_to_demand(plan_steps))),
+                          ("leave_number_boxes", leave_number_boxes),
                           ("look_for_messages", lambda code: look_for_messages(code, messages_to_see(plan_steps))),
                           ("add_value_waits", lambda code: add_value_waits(code, awaited_values(plan_steps))),
                           ("check_texts_as_shown", lambda code: check_texts_as_shown(code, texts_as_shown(plan_steps))),
                           ("bring_drag_into_view", bring_drag_into_view),
-                          ("leave_number_boxes", leave_number_boxes),
                           ("wait_for_sent_requests", wait_for_sent_requests),
                           ("try_ticks_again", try_ticks_again),
                           ("rewrite_secret_fills", rewrite_secret_fills)):

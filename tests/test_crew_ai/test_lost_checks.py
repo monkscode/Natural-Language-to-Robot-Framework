@@ -68,34 +68,76 @@ def _logo(*lines, query=LOGO, step=GET_LOGO, variables=()):
 ])
 def test_the_name_the_request_asks_for_is_compared(line, answer, file):
     assert _logo(line) == ["${nlrf_download}=    Promise To Wait For Download", "Click    ${logo}", answer,
-                           f"Should Contain    ${{{file}.suggestedFilename}}    {NAME}"]
+                           f"Should Be Equal    ${{{file}.suggestedFilename}}    {NAME}"]
 
 
 @pytest.mark.parametrize("query", [
     "1. Download the logo\n2. Expected: the file is called webdrivermanager.png", "Download the logo. The file must be called webdrivermanager.png.",
     "Given the page, when I download the logo\nThen the file is called WebDriverManager.png"])
 def test_a_written_test_case_asks_for_the_name_too(query):
-    assert _logo("Download    ${logo}", query=query)[-1] == f"Should Contain    ${{nlrf_file.suggestedFilename}}    {NAME}"
+    assert _logo("Download    ${logo}", query=query)[-1] == f"Should Be Equal    ${{nlrf_file.suggestedFilename}}    {NAME}"
 
 
 def test_also_where_the_writer_waits_for_the_download_itself():
     lines = _logo("${p}=    Promise To    Wait For Download", "Click    ${logo}", "${file} =    Wait For    ${p}")
-    assert lines[2:] == ["${file} =    Wait For    ${p}", f"Should Contain    ${{file.suggestedFilename}}    {NAME}"]
+    assert lines[2:] == ["${file} =    Wait For    ${p}", f"Should Be Equal    ${{file.suggestedFilename}}    {NAME}"]
+
+
+@pytest.mark.parametrize("query, part", [
+    ("Download the logo and check that the file name contains webdrivermanager.png", True),
+    ("Download the logo. Expected: the name of the file ends with webdrivermanager.png", True),
+    ("Download the logo and check that the file has webdrivermanager.png in its name", True),
+    ("Download the logo and check that the name of the downloaded file should contain webdrivermanager.png", True),
+    ("Download the logo and check that webdrivermanager.png is part of the file name", True),
+    ("Download the logo and check that the file name is webdrivermanager.png and it contains a picture", False),
+    ("Download the logo and check that the file name is webdrivermanager.png", False),
+    ("Download the logo and check that a file named webdrivermanager.png arrives", False),
+])
+def test_a_part_of_the_name_is_asked_for_as_a_part(query, part):
+    """"report.csv.exe" is not called report.csv."""
+    assert _logo("Download    ${logo}", query=query)[-1] == f"Should {'Contain' if part else 'Be Equal'}    ${{nlrf_file.suggestedFilename}}    {NAME}"
 
 
 @pytest.mark.parametrize("line, row", [
-    ("Should Contain    ${file.suggestedFilename}    webdrivermanager.png", ""),
+    ("Should Be Equal    ${file.suggestedFilename}    webdrivermanager.png", ""),
     ("Should Be Equal    ${file.suggestedFilename}    ${name}", "${name}    WebDriverManager.png"),
-    ("Should Be True    '${name}' in '${file.suggestedFilename}'", "${name}    webdrivermanager.png"),
+    ("Run Keyword And Continue On Failure    Should Be Equal As Strings    ${name}    ${file.suggestedFilename}", "${name}    webdrivermanager.png"),
 ])
 def test_a_name_that_is_compared_already_gets_no_second_check(line, row):
     before = ["${p}=    Promise To Wait For Download", "Click    ${logo}", "${file}=    Wait For    ${p}", line]
     assert not any("ignore_case" in each for each in _logo(*before, variables=[row] if row else []))
 
 
+@pytest.mark.parametrize("line", [
+    "${wanted}=    Set Variable    webdrivermanager.png",
+    "Should Not Be Empty    ${file.saveAs}    webdrivermanager.png did not arrive",
+    "Should Be Equal    ${file.state}    finished    msg=no webdrivermanager.png",
+    "Should Be Equal    ${title}    webdrivermanager.png",                                          # another text of the page
+    "Should Contain    ${file.suggestedFilename}    webdrivermanager.png",                          # webdrivermanager.png.exe too
+    "Run Keyword And Ignore Error    Should Be Equal    ${file.suggestedFilename}    webdrivermanager.png",
+])
+def test_a_line_that_does_not_compare_the_name_leaves_the_check(line):
+    lines = _logo("${p}=    Promise To Wait For Download", "Click    ${logo}", "${file}=    Wait For    ${p}", line, variables=["${title}    x"])
+    assert lines[3:] == [f"Should Be Equal    ${{file.suggestedFilename}}    {NAME}", line]
+
+
+def test_a_check_that_wants_another_name_gets_none_that_wants_this_one():
+    before = ["${p}=    Promise To Wait For Download", "Click    ${logo}", "${file}=    Wait For    ${p}",
+              "Should Not Contain    ${file.suggestedFilename}    webdrivermanager.png"]
+    assert _logo(*before, query="Download the logo and check that the file is not called webdrivermanager.png") == before
+
+
+def test_a_name_set_in_the_test_and_compared_is_enough():
+    before = ["${p}=    Promise To Wait For Download", "Click    ${logo}", "${file}=    Wait For    ${p}", "${wanted}=    Set Variable    webdrivermanager.png",
+              "Should Be Equal    ${file.suggestedFilename}    ${wanted}"]
+    assert _logo(*before) == before
+    part = "Should Contain    ${file.suggestedFilename}    webdrivermanager.png"
+    assert _logo(*before[:3], part, query="Download the logo and check that the file name contains webdrivermanager.png") == [*before[:3], part]
+
+
 def test_a_name_that_is_only_saved_or_clicked_is_not_compared():
-    assert _logo("Download    ${logo}    saveAs=/tmp/webdrivermanager.png")[-1].startswith("Should Contain    ${nlrf_file.sugg")
-    assert _logo("Download    text=webdrivermanager.png", "Log    webdrivermanager.png")[1].startswith("Should Contain")
+    assert _logo("Download    ${logo}    saveAs=/tmp/webdrivermanager.png")[-1].startswith("Should Be Equal    ${nlrf_file.sugg")
+    assert _logo("Download    text=webdrivermanager.png", "Log    webdrivermanager.png")[1].startswith("Should Be Equal")
 
 
 @pytest.mark.parametrize("query, value", [
@@ -120,7 +162,7 @@ def test_two_downloads_or_two_names_are_left_alone():
 def test_the_name_check_in_a_condition_and_with_crlf():
     code = _test("IF    ${True}", "    Download    ${logo}", "END", variables=["${logo}    id=logo"]).replace("\n", "\r\n")
     done = _chain(code, _plan([GET_LOGO], LOGO, ["id=logo"])["plan_steps"])
-    assert f"\r\n        Should Contain    ${{nlrf_file.suggestedFilename}}    {NAME}\r\n    END" in done
+    assert f"\r\n        Should Be Equal    ${{nlrf_file.suggestedFilename}}    {NAME}\r\n    END" in done
     assert "\n" not in done.replace("\r\n", "")
 
 

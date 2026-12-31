@@ -524,9 +524,25 @@ def test_a_read_in_a_loop_does_not_wait_for_a_check_below_it():
         assert len(_added("    FOR    ${i}    IN RANGE    2", f"    {_READ}", f"    {check}", "    END", awaited=waits)) == 1
 
 
-@pytest.mark.parametrize("option, waits", [("collapse_spaces=True", 0), ("strip_spaces=True", 0), ("ignore_case=True", 0), ("msg=x", 1)])
+@pytest.mark.parametrize("option, waits", [("collapse_spaces=True", 0), ("strip_spaces=True", 0), ("ignore_case=True", 1), ("msg=x", 1)])
 def test_a_check_that_forgives_spaces_gives_no_wait(option, waits):
     """The wait compares as written: a right page would cost the whole 30 seconds."""
     body = [_READ, f"    Should Contain    ${{a}}    March 2027    {option}"]
     assert len(_added(*body, awaited=_refused("March 2027"))) == waits
     assert len(_added(*body, awaited=_refused("March 2027", "Wait until it shows March 2027"))) == 1  # control: the plan asked to
+
+
+@pytest.mark.parametrize("check, text, pattern", [
+    ("Should Contain    ${a}    ${word}    ignore_case=True", "Rice", _whole_word_pattern("Rice")),
+    ("Should Contain    ${a}    a.b (c)    ignore_case=True", "a.b (c)", _whole_word_pattern("a.b (c)")),
+    ("Should Be Equal    ${a}    ${word}    ignore_case=True", "Rice", "(?i)^Rice$"),
+])
+def test_a_check_that_forgives_the_letter_case_waits_so_too(check, text, pattern):
+    """The page may write RICE: the wait must not cost 30 seconds there, nor may the test read before the text came."""
+    assert _added(_READ, f"    {check}", awaited=_refused(text)) == [f"{_WAIT}Get Text    ${{bar}}    matches    {pattern}"]
+    assert _holds_for("matches", pattern, text.upper())
+
+
+def test_a_wait_for_any_letter_case_is_written_once():
+    code = add_value_waits(_test(_READ, "    Should Contain    ${a}    ${word}    ignore_case=True"), _refused("Rice"))
+    assert add_value_waits(code, _refused("Rice")) == code

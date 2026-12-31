@@ -297,6 +297,18 @@ def test_only_this_exact_form(expression, check):
     assert _calculations(TEXTS[0], line, check) == [line]
 
 
+@pytest.mark.parametrize("query, stays", [
+    ("Get the hours of Mars. If the hours are not shown, use 24.6.", True), ("Get the hours of Mars, otherwise 24.6", True),
+    ("Get the hours of Mars and default to 24.6 when they are missing", True), ("If there are no hours, fall back to the value 24.6", True),
+    ("Get the hours of Mars", False), ("Check that Mars has 24.6 hours", False), ("If the page has no hours, use 24.65", False),
+    ("If Mars shows 24.6 hours, open its page", False), ("Use 24.6 as the hours of Venus. If the hours of Mars are missing, stop", False),
+])
+def test_a_number_the_request_gives_for_such_a_page_stays(query, stays):
+    steps = _plan([_step("Get Text", "hours of Mars")], query, ["id=mars"])["plan_steps"]
+    line = _done(*TEXTS[:1], MARS, steps=steps)[1]
+    assert line == (MARS if stays else _stopped(MARS))
+
+
 def test_another_group_and_the_modules_cell():
     line = f"${{n}}=    Evaluate    {_hours('a', 7, search="re.search('[0-9]+', $a)", group='[0]')}    modules=re"
     assert _calculations(TEXTS[0], line) == [line.replace("else 7", f"else {STOPS}")]
@@ -327,6 +339,16 @@ def test_a_typed_number_is_left_before_another_element_is_read(typed, read):
 ])
 def test_no_other_box_is_left(lines):
     assert not any("blur" in line for line in _done(*lines, variables=BOX))
+
+
+def test_the_box_is_left_before_the_test_looks_for_the_message():
+    """Some pages show the message of a number box only when it is left: a look for the message above that never ends."""
+    steps = _plan([_step("Fill Text", "quantity field", "5"),
+                   _step("Get Text", "error message", "Only 3 left", step_description="Check that the error message shows Only 3 left")],
+                  "Type 5 and check the message Only 3 left", ["id=n", "id=error"])["plan_steps"]
+    lines = _done("Fill Text    ${box}    5", "${t}=    Get Text    id=error", "Should Contain    ${t}    Only 3 left", steps=steps, variables=BOX)
+    assert lines[:2] == ["Fill Text    ${box}    5", LEFT]
+    assert "Wait For Elements State    id=error    visible" in lines[2:lines.index("${t}=    Get Text    id=error")]
 
 
 def test_a_stored_secret_is_not_touched_and_learning_never_sees_the_line():

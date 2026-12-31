@@ -91,7 +91,7 @@ LATE = [{**NAME, **SEEN, "locator": "id=name", "wait_for_value": True}]
 
 @pytest.mark.parametrize("lines", [
     ("${name}=    Get Text    id=name", "Should Not Contain    ${name}    Diana Johansson"),
-    ("${name}=    Get Text    id=name", "Should Contain    ${name}    Diana {x}    ignore_case=True"),   # the wait would want this very case
+    ("${name}=    Get Text    id=name", "Should Contain    ${name}    Diana {x}    ignore_case=True"),   # no text for a pattern
     ("${name}=    Get Text    id=name", "Should Match Regexp    ${name}    diana    flags=IGNORECASE"),
     ("${name}=    Get Text    id=name", "Log    ${name}"),
     ("${name}=    Get Text    id=name", "FOR    ${i}    IN RANGE    2", "Should Match Regexp    ${name}    Diana", "END"),

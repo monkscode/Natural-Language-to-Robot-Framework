@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.backend.crew_ai.element_identification import identify_elements, not_found_lines, not_found_notice
+from src.backend.crew_ai.element_identification import _swap_entry, identify_elements, not_found_lines, not_found_notice
 
 FIELD, BUTTON, ITEMS = "id=search_product", "id=submit_search", "css=.productinfo p"
 OPEN = {"keyword": "New Page", "step_description": "Open the page", "value": "https://example.com/products"}
@@ -249,3 +249,10 @@ def test_the_pointer_goes_over_the_block_right_before_the_click():
 ])
 def test_no_hover(step, more):
     assert "Hover" not in [s[0] for s in delete(step, **more)[0]]
+
+
+@pytest.mark.parametrize("address, swapped", [("id=milk", "id=%{NLRF_SECRET_ITEM}"), ("text=milk", "text=%{NLRF_SECRET_ITEM}"),
+                                              ("[title='milk']", "[title='%{NLRF_SECRET_ITEM}']")])
+def test_a_stored_value_in_the_address_of_the_hover_is_swapped_as_in_the_click(address, swapped):
+    out = _swap_entry(entry(address, hover_first=f"{address} >> xpath=ancestor::*[1]"), {"milk": "{{ITEM}}"})
+    assert (out["best_locator"], out["hover_first"]) == (swapped, f"{swapped} >> xpath=ancestor::*[1]")

@@ -990,9 +990,29 @@ class _Following:
         self.behind = True
 
 
+# The words beside an entry's text that say the element shows what the click does: "Loading Bob", "Deleting user Bob", "spinner for
+# Bob". Such a word behind the text says where the entry stands or what it is: "Bob in the Processing column".
+# shortcut: English only, as _VERIFY_Q is; in another language it is looked for before the click. Upgrade when such plans come.
+_BUSY = (r"\b(?:(?:re|up|down)?loading|saving|updating|deleting|removing|adding|clearing|processing|refreshing|submitting|sending"
+         r"|searching|fetching)\b")
+_BUSY_RE = re.compile(
+    rf"{_BUSY}\W+(?:\w+\W+){{0,2}}\0|{_BUSY} (?:overlay|message|text|screen|mask|state|bar|indicator|animation|icon)\b"
+    r"|\b(?:spinner|loader|skeleton|progress (?:bar|indicator|ring|circle))\b", re.IGNORECASE)
+# "notice 'Bob was deleted'", "'Bob' successfully deleted": what happened to the entry stands right behind its text.
+_HAPPENED = r"['\"’”]?\s+(?:(?:is|are|now|\w+ly)\s+){0,2}(?:was|were|has|have|\w+ed)\b"
+
+
+def _comes_with_the_click(said: str, texts: list[str]) -> bool:
+    """Does this description of an element name an entry (`texts`) only to say what the click does or did to it?"""
+    named = rf"(?<!\w)(?:{'|'.join(map(re.escape, sorted(texts, key=len, reverse=True)))})(?!\w)"
+    return bool(_BUSY_RE.search(re.sub(named, "\0", said, flags=re.IGNORECASE)) or (
+        _A_MESSAGE_RE.search(said) and re.search(named + _HAPPENED, said, re.IGNORECASE)))
+
+
 def _taken_away(steps: list[dict[str, Any]], index: int) -> tuple[int, list[str]] | None:
     """(the click, the texts) for a step `index` that waits until its element is gone after a click, when an earlier step
-    checked these texts, or typed and sent them, and the element's description names them. None for any other step."""
+    checked these texts, or typed and sent them, and the element's description names them. None for any other step, and for
+    an element the click itself brings (_comes_with_the_click)."""
     keywords = [_normalize_keyword(step.get("keyword")) for step in steps[:index + 1]]
     step = steps[index]
     if not _is_plain(step) or not (keywords[index] == "wait until element is not visible" or (
@@ -1008,7 +1028,7 @@ def _taken_away(steps: list[dict[str, Any]], index: int) -> tuple[int, list[str]
              else " ".join(str(before.get("value") or "").split()) if at < sent else "" for at, before in enumerate(steps[:click])]
     texts = [text for text in there if text and re.search(r"[^\W\d_]", text) and not _VARIABLE_RE.search(text)
              and re.search(rf"(?<!\w){re.escape(text)}(?!\w)", said, re.IGNORECASE)]
-    return (click, texts) if texts else None
+    return (click, texts) if texts and not _comes_with_the_click(said, texts) else None
 
 
 def _look_order(steps: list[dict[str, Any]]) -> list[int]:
@@ -1016,8 +1036,8 @@ def _look_order(steps: list[dict[str, Any]]) -> list[int]:
     element is gone stands before the click that takes it away. After that click there is nothing left to find.
 
     Only for an element the plan shows to be there before: its description names a text that an earlier step checked, or typed
-    and sent with a key or a click, and no step is about it yet. "Loading bar" and "Saving Bob" come with the click and are
-    looked for after it, as before.
+    and sent with a key or a click, and no step is about it yet. "Loading bar", "Saving Bob" and "notice 'Bob was deleted'"
+    come with the click and are looked for after it, as before. Any other words beside the text: the entry itself.
     """
     order = list(range(len(steps)))
     for index, step in enumerate(steps):
@@ -1332,7 +1352,9 @@ def _keep_first_looks(
 
     Not after a page or a tab came between, not for `Get Classes` (the entry's classes are those before the click), not for
     a check of another text, and not with an address that names a text or only a place: the click may have moved the rows.
-    shortcut: a click that opens another page in the same tab is not seen; upgrade when browser-service says so.
+    Nor for a `Get Text` whose step names no text: a click that opens another page in the same tab is not seen here, and
+    whatever stands at that address there would pass "it changed" or "it is not empty".
+    shortcut: every other read there compares or shows what it finds at that address; upgrade when browser-service names the page.
     """
     turns: dict[str, list[int]] = {}
     for index, element_id in step_element_ids.items():
@@ -1348,7 +1370,8 @@ def _keep_first_looks(
         if first is None or first["id"] in opened_a_tab or len({first.get("shows"), element.get("shows")} - {None}) > 1:
             continue
         entry, reads = kept[first["id"]], turns[element["id"]]
-        if (_NAMES_A_TEXT_RE.search(str(entry["best_locator"])) or entry.get("stability") == "positional" or any(keywords[index] == "get classes" for index in reads)
+        if (_NAMES_A_TEXT_RE.search(str(entry["best_locator"])) or entry.get("stability") == "positional" or any(
+                keywords[index] == "get classes" or keywords[index] == "get text" and not _checked_text(steps[index]) for index in reads)
                 or not _OPENS_ANOTHER_PAGE.isdisjoint(keywords[turns[first["id"]][0]:reads[0]])):
             continue
         kept[element["id"]] = {**(kept.get(element["id"]) or {}), "element_info": {},
@@ -1727,7 +1750,8 @@ def _swap_entry(entry: dict[str, Any], name_of_value: dict[str, str]) -> dict[st
             container[key] = _swap_text(container[key], kind, name_of_value)
 
     swap(out, "best_locator", "locator")
-    swap(out, "hover_first", "locator")
+    if isinstance(out.get("hover_first"), str):  # the element's address, as best_locator, and the way up to its block
+        out["hover_first"] = " >> ".join(_swap_text(part, "locator", name_of_value) for part in out["hover_first"].rsplit(" >> ", 1))
     swap(out, "select_id", "token")
     if isinstance(out.get("element_info"), dict):
         out["element_info"] = dict(out["element_info"])
@@ -2042,10 +2066,17 @@ _OF_ITS_WORDS_RE = re.compile(
     r"|appears?|shown|displayed|equals?)\b", re.IGNORECASE)
 
 
+# "the file name contains report.csv", "it ends with report.csv", "has report.csv in its name": a part of the name.
+_PART_OF_A_NAME_RE = re.compile(
+    r"\b(?:start|begin|end)(?:s|ing)? (?:with|in)\b|name\W+(?:(?!(?:is|and|equals?)\b)\w+\W+){0,6}(?:contain|includ)"
+    r"|\bin (?:its|the) (?:file ?)?name\b|\bpart of (?:its|the)\b", re.IGNORECASE)
+
+
 def _named_checks(steps: list[dict[str, Any]], user_query: str) -> dict[int, dict[str, str]]:
     """{step index: what its value asks to compare, though its keyword compares nothing}: `file_name` for the file of a
-    download, `dialog_message` for words of a dialog's message. Only words the request holds too; the file's name in what
-    it asks to verify: "download report.pdf" says which link to use, not what the file must be called."""
+    download (`file_name_part` when the request asks for a part of it), `dialog_message` for words of a dialog's message.
+    Only words the request holds too; the file's name in what it asks to verify: "download report.pdf" says which link to
+    use, not what the file must be called."""
     asked, named = " ".join((user_query or "").split()).casefold(), {}
     for index, step in enumerate(steps):
         keyword, value = _normalize_keyword(step.get("keyword")), " ".join(str(step.get("value") or "").split())
@@ -2054,8 +2085,9 @@ def _named_checks(steps: list[dict[str, Any]], user_query: str) -> dict[int, dic
         if not value or not whole.search(asked) or not _is_plain(step):
             continue
         if "download" in keyword and _FILE_NAME_RE.fullmatch(value):
-            if any(whole.search(clause.casefold()) for clause in _verify_clauses(user_query)):
-                named[index] = {"file_name": value}
+            if clauses := [clause for clause in _verify_clauses(user_query) if whole.search(clause.casefold())]:
+                part = any(map(_PART_OF_A_NAME_RE.search, clauses))
+                named[index] = {"file_name_part" if part else "file_name": value}
         elif (keyword in _DIALOG_KEYWORDS and not _dialog_answer(step) and not re.search(r"[\\{}^\[\]=]", value)
               and not _NO_MESSAGE_RE.fullmatch(value) and value.lower() not in _STATE_WORDS
               and _VERIFY_Q.search(said) and _OF_ITS_WORDS_RE.search(said) and not _ANSWERS_RE.search(said)):
@@ -2063,9 +2095,10 @@ def _named_checks(steps: list[dict[str, Any]], user_query: str) -> dict[int, dic
     return named
 
 
-def download_names(plan_steps: Sequence[dict[str, Any]]) -> tuple[str, ...]:
-    """The file names the request asks to check (_named_checks), for robot_code_normalizer.check_download_name."""
-    return tuple(step["file_name"] for step in plan_steps if step.get("file_name"))
+def download_names(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, bool], ...]:
+    """`(name, is it the whole one?)` of the files the request asks to check (_named_checks), for
+    robot_code_normalizer.check_download_name."""
+    return tuple((step[key], key == "file_name") for step in plan_steps for key in ("file_name", "file_name_part") if step.get(key))
 
 
 def dialog_messages(plan_steps: Sequence[dict[str, Any]]) -> tuple[str, ...]:
@@ -2076,10 +2109,15 @@ def dialog_messages(plan_steps: Sequence[dict[str, Any]]) -> tuple[str, ...]:
     return tuple(step["dialog_message"] for step in plan_steps if step.get("dialog_message"))
 
 
-# A drag's value that is no name of an element: an address, or a move ("to the right", "by 100 pixels", "100, 0", "right").
-_ADDRESS_RE = re.compile(r"[#.\[(/*]|.*(?:=|>>|//|::| > |:nth-|\[)|\S*[.#:>]\S*$")
+# A drag's value that is no name of an element: an address (these signs, or one word with a mark in it), or a move ("to the
+# right", "by 100 pixels", "100, 0", "right").
+_ADDRESS_RE = re.compile(r"^[#.\[(/*]|=|>>|//|::| > |:nth-|\[")
 _MOVE_RE = re.compile(r"(?:to|by|from|over|until|towards?)\b|[a-z]+$|.*\d\s*(?:px\b|pixels?\b|%)|.*\d\s*[,;x]\s*-?\d|[\W\d_]*$")
 _DROPS_ON = "drops_on"  # marks the step _name_drag_targets adds
+
+
+def _is_address(value: str) -> bool:
+    return bool(_ADDRESS_RE.search(value)) or (" " not in value and not set(".#:>").isdisjoint(value))
 
 
 def _name_drag_targets(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2090,7 +2128,7 @@ def _name_drag_targets(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for step in steps:
         value = " ".join(str(step.get("value") or "").split())
         if (_normalize_keyword(step.get("keyword")).startswith("drag and drop") and _element_name(step) not in ("", value)
-                and not (_ADDRESS_RE.match(value) or _MOVE_RE.match(value) or _VARIABLE_RE.search(value))):
+                and not (_is_address(value) or _MOVE_RE.match(value) or _VARIABLE_RE.search(value))):
             out.append({"step_description": step.get("step_description") or "", "element_description": value, "value": "attached",
                         "keyword": "Wait For Elements State", _DROPS_ON: True})
         out.append(step)
@@ -2221,8 +2259,9 @@ def _jump_addresses(steps: list[dict[str, Any]], user_query: str) -> dict[int, s
         if (keyword != "get url" or not part or re.search(r"[\s\\$%{}]", part) or page.rstrip("/") not in opened or not _is_plain(step)
                 or folders is None or not folders[1].strip("/")):
             continue
-        longer, last = re.search(r"([^/]+/+)([^/]+/?)$", page).groups()
-        if f"{longer}{last}#{part}".casefold() in asked:
+        at = page.rstrip("/").rfind("/")
+        folder, last = page[:at].rstrip("/"), page[at + 1:]
+        if f"{folder.rpartition('/')[2]}{page[len(folder):]}#{part}".casefold() in asked:  # with the folder it stands in
             continue
         found[index] = f"/{last}#{part}"  # with the slash: not all-functions.html
         logger.info("Plan step %d wants the whole address of a jump on the opened page: its last piece is asked for "
@@ -2233,6 +2272,24 @@ def _jump_addresses(steps: list[dict[str, Any]], user_query: str) -> dict[int, s
 def jumps(plan_steps: Sequence[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
     """`(the whole address, its last piece)` for robot_code_normalizer.follow_jumps."""
     return tuple((str(step["value"]).strip(), step["jump_address"]) for step in plan_steps if step.get("jump_address"))
+
+
+# "If the hours are not shown, use 24.6", "otherwise 24.6", "default to 24.6": the sentence, and the number behind its word.
+# shortcut: English only, as _VERIFY_Q is; in another language such a test stops on a page without the number. Upgrade when such requests come.
+_WITHOUT_IT_RE = re.compile(r"\b(?:if|when|where|unless|otherwise|else|default|defaults|fall(?:ing|s)? ?back|assume)\b", re.IGNORECASE)
+_TAKE_NUMBER_RE = re.compile(
+    r"\b(?:use|take|otherwise|else|default|defaults|back|assume)\b(?:\W+[a-z]+){0,4}\W{1,3}?(-?\d++(?:\.\d++)?+)(?![\w,]*\d)", re.IGNORECASE)
+
+
+def _numbers_without_the_page(user_query: str) -> tuple[float, ...]:
+    """The numbers the request itself gives for a page that shows none."""
+    return tuple(float(number) for sentence in re.split(r"[.;!?]\s|\n", user_query or "") if _WITHOUT_IT_RE.search(sentence)
+                 for number in _TAKE_NUMBER_RE.findall(sentence))
+
+
+def numbers_of_the_request(plan_steps: Sequence[dict[str, Any]]) -> tuple[float, ...]:
+    """_numbers_without_the_page, for robot_code_normalizer.drop_made_up_numbers."""
+    return next((step["request_numbers"] for step in plan_steps if step.get("request_numbers")), ())
 
 
 def _forms_on_the_page(
@@ -2948,6 +3005,9 @@ def identify_elements(
 
     for index, address in _jump_addresses(dict_steps, user_query).items():
         beside.setdefault(id(merged[index]), {})["jump_address"] = address
+
+    if merged and (numbers := _numbers_without_the_page(user_query)):  # of the whole request: any step carries them
+        beside.setdefault(id(merged[0]), {})["request_numbers"] = numbers
 
     # A step that only looked for the element to drop on: its address goes to the drag, the step right behind it.
     looked = set()

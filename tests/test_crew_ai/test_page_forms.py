@@ -172,6 +172,14 @@ def test_two_amounts_are_compared_as_numbers(unit, total, holds):
     assert _run(BOTH, total_price=total, unit_price=unit) is holds
 
 
+@pytest.mark.parametrize("total, holds", [
+    ("Total: ($8.00)", False), ("($ 8.00)", False), ("(US$8.00)", False), ("(€8.00)", False),  # a bill's way to write -$8.00
+    ("Total: -$8.00", False), ("Total: $8.00", True), ("Total ($8.00 with tax)", True), ("Total (1 item): $8.00", True),
+])
+def test_an_amount_alone_in_brackets_is_not_the_same_amount(total, holds):
+    assert _run("$unit_price in $total_price", total_price=total, unit_price="Unit price: $8.00") is holds
+
+
 def test_one_direction_too_and_nothing_but_money():
     reads = [f"${{{name}}}=    Get Text    id={name}" for name in ("total_price", "unit_price")]
     assert fit_plan_expressions(_test(*reads, f"Should Be True    {BOTH}")).count("'nan'") == 1

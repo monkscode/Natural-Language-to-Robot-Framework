@@ -83,7 +83,7 @@ import re
 import sys
 import tokenize
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from keyword import iskeyword
@@ -3732,8 +3732,9 @@ _NO_DIGITS_RE = re.compile(r"\[\^(?:0-9|\\{1,2}d)\\{0,2}[.,]*\]\+?")
 # shortcut: English names only, as the planner's own examples are; upgrade when it names variables in another language.
 _MONEY_NAME_RE = re.compile(r"price|total|cost|amount|sum(?!mary)|fee(?!d)|balance", re.IGNORECASE)
 # The one amount of money of each text is the same number in the same currency. `nan` is never equal: a text without one clear
-# amount says no, and so does one that counts more than one piece ("$8.00 x 2" is no total of $8.00).
-_SAME_AMOUNT = (f"len({{(*sorted(set(re.findall('{_CURRENCY}', t))), float((not re.search('[xX*] ?(?!1(?![0-9]))[0-9]|(?<![0-9])(?!1 ?[xX*])[0-9]+ ?[xX*] ?[^0-9 ]', t) and {_ONE_AMOUNT.replace('$NAME', 't')}"
+# amount says no, and so does one that counts more than one piece ("$8.00 x 2" is no total of $8.00) or has the amount alone in
+# brackets: "($8.00)" is how a bill writes -$8.00.
+_SAME_AMOUNT = (f"len({{(*sorted(set(re.findall('{_CURRENCY}', t))), float((not re.search('[(][^0-9A-Za-z]?[A-Z]{{0,2}}(?:{_CURRENCY})[^0-9A-Za-z]?[0-9.,]+[^0-9A-Za-z]?[)]|[xX*] ?(?!1(?![0-9]))[0-9]|(?<![0-9])(?!1 ?[xX*])[0-9]+ ?[xX*] ?[^0-9 ]', t) and {_ONE_AMOUNT.replace('$NAME', 't')}"
                 " or [0, 'nan'])[1].replace(',', ''))) for t in (PAIR)}) == 1")
 # The dates a page writes. No year of two digits: 26/12/25 has three readings.
 _DATE_FORMATS = ("%m/%d/%Y", "%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%m-%d-%Y",
@@ -4181,14 +4182,21 @@ def _awaited_text_waits(
     The check stands in the read's own block: one below the loop would hold up every try. A read nobody asked to wait for
     ("refused") waits for a text that must come, never until one is gone: an error message that the page takes away after 4
     seconds was there. Nor does it wait for a check that forgives spaces: the wait forgives none, a right page would take 30
-    seconds."""
+    seconds. One that only forgives the letter case (`ignore_case=`) is waited for as a pattern that does too, written as
+    rewrite_text_checks_whole_word writes it."""
     steps = test.steps
     in_body = {name for step in steps for name in step.assigns}
-    reads = []  # (index, element, operator, the expected cell, the expected text, the check's options)
+    reads = []  # (index, element, operator, the wait's operator and cell, the expected text, the check's options)
     for i in range(len(steps)):
         found = _text_check(steps, resolved, paths, i)
         if found and found[2] is not None and not any(_mentions_variable(found[1], name) for name in in_body):
-            reads.append((i, _change_wait_key(resolved[i][0]), *found))
+            operator, cell, text, options = found
+            asked = (operator, cell)
+            if operator in ("==", "contains") and text and not re.search(r"[\\{}^\[\]]", text) and any(
+                    option.startswith("ignore_case=") for option in options):
+                asked = ("matches", f"(?i)^{_spelled(text)}$" if operator == "==" else _whole_word_pattern(text))
+                options = tuple(option for option in options if not option.startswith("ignore_case="))
+            reads.append((i, _change_wait_key(resolved[i][0]), operator, asked, text, options))
     waits = {}
     for locator, value, timeout, *refused in awaited:
         same = [read for read in reads if read[1] is not None and read[1] == _change_wait_key(locator)]
@@ -4199,8 +4207,8 @@ def _awaited_text_waits(
         # One read per step, in order. Without a free one a wait the request asked for takes its read, with its own limit.
         fit = [read for read in fit if read[0] not in waits] or (fit if not refused else [])
         if fit and value:
-            i, _, operator, cell, *_ = fit[0]
-            waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], operator, cell)
+            i = fit[0][0]
+            waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], *fit[0][3])
     return waits
 
 
@@ -4815,15 +4823,28 @@ def _with_check_below(suite: _Suite, step: _Step, call: list[str], fresh: str, c
     return f"{_replace_call(step, call).removesuffix(chr(13))}{eol}\n{step.parts[1]}{'    '.join(check(variable))}{step.eol}"
 
 
-def _is_compared(test: _Test, variables: dict[str, str | None], text: str) -> bool:
-    """Does a line of the test that can compare hold this text, itself or by a variable? A line that names an element, makes
-    or awaits a promise or logs is none."""
+# The keywords of _NAME_OF_THE_KEYWORD_RUN that let a check in them fail the test.
+_LETS_IT_FAIL = frozenset({"run keyword", "run keyword and continue on failure", "run keyword if", "run keyword unless", "if"})
+
+
+def _is_compared(test: _Test, variables: dict[str, str | None], text: str, answer: str | None = None, whole: bool = False) -> bool:
+    """Does a `Should ...` of the test compare this text, its own or a variable's? What stands in the message of a check is
+    none, and a line that sets a variable compares nothing. `answer`: only a check that reads this variable too. `whole`: only
+    one that asks whether both are equal, or any that wants another name."""
     wanted = text.casefold()
     names = {name for name, value in variables.items() if wanted in (value or "").casefold()}
-    return any(wanted in (value or raw).casefold() or any(_mentions_variable(raw, name) for name in names)
-               for step, values in zip(test.steps, _follow(test, variables))
-               if step.keyword not in _LOCATOR_KEYWORDS and not re.match(r"promise to|wait for|download$|log\b", step.keyword)
-               for raw, value in zip(step.args, values))
+    for step, values in zip(test.steps, _follow(test, variables)):
+        keyword, at = step.keyword, 0
+        if keyword in _LETS_IT_FAIL:
+            keyword, at = _keyword_run(step), _NAME_OF_THE_KEYWORD_RUN[keyword] + 1
+        if step.assigns or not re.match(r"should (?:not |be equal)" if whole else r"should ", keyword):
+            continue
+        end = at + (1 if keyword.endswith(("true", "empty")) else 2)
+        cells = [(raw, value or raw) for raw, value in zip(step.args[at:end], values[at:end]) if not raw.startswith("msg=")]
+        if (any(wanted in value.casefold() or any(_mentions_variable(raw, name) for name in names) for raw, value in cells)
+                and (answer is None or any(_mentions_variable(raw, answer) for raw, _ in cells))):
+            return True
+    return False
 
 
 def check_dialog_message(robot_code: str, messages) -> str:
@@ -5830,9 +5851,10 @@ def click_to_download(robot_code: str, locators) -> str:
 
 
 def check_download_name(robot_code: str, names) -> str:
-    """Put `Should Contain    ${file.suggestedFilename}    <name>    ignore_case=True` below the line that has the download's
-    answer, when the request asks for the name of the file and no line of the test compares it: a `Download` of an element
-    with "webdrivermanager.png" as its value became a click, and any file passed.
+    """Put `Should Be Equal    ${file.suggestedFilename}    <name>    ignore_case=True` below the line that has the download's
+    answer, when the request asks for the name of the file and no line of the test compares the two: a `Download` of an element
+    with "webdrivermanager.png" as its value became a click, and any file passed. `Should Contain` only where the request asks
+    for a part of the name: "report.csv.exe" holds "report.csv" too.
 
     `names`: element_identification.download_names. Left alone: several names, a test with no answer or several of them,
     templated tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
@@ -5840,15 +5862,17 @@ def check_download_name(robot_code: str, names) -> str:
     suite = _parse_suite(robot_code) if len(names) == 1 and "language:" not in robot_code.casefold() else None
     if suite is None or len(suite.tests) != 1 or _is_templated(suite.tests[0]):
         return robot_code
-    test, name = suite.tests[0], names.pop()
+    test, (name, whole) = suite.tests[0], names.pop()
     answers = _answers_of(test, suite.lines, "wait for download", "download")
-    if len(answers) != 1 or _is_compared(test, suite.variables, name):
+    if len(answers) != 1:
         return robot_code
     answer = answers[0]
+    if answer.assigns and _is_compared(test, suite.variables, name, answer.assigns[0], whole):
+        return robot_code
     line = _with_check_below(suite, answer, [answer.parts[answer.keyword_idx].strip(), *answer.args], "${nlrf_file}",
-                             lambda variable: ["Should Contain", variable[:-1] + ".suggestedFilename}", name, "ignore_case=True"])
+                             lambda variable: ["Should Be Equal" if whole else "Should Contain", variable[:-1] + ".suggestedFilename}", name, "ignore_case=True"])
     return _apply_rewrites(robot_code, suite, {answer.line_no: line},
-                           ("Download", "Promise To Wait For Download", "Wait For", "Should Contain"),
+                           ("Download", "Promise To Wait For Download", "Wait For", "Should Contain", "Should Be Equal"),
                            "Download name", "line(s)", "a check of the file's name (signal: download-name)")
 
 
@@ -6004,25 +6028,26 @@ def follow_jumps(robot_code: str, jumps) -> str:
 _NO_NUMBER = "float('the page does not show this number')"
 
 
-def _stops_without_a_number(expression: str) -> str | None:
+def _stops_without_a_number(expression: str, asked_for: Collection[float] = ()) -> str | None:
     """The expression `<A> if re.search(…) else <number>`, with the same search in `<A>`, with words in the number's place that
     no `float` reads; None for any other. 0 and 1 are no made-up numbers: an empty cart shows no number, and one piece is
-    often not counted."""
+    often not counted; nor are those of `asked_for`."""
     tree, text_of = _tree_of(expression)
     if not isinstance(tree, ast.IfExp) or not isinstance(tree.orelse, ast.Constant) or type(tree.orelse.value) not in (int, float):
         return None
     asked = ast.dump(tree.test)
-    if (tree.orelse.value in (0, 1) or not isinstance(tree.test, ast.Call) or not ast.unparse(tree.test.func).startswith("re.")
+    if (tree.orelse.value in (0, 1, *asked_for) or not isinstance(tree.test, ast.Call) or not ast.unparse(tree.test.func).startswith("re.")
             or not any(ast.dump(node) == asked for node in ast.walk(tree.body))):
         return None
     return expression.rstrip().removesuffix(text_of(tree.orelse)) + _NO_NUMBER
 
 
-def drop_made_up_numbers(robot_code: str) -> str:
+def drop_made_up_numbers(robot_code: str, asked_for: Collection[float] = ()) -> str:
     """`${mars}=    Evaluate    float(re.search(…, $text).group(1)) if re.search(…, $text) else 24.6` -> `else float('the page
     does not show this number')`, which stops the test there with these words.
 
-    On a page without the numbers the test took the writer's own 24.6 and 24.0, `${mars} > ${earth}` held, and it passed. Left
+    On a page without the numbers the test took the writer's own 24.6 and 24.0, `${mars} > ${earth}` held, and it passed.
+    `asked_for`: the numbers the request gives for such a page (element_identification.numbers_of_the_request): they stay. Left
     alone: any other form of the calculation (_stops_without_a_number), one in a loop or a condition (the cheapest of many
     cards, 9999 for one without a price), templated tests, user keywords, files with a TRY.
     Idempotent."""
@@ -6034,7 +6059,7 @@ def drop_made_up_numbers(robot_code: str) -> str:
         paths = None if _is_templated(test) else _block_paths(test.steps)
         for step, path in zip(test.steps, paths or ()):
             if (not path and step.keyword == "evaluate" and step.prefix in _BUILTIN_PREFIXES and step.args and _is_plain_line(suite, step)
-                    and (stops := _stops_without_a_number(step.args[0]))):
+                    and (stops := _stops_without_a_number(step.args[0], asked_for))):
                 parts = list(step.parts)
                 parts[step.arg_idx[0]] = stops
                 rewrites[step.line_no] = "".join(parts) + step.eol
