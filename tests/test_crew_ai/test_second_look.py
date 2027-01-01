@@ -37,7 +37,8 @@ def _ids(*steps):
     ((CLICK, _step("Wait For Elements State", BUTTON, "visible"), READ), ["elem_1", "elem_1", "elem_2"]),
     ((_step("Get Text", BUTTON), CLICK, _step("Get Text", BUTTON)), ["elem_1", "elem_1", "elem_2"]),
     ((CLICK, READ, READ), ["elem_1", "elem_2", "elem_2"]),
-    ((CLICK, SAID, CLICK, SAID), ["elem_1", "elem_2", "elem_1", "elem_3"]),                     # an action keeps its element
+    ((CLICK, _step("Get Text", BUTTON), CLICK, _step("Get Text", BUTTON)), ["elem_1", "elem_2", "elem_1", "elem_3"]),  # an action keeps its element
+    ((CLICK, SAID, CLICK, SAID), ["elem_1", "elem_2", "elem_1", "elem_2"]),                     # found by the same words
     ((CLICK, _step("Press Keys", BUTTON, "Enter"), READ), ["elem_1", "elem_1", "elem_2"]),
     ((FILL, ENTER, CLASSES), ["elem_1", "elem_1", "elem_2"]),                                  # the refused address
     ((FILL, CLASSES), ["elem_1", "elem_2"]),

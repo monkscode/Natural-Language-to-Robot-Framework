@@ -431,14 +431,14 @@ def test_a_refused_change_wait_becomes_a_wait_for_the_tests_own_check():
     assert _added(*body, awaited=waits) == [f"{_WAIT}Get Text    css=.screen    matches    {_PATTERN.format(n)}" for n in (5, 9)]
 
 
-@pytest.mark.parametrize("marks", [
-    {},                                                    # nothing changed late
-    {"elem_10": {"came_back": True}},
-    {"elem_5": {"changed_by_action": "elem_4"}},           # it has its change-wait
+@pytest.mark.parametrize("marks, awaited", [
+    ({}, ["5", "9"]),                                       # behind a click (test_qa_cures.py)
+    ({"elem_10": {"came_back": True}}, ["5", "9"]),
+    ({"elem_5": {"changed_by_action": "elem_4"}}, ["9"]),   # the first has its change-wait
 ])
-def test_a_plan_whose_change_waits_stand_waits_for_nothing_more(marks):
+def test_a_read_whose_change_wait_stands_waits_for_nothing_more(marks, awaited):
     result = _calculator(**marks)
-    assert awaited_values(result["plan_steps"]) == ()
+    assert [value for _, value, *_ in awaited_values(result["plan_steps"])] == awaited
     assert len(result["change_waits"]) == ("elem_5" in marks)
 
 
@@ -500,6 +500,9 @@ def test_two_reads_of_the_same_words_wait_each():
     assert _added(*body, awaited=read * 2) == [wait, wait] == _added(*body, awaited=read * 3)
     long = wait.replace("30s", "120s")
     assert _added(*body, awaited=asked + read) == [long, wait] and _added(*body, awaited=read + asked) == [wait, long]
+    # each right above its own read
+    for waits, first, last in ((read * 2, wait, wait), (asked + read, long, wait), (read + asked, wait, long)):
+        assert add_value_waits(_test(*body), waits) == _test(f"    {first}", _READ, body[1], second[0], f"    {last}", *second[1:])
     # one read only: the limit the request names, whatever the order
     for waits in (asked + read * 2, read * 2 + asked, read + asked + read):
         assert _added(*body[:2], awaited=waits) == [long]
@@ -523,7 +526,47 @@ def test_a_read_in_a_loop_does_not_wait_for_a_check_below_it():
 
 @pytest.mark.parametrize("option, waits", [("collapse_spaces=True", 0), ("strip_spaces=True", 0), ("ignore_case=True", 1), ("msg=x", 1)])
 def test_a_check_that_forgives_spaces_gives_no_wait(option, waits):
-    """The wait compares as written: a right page would cost the whole 30 seconds. (`ignore_case` stays: a stated limit.)"""
+    """The wait compares as written: a right page would cost the whole 30 seconds."""
     body = [_READ, f"    Should Contain    ${{a}}    March 2027    {option}"]
     assert len(_added(*body, awaited=_refused("March 2027"))) == waits
     assert len(_added(*body, awaited=_refused("March 2027", "Wait until it shows March 2027"))) == 1  # control: the plan asked to
+
+
+_PAGE_TEXTS = ("", "Rice", "RICE", "rice", "RICECOOKER", "fried rice", "Rice\n", " Rice", "$8", "$8.00", "$ 8", "$80", "A.B (C)", "aXb (c)", "STRASSE",
+               "stra\u00dfe", "Stra\u00dfe", "\u0131stanbul", "ISTANBUL", "IT'S \"X\"", "[1] RICE", "1 rice", "5\u00a0KG", "5 kg", "12 345", "12345", "50%", "150%")
+
+
+@pytest.mark.parametrize("text", ["Rice", "a.b (c)", "$8", "Stra\u00dfe", "istanbul", "it's \"x\"", "[1] Rice", "5\u00a0kg", "12345", "50%"])
+@pytest.mark.parametrize("check, holds", [
+    ("Should Contain", lambda text, page: text in page), ("Should Be Equal", lambda text, page: text == page),
+    ("Should Not Contain", lambda text, page: text not in page)])
+def test_a_check_that_forgives_the_letter_case_waits_until_it_holds_and_no_longer(check, holds, text):
+    """The page may write RICE, or RICECOOKER: a wait for something else than the check costs 30 seconds there, or ends before
+    the check can pass ("$8.00" is not "$8")."""
+    code = _test(_READ, f"    {check}    ${{a}}    ${{word}}    ignore_case=True").replace("${word}    Rice", "${word}    " + text, 1)
+    waits = [line for line in add_value_waits(code, awaited_values([_step("Wait until it shows it", text, "Get Text")])).split("\n") if "250ms" in line]
+    assert len(waits) == 1 and "    validate    " in waits[0]
+    condition = waits[0].split("    validate    ")[1].replace("\\\\", "\\")
+    assert [bool(eval(condition, {"value": page})) for page in _PAGE_TEXTS] == [holds(text.casefold(), page.casefold()) for page in _PAGE_TEXTS]
+
+
+@pytest.mark.parametrize("off", ["False", "false", "NO", "off", "0", "none", "${False}", "${None}", ""])
+def test_a_check_that_does_not_forgive_the_letter_case_waits_as_it_is(off):
+    """The page shows "done" before "DONE": a wait in any letter case ended there, and the check failed."""
+    for check, operator in (("Should Be Equal", "=="), ("Should Contain", "contains")):
+        assert _added(_READ, f"    {check}    ${{a}}    ${{word}}    ignore_case={off}", awaited=_refused("Rice")) == [
+            f"{_WAIT}Get Text    ${{bar}}    {operator}    ${{word}}"]
+
+
+def test_a_letter_case_only_the_run_knows_gives_no_wait_that_ends_too_early():
+    asked = awaited_values([_step("Wait until it shows Rice", "Rice", "Get Text")])
+    body = [_READ, "    Should Contain    ${a}    ${word}    ignore_case=${flag}"]
+    assert _added(*body, awaited=_refused("Rice")) == []
+    assert _added(*body, awaited=asked) == [_WAIT.replace("30s", "60s") + "Get Text    ${bar}    contains    ${word}"]
+    assert _added(body[0], body[1].replace("Contain", "Not Contain"), awaited=asked) == [
+        _WAIT.replace("30s", "60s") + "Get Text    ${bar}    validate    'rice' not in value.casefold()"]
+
+
+def test_a_wait_for_any_letter_case_is_written_once():
+    code = add_value_waits(_test(_READ, "    Should Contain    ${a}    ${word}    ignore_case=True"), _refused("Rice"))
+    assert add_value_waits(code, _refused("Rice")) == code

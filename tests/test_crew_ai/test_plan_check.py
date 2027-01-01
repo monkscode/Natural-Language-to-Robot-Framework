@@ -22,8 +22,9 @@ from src.backend.crew_ai.plan_check import (
     plan_misses,
     summary,
     unset_names,
+    what_it_changed,
 )
-from src.backend.crew_ai.robot_code_normalizer import refuse_unfound_checks
+from src.backend.crew_ai.robot_code_normalizer import refuse_unfound_checks, rewrite_text_checks_whole_word
 
 
 def _file(*steps: str, variables: str = "", extra: str = "", settings: str = "") -> str:
@@ -52,6 +53,16 @@ def test_a_test_that_compares_nothing_lacks_a_check():
     assert miss.kind == "test without a check" and "check that the prices really go up" in miss.text
     assert plan_misses(_file(*_PRICES), _PRICE_PLAN) == []  # nobody said what was asked
     assert plan_misses(_file(*_PRICES), [], _ASKS) == []
+
+
+@pytest.mark.parametrize("query", [
+    "1. Open https://x.test/list\n2. Sort by price low to high\nExpected result: the prices go up",
+    "Given I am on https://x.test/list\nWhen I sort by price low to high\nThen the prices go up",
+])
+def test_a_written_test_case_asks_for_its_check_too(query):
+    (miss,) = plan_misses(_file(*_PRICES), _PRICE_PLAN, query)
+    assert miss.kind == "test without a check" and "the prices go up" in miss.text
+    assert plan_misses(_file(*_PRICES, "Should Be True    $all == sorted($all)"), _PRICE_PLAN, query) == []
 
 
 @pytest.mark.parametrize("steps, plan, query", [
@@ -91,9 +102,48 @@ def test_a_check_in_a_one_line_if_is_one(line):
 
 @pytest.mark.parametrize("line", [
     "IF    $m    Log    Fail", "IF    $m    Click    id=fail    ELSE    Log    Should be ready", "IF    $m    BREAK",
-    "IF    $m != 'Ready'    Log    a    ELSE", "IF    $m == 'ELSE'    Log    Fail"])
+    "IF    $m != 'Ready'    Log    a    ELSE", "IF    $m == 'ELSE'    Log    Fail",
+    # the sign stands in the next branch
+    "IF    $m    Get Text    id=m    ELSE    Log    ==", "IF    $m    Get Text    id=m    ELSE IF    $n    Log    =="])
 def test_any_other_one_line_if_is_none(line):
     assert checks_nothing(_file("${m}=    Get Text    id=m", line), _TOTAL, "check the status")
+
+
+@pytest.mark.parametrize("line", [
+    "Run Keywords    Should Be Equal    ${m}    Ready    AND    Log    checked", "Run Keywords    Log    a    AND    Get Text    id=m    ==    Ready",
+    "Run Keywords    Log    a    AND    Fail    b", "BuiltIn.Run Keywords    Log    a    AND    BuiltIn.Should Be Equal    ${m}    Ready",
+    "Run Keywords    Log    a\n    ...    AND    Should Be Equal    ${m}    Ready",
+    "Run Keywords    Status Should Be Ready    Close Page",  # without an AND each cell is a keyword
+    "IF    $n    Run Keywords    Log    a    AND    Should Be Equal    ${m}    Ready    ELSE    Log    b"])
+def test_a_check_inside_run_keywords_is_one(line):
+    assert not checks_nothing(_file("${m}=    Get Text    id=m", line), _TOTAL, "check the status")
+
+
+@pytest.mark.parametrize("line", [
+    "Run Keywords    Log    a    AND    Log    Should Be Equal", "Run Keywords    Get Text    id=m    AND    Log    ==",
+    # caught, or run only when a condition says so
+    "Run Keywords    Run Keyword And Ignore Error    Should Be Equal    ${m}    Ready    AND    Log    a",
+    "Run Keywords    Run Keyword And Return Status    Fail    AND    Run Keyword And Warn On Failure    Fail",
+    "Run Keyword And Ignore Error    Run Keywords    Should Be Equal    ${m}    Ready    AND    Log    a",
+    "${ok}=    Run Keyword And Return Status    Run Keywords    Should Be Equal    ${m}    Ready    AND    Log    a",
+    "Run Keywords    Run Keyword If    $n    Log    a    AND    Log    b",
+    "Run Keywords", "Run Keywords    Log    a    AND"])  # no Robot test, and no error here
+def test_any_other_run_keywords_is_none(line):
+    assert checks_nothing(_file("${m}=    Get Text    id=m", line), _TOTAL, "check the status")
+
+
+def test_a_planned_check_inside_run_keywords_counts_with_its_own_words_only():
+    plan = [_step("Get Text", "Order placed", "id=m"), _step("Wait For Elements State", "visible", "id=box")]
+    read = "${m}=    Get Text    id=m"
+    assert missing_checks(_file(read, "Run Keywords    Should Be Equal    ${m}    Order placed    AND    Wait For Elements State    id=box    visible"), plan) == []
+    assert missing_checks(_file(read, "Run Keywords    Log    Order placed    AND    Should Be True    1 == 1"), plan) == plan
+    caught = "Run Keywords    Run Keyword And Ignore Error    Should Be Equal    ${m}    Order placed    AND    Wait For Elements State    id=box    visible"
+    assert missing_checks(_file(read, caught), plan) == plan[:1]
+    # both checks fail the test, the second one runs all the same
+    soft = "Run Keywords    Run Keyword And Continue On Failure    Should Be Equal    ${m}    Order placed    AND    Wait For Elements State    id=box    visible"
+    assert missing_checks(_file(read, soft), plan) == []
+    fails = ("IF    $m != 'Order placed'", "    Run Keywords    Log    wrong    AND    Fail    wrong", "END")
+    assert missing_checks(_file(read, *fails), plan) == plan[1:]
 
 
 def test_to_wait_for_all_promises_without_one_is_no_check():
@@ -478,6 +528,13 @@ def test_a_file_with_its_own_keywords_is_not_judged():
 # plan_misses, summary
 # ---------------------------------------------------------------------------
 
+def test_a_long_number_in_the_whole_word_form_is_the_plans_number():
+    plan = [_step("Get Text", "299792458", "id=c", step_description="Verify the value is 299792458")]
+    written = _file("${t}=    Get Text    id=c", "Should Contain    ${t}    299792458")
+    test = rewrite_text_checks_whole_word(written)
+    assert "792[^" in test and plan_misses(test, plan, "check that c is 299792458") == []
+
+
 def test_a_miss_says_what_to_add_in_the_plans_words():
     plan = [_step("New Page", "https://x.test"), _step("Fill Text", "{{PW}}", "id=pw"), _step("Click", locator="id=go"),
             _step("Get Text", "Order placed", "id=a")]
@@ -615,6 +672,10 @@ def _repaired(*lines, at=None, plan=_WANTS, before=_ACTIVE, **parts):
     ["IF    'Saved' not in $m", "    Fail    not saved", "END"],
     ["IF    $m == ''", "    Should Contain    ${s}    Active", "ELSE", "    Should Contain    ${m}    Saved", "END"],
     ["[Documentation]    What it checks"],
+    # "the range is 7 days long" in Robot's own words
+    ["${from}    ${to}=    Split String    ${m}    -", "${a}=    Convert Date    ${from}    datetime    date_format=%m/%d/%Y",
+     "${days}=    Subtract Date From Date    ${to}    ${from}    date1_format=%m/%d/%Y    date2_format=%m/%d/%Y",
+     "${b}=    Add Time To Date    ${a}    6 days", "${c}=    Subtract Time From Date    ${b}    1 day", "Should Be Equal As Numbers    ${days}    518400"],
     # a check of every row needs its loop
     ["@{rows}=    Get Elements    css=.row", "FOR    ${row}    IN    @{rows}", "    ${t}=    Get Text    ${row}",
      "    IF    $t == ''", "        BREAK", "    END", "    Should Contain    ${t}    Saved", "END"],
@@ -665,6 +726,39 @@ def test_an_added_line_that_only_looks_is_taken(lines):
 def test_an_added_line_that_can_switch_off_what_stood_there_is_not(lines, at):
     assert not _repaired(*lines, at=at)
     assert not only_adds(_file(*_ACTIVE), _file(*_ACTIVE[:at], *lines, *_ACTIVE[at:], _SAVED), _WANTS)
+
+
+@pytest.mark.parametrize("after, said", [
+    ([*_ACTIVE, _SAVED], ""),
+    ([_ACTIVE[0], _ACTIVE[2], _ACTIVE[3], _SAVED], "is gone or changed: should contain"),
+    ([*_ACTIVE[:3], _ACTIVE[3].replace("Get Text    id=m", "Get Property    id=m    value"), _SAVED], "is gone or changed: get text"),
+    ([*_ACTIVE, _SAVED, "Pass Execution    done"], "may not be added: pass execution"),
+    ([*_ACTIVE, _SAVED, "Click    id=x", "Click    id=y"], "may not be added: click"),
+    ([*_ACTIVE, "Click    id=buy", _SAVED], "may not be added: click"),
+])
+def test_what_a_refused_repair_changed(after, said):
+    assert what_it_changed(_file(*_ACTIVE), _file(*after), _WANTS) == said
+    assert only_adds(_file(*_ACTIVE), _file(*after), _WANTS) is (said == "")
+
+
+@pytest.mark.parametrize("line", [
+    "Fill Text    id=pw    hunter2", "Fill Text    txt=hunter2    selector=id=pw", "${pw}=    Set Variable    hunter2", "VAR    ${pw}    hunter2",
+    "Keyboard Input    insertText    hunter2", "Press Keys    id=pw    hunter2", "Should Be Equal    ${s}    hunter2",
+    "IF    $s    Fill Text    id=pw    hunter2", "New Page    https://bob:hunter2@x.test",
+])
+def test_the_named_line_never_holds_a_typed_text(line):
+    before = _file(line)
+    assert what_it_changed(before, before.replace("hunter2", "x")).startswith("is gone or changed: ")
+    assert "hunter2" not in what_it_changed(before, before.replace("hunter2", "x")) + what_it_changed(_file(), before)
+
+
+def test_a_variables_row_is_named_without_its_value():
+    before = _file(variables="${pw}    hunter2\n")
+    assert what_it_changed(before, before.replace("hunter2", "x")) == "is gone or changed: ${pw}"
+
+
+def test_an_action_taken_twice_has_no_single_line_to_name():
+    assert what_it_changed(_file("Click    id=buy"), _file("Click    id=buy", "Click    css=#buy", _READ), [_BUY, _MENU]) == "takes an action of the plan once more"
 
 
 @pytest.mark.parametrize("opens, closes", [

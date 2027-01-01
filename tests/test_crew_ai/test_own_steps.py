@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.backend.crew_ai.element_identification import identify_elements, not_found_lines, not_found_notice
+from src.backend.crew_ai.element_identification import _swap_entry, identify_elements, not_found_lines, not_found_notice
 
 FIELD, BUTTON, ITEMS = "id=search_product", "id=submit_search", "css=.productinfo p"
 OPEN = {"keyword": "New Page", "step_description": "Open the page", "value": "https://example.com/products"}
@@ -220,3 +220,39 @@ def test_the_line_to_a_new_tab_stays_before_its_own_step():
     _, done = steps_of((OPEN, USER, PASS, FLASH, link, title), mapping, "log in with a wrong name")
     assert [s.get("line") or s.get("locator") for s in done["steps"]][1:] == [
         "id=user", "id=pass", BUTTON, "id=flash", "id=help", "${tab_1}=    Switch Page    NEW", "id=title"]
+
+
+# ---- a hover above a click (31 Dec 2026, x02) ----
+
+CROSS = "xpath=//li[contains(., 'Water plants')]//button[@class='destroy']"
+ROW = CROSS + " >> xpath=ancestor::*[1]"
+DELETE = {"keyword": "Click", "step_description": "Delete it", "element_description": "delete button for 'Water plants'"}
+
+
+def delete(step=DELETE, **more):
+    return steps_of((OPEN, step), {"elem_1": entry(CROSS, **more)}, "delete it")
+
+
+def test_the_pointer_goes_over_the_block_right_before_the_click():
+    steps, done = delete(hover_first=ROW)
+    assert steps[1:] == [("Hover", ROW, None), ("Click", CROSS, None)]
+    assert done["steps"][1]["element_description"] == "block around the delete button for 'Water plants'"
+    assert [s["keyword"] for s in done["plan_steps"]] == ["New Page", "Hover", "Click"]
+
+
+@pytest.mark.parametrize("step, more", [
+    (DELETE, {}), (DELETE, {"hover_first": None}), (DELETE, {"hover_first": " "}), (DELETE, {"hover_first": ["x"]}),
+    (DELETE, {"hover_first": ROW, "found": False}),
+    ({**DELETE, "loop_type": "FOR", "loop_source": "items"}, {"hover_first": ROW}),
+    ({**DELETE, "condition_type": "IF", "condition_value": "x"}, {"hover_first": ROW}),
+    ({**DELETE, "keyword": "Get Text"}, {"hover_first": ROW}),
+])
+def test_no_hover(step, more):
+    assert "Hover" not in [s[0] for s in delete(step, **more)[0]]
+
+
+@pytest.mark.parametrize("address, swapped", [("id=milk", "id=%{NLRF_SECRET_ITEM}"), ("text=milk", "text=%{NLRF_SECRET_ITEM}"),
+                                              ("[title='milk']", "[title='%{NLRF_SECRET_ITEM}']")])
+def test_a_stored_value_in_the_address_of_the_hover_is_swapped_as_in_the_click(address, swapped):
+    out = _swap_entry(entry(address, hover_first=f"{address} >> xpath=ancestor::*[1]"), {"milk": "{{ITEM}}"})
+    assert (out["best_locator"], out["hover_first"]) == (swapped, f"{swapped} >> xpath=ancestor::*[1]")

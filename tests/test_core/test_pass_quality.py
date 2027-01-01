@@ -26,6 +26,7 @@ from src.backend.core.pass_quality import (
     VERIFY_WITHOUT_ASSERTION,
     Finding,
     check_pass_quality,
+    expectations,
     hollow_shapes,
     norm_locator,
     pass_suggestions,
@@ -1561,3 +1562,123 @@ class TestPageCountNote:
         code = self._code("  " + PAGE_COUNT_NOTE.format(said=20, shows=55) + "\r\n")
         assert page_count_notes(code) == [(20, 55)]
         assert page_count_notes("") == page_count_notes(None) == page_count_notes(self._code("")) == []
+
+
+class TestRunKeywords:
+    """What it runs is read like the same lines one below the other: a hollow check stays hollow in there."""
+
+    SELECT = "    Select Options By    id=state    label    Ohio\n"
+
+    @pytest.mark.parametrize("line, shape", [
+        ("Run Keywords    Get Text    id=state    contains    Ohio    AND    Log    done", SELECT_CHECK_CANNOT_FAIL),
+        ("Run Keywords    Get Text    text=\"John\"    ==    John    AND    Log    done", READ_LOCATOR_IS_THE_ANSWER),
+        ("Run Keywords    Log    done    AND    Run Keyword And Ignore Error    Fail", VERIFY_WITHOUT_ASSERTION),
+    ])
+    def test_a_hollow_check_is_no_evidence(self, line, shape):
+        code = f"*** Test Cases ***\nT\n{self.SELECT}    {line}\n"
+        assert shape in [finding.shape for finding in check_pass_quality(code, "Select Ohio, get the name and check it")]
+
+    def test_a_count_compared_beside_a_logged_number_is_not_the_count_asked_for(self):
+        code = "*** Test Cases ***\nT\n    ${n}=    Get Element Count    css=.book\n    Run Keywords    Should Be True    ${n} > 0    AND    Log    20\n"
+        query = "Get the titles of all books and verify there are 20 books"
+        assert [finding.shape for finding in check_pass_quality(code, query)] == [READ_NOT_PERFORMED]
+        assert check_pass_quality(code.replace("> 0", "== 20"), query) == []
+
+    def test_a_check_only_in_there_is_no_evidence_for_learning(self):
+        """No rewrite looks into it: `${n}` of an element that was never found is 0 on every page (31 Dec 2026)."""
+        code = "*** Test Cases ***\nT\n    ${n}=    Get Element Count    ${mum}\n    Run Keywords    Should Be Equal As Integers    ${n}    0    AND    Log    gone\n"
+        query = "Remove Call mum and check that it is gone"
+        assert check_pass_quality(code, query) == [] and hollow_shapes(code, query) == {VERIFY_WITHOUT_ASSERTION}
+        assert hollow_shapes(code + "    Get Text    id=left    ==    0 items\n", query) == set()
+
+
+class TestAWrittenTestCase:
+    """QA teams write what must come out behind "Expected:" or "Then", without a verify word (31 Dec 2026)."""
+
+    READS = robot("", "    New Page    https://x.test\n    ${t}=    Get Text    id=total\n    Click    id=b\n")
+    OPENS = robot("", "    New Page    https://x.test\n")
+    CHECKS = READS + "    Should Be Equal    ${t}    $56.00\n"
+
+    @pytest.mark.parametrize("request_text, found", [
+        ("1. Open https://x.test/cart\n2. Click Login\nExpected: Subtotal $49.00, Total $56.00", ["Subtotal $49.00, Total $56.00"]),
+        ("Steps:\n1. Press the Login button\nExpected result: both messages come up", ["both messages come up"]),
+        ("On https://x.test open the cart. Expected: two products are listed.", ["two products are listed."]),
+        ("1. Open https://x.test\nExpected Results:\n- the total is 56", ["- the total is 56"]),
+        ("1. Open https://x.test\nExpected Result\nthe total is 56", ["the total is 56"]),
+        ("Open https://x.test\r\nEXPECTED OUTCOME - the total is 56\r\n", ["the total is 56"]),
+        ("Open https://x.test\r\n\r\nExpected Result\r\n\r\nthe total is 56\r\n", ["the total is 56"]),
+        ("1. Click A\nExpected: A opens\n2. Click B\nExpected: B opens", ["A opens", "B opens"]),
+        ("Given I am on https://x.test\nWhen I click Send\nThen the message is displayed\nAnd no code is asked for\nBut the form stays",
+         ["the message is displayed", "no code is asked for", "the form stays"]),
+        ("Given I am logged in\nWhen I open Reserve\nThen the plan is offered\nWhen I log out and open Reserve again\nAnd wait\nThen it is gone",
+         ["the plan is offered", "it is gone"]),
+        ("Open https://x.test and press Send. The form must not be sent.", ["must not be sent."]),
+        ("1. Open https://x.test\n2. Press Send\nExpected: Login fails", ["Login fails"]),
+        ("1. Open https://x.test\n2. Press Send\nExpected result 1: Submit button disabled", ["Submit button disabled"]),
+        ("1. Open https://x.test\n2. Press Send\n**Expected Result**\nSearch results for shoes", ["Search results for shoes"]),
+        ("Given I am on https://x.test\nWhen I press Go\nThen search results appear", ["search results appear"]),
+        ("Open https://x.test and press Send. You should see the total", ["should see the total"]),
+        ("Open https://x.test. The user must now be able to see the total", ["must now be able to see the total"]),
+        ("Open https://x.test and press Send. I should be shown the total", ["should be shown the total"]),
+        ("On https://x.test log in as ann. The user should be redirected to the shop", ["should be redirected to the shop"]),
+        ("On https://x.test press Delete. The user must disappear from the table", ["must disappear from the table"]),
+        ("On https://x.test log in as ann. The user should be on the dashboard", ["should be on the dashboard"]),
+        ("On https://x.test add three shoes. User should have 3 items in the cart", ["should have 3 items in the cart"]),
+        ("On https://x.test press Cancel. You should still stay on the page", ["should still stay on the page"]),
+        ("On https://x.test press Orders. The page should open", ["should open"]),
+        ("On https://x.test press Orders. The page of the user should open", ["should open"]),
+        ("On https://x.test press Orders. The page of a user should open", ["should open"]),
+        ("On https://x.test press Orders. The page of the new user must open", ["must open"]),
+        ("On https://x.test press Orders. The user menu must open", ["must open"]),
+        ("On https://x.test log in as ann. The login has to be refused", ["has to be refused"]),
+        ("  1. Given the page is open\n  2. When I click A\n  3. Then B is shown", ["B is shown"]),
+        ("Given I am on https://x.test, when I click Send, then the total is 7", ["the total is 7"]),
+        ("Given I am on x.test\nWhen I type A\nThen I click Save\nThen search results are shown", ["search results are shown"]),
+    ])
+    def test_what_it_expects(self, request_text, found):
+        assert expectations(request_text) == found
+        assert VERIFY_WITHOUT_ASSERTION in shapes(self.READS, request_text)
+        assert VERIFY_WITHOUT_ASSERTION not in shapes(self.CHECKS, request_text)
+        assert EMPTY_TEST in shapes(self.OPENS, request_text)
+
+    @pytest.mark.parametrize("request_text", [
+        "Open https://x.test, type shoes, then click Save",
+        "Open https://x.test\nThen the first link\nAnd click Save",
+        "1. Open https://x.test\n2. Then click Save\n3. And then log out",
+        "Given I am on https://x.test\nWhen I type A and then B\nThen I click Save\nAnd the user opens Reserve\nAnd finally wait 5 seconds",
+        "Open https://x.test. When the page is there, click Save, then go back",
+        "Open https://x.test and enter the expected date 5 May",
+        "Open https://x.test and click Go as expected",
+        "1. Open https://x.test\nExpected:",
+        "1. Open https://x.test\nExpected: -",
+        "", "Expected",
+        "Open https://x.test. You have to close the cookie banner first, then get the heading",
+        "Open https://x.test. You must open the menu, then get the heading",
+        "Open https://x.test. You must have an account, then get the heading", "On https://x.test you have to be logged in, then get the heading",
+        "Open https://x.test. You should open the menu, then get the heading",
+        "Open https://x.test. You'll have to close the banner, then get the heading", "Open https://x.test. The user first has to open the menu, then get the heading",
+        "On https://x.test in the list of the books you have to open the first, then get the heading",
+        "On https://x.test the user should now read the terms, then get the heading", "On https://x.test I have to be on page 2, then get the heading",
+        "Open https://x.test, you must log in first", "Open https://x.test. The name has to be filled in with Ann, then click Save",
+    ])
+    def test_a_step_is_no_expectation(self, request_text):
+        assert expectations(request_text) == []
+        assert VERIFY_WITHOUT_ASSERTION not in shapes(self.READS, request_text)
+
+    @pytest.mark.parametrize("request_text", ["Open https://x.test and click Expected: all", "Open https://x.test/expected:list"])
+    def test_the_words_of_a_control_or_an_address_are_none(self, request_text):
+        assert VERIFY_WITHOUT_ASSERTION not in shapes(self.READS, request_text)
+
+    def test_a_number_it_expects_is_the_number_to_check(self):
+        code = books(GET_LENGTH + "    Should Be True    ${elements_count} == 20\n")
+        for request_text in ("Get the titles of all books on https://x.test\nExpected: the page lists 20 books",
+                             "Given I am on https://x.test\nWhen I get the titles of all books\nThen there are 20"):
+            assert shapes(code, request_text) == set()
+            assert READ_NOT_PERFORMED in shapes(code, request_text.replace("20", "30"))
+
+    def test_a_long_request_takes_no_time(self):
+        long = "Given a\n" + "Then b is c, and d is e\n" * 5000 + "1 " * 50000 + "\n" * 50000 + "expected " * 20000 + " " * 50000
+        started = time.perf_counter()
+        assert len(expectations(long)) == 10000
+        assert expectations("given " + "then click " * 20000) == []  # all on one line
+        assert time.perf_counter() - started < 5

@@ -34,7 +34,7 @@ def identified(*steps, label=LABEL, at=("id=kind",)):
                                     **({"option_label": label} if e["action"] == "select" and label is not None else {}))
             for i, e in enumerate(elements)}}
     out = identify_elements([dict(step) for step in (OPEN, *steps)], "pick 75%", run_tool=run_tool)
-    assert out["steps"] == out["plan_steps"]
+    assert out["steps"] == [{key: value for key, value in step.items() if key != "wait_for_value"} for step in out["plan_steps"]]
     return out["steps"][1:]
 
 

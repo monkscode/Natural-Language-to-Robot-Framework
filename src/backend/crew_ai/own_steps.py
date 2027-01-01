@@ -15,6 +15,9 @@ never asked for (owner, 28 Dec 2026): it then clicks the field's button itself, 
 the page answered the typing already, or the plan clicks that button next: `action: none`, the Enter goes and nothing takes
 its place. No button, or no proof that it worked: no `own_step`, the Enter stays.
 
+`hover_first` is no step of the browser AI: the click's element is shown only while the pointer is over this block (a delete
+cross in a list), so the test hovers it right above the click (`hovers_before_clicks`).
+
 An older browser-service sends neither key and drops the mark; an older NLRF does not know `none` and keeps the Enter.
 
 Referenced by: src/backend/crew_ai/element_identification.py (identify_elements)
@@ -154,3 +157,23 @@ def add_own_steps(steps: list[dict[str, Any]], ids: dict[int, str], merged: list
         replaces, added = changes.get(index, (False, None))
         out += [added] * (added is not None) + [step] * (not replaces)
     return out, list(dict.fromkeys(idle))
+
+
+def hovers_before_clicks(steps: list[dict[str, Any]], ids: dict[int, str], merged: list[dict[str, Any]],
+                         locator_mapping: dict[str, dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """{id of a merged click step: the `Hover` to put right above it}. The caller guards it, as `add_own_steps`."""
+    hovers: dict[int, dict[str, Any]] = {}
+    for index, element_id in ids.items():
+        entry, step = locator_mapping.get(element_id) or {}, steps[index]
+        block = entry.get("hover_first") if entry.get("found") else None
+        if not isinstance(block, str) or not block.strip() or _normalize_keyword(step.get("keyword")) not in _PLAIN_CLICKS:
+            continue
+        if not _plain(step):
+            logger.info("%s is shown only under the pointer, no hover inside a loop or a condition (signal: hover-not-added)", element_id)
+            continue
+        field = (step.get("element_description") or "").strip()
+        hovers[id(merged[index])] = _identified_from_entry({
+            "step_description": f"Move the pointer over the block that shows the {field}",
+            "element_description": f"block around the {field}", "keyword": "Hover"}, {"best_locator": block})
+        logger.info("%s is shown only under the pointer: a Hover above its click (signal: hover-added)", element_id)
+    return hovers

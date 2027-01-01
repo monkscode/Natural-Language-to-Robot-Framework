@@ -1,5 +1,5 @@
 """
-Unit tests for src.backend.core.url_utils — extract_domain.
+Unit tests for src.backend.core.url_utils — extract_domain and trim_address.
 
 Purpose: extract_domain normalises URLs to domain-only format for pattern
          matching and logging.  A regression means domains are incorrect,
@@ -16,7 +16,7 @@ Tests:
 """
 
 import pytest
-from src.backend.core.url_utils import extract_domain
+from src.backend.core.url_utils import extract_domain, trim_address
 
 
 class TestExtractDomain:
@@ -52,3 +52,20 @@ class TestExtractDomain:
     def test_malformed_url(self):
         """Clearly malformed URL → 'unknown'."""
         assert extract_domain("://broken") == "unknown"
+
+
+@pytest.mark.parametrize("found, address", [
+    ("https://x.test/a", "https://x.test/a"),
+    ("https://x.test/a.", "https://x.test/a"),
+    ("https://x.test:", "https://x.test"),
+    ("https://x.test:8080/", "https://x.test:8080/"),
+    ("https://x.test/a)", "https://x.test/a"),
+    ("https://x.test/a”", "https://x.test/a"),
+    ("https://x.test/a):", "https://x.test/a"),
+    ('https://x.test/a").', "https://x.test/a"),
+    ("https://x.test/wiki/Python_(language)", "https://x.test/wiki/Python_(language)"),
+    ("https://x.test/wiki/Python_(language)),", "https://x.test/wiki/Python_(language)"),
+    ("https://x.test/?a=1&b=(2)", "https://x.test/?a=1&b=(2)"),
+])
+def test_an_address_leaves_the_marks_of_its_sentence(found, address):
+    assert trim_address(found) == address

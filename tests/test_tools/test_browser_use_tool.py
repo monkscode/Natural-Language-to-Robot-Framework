@@ -11,8 +11,10 @@ All external calls are mocked; no browser-service or network required.
 """
 
 import inspect
+import re
 from unittest.mock import patch, MagicMock
 import pytest
+from src.backend.crew_ai import element_identification, own_steps
 from tools.browser_use_tool import BatchBrowserUseTool, BrowserUseAPI
 
 
@@ -101,6 +103,17 @@ def test_the_status_of_the_opened_page_is_passed_on(tool):
     found = [_found("elem_1", "id=go")]
     assert _run_tool(tool, found, page_status=404)["page_status"] == 404
     assert _run_tool(tool, found)["page_status"] is None
+
+
+def test_every_key_the_backend_reads_of_an_answer_is_passed_on(tool):
+    """`hover_first` was read by own_steps and dropped here: no test ever got its hover (31 Dec 2026). The keys are taken
+    from the code that reads them."""
+    source = inspect.getsource(element_identification) + inspect.getsource(own_steps)
+    read = set(re.findall(r'\bentry(?:\.get\(|\[)"(\w+)"', source)) | set(element_identification._ADDRESS_KEYS)
+    assert {"hover_first", "shown_text", "evidence", "tab"} <= read  # the pattern still finds them
+    sent = {**dict.fromkeys(read, "x"), "evidence": "none", "came_back": True, "element_id": "elem_1"}
+    mapping = _run_mapping(tool, [{**sent, "found": True}, {**sent, "found": False, "element_id": "elem_2"}])
+    assert {key for key in read if all(entry.get(key) != sent[key] for entry in mapping.values())} == {"found"}  # it writes its own
 
 
 def test_the_dialogs_nobody_answered_are_passed_on(tool):
@@ -280,6 +293,11 @@ class TestLocatorMappingFoundEntries:
     def test_the_words_of_a_picked_option_are_carried_only_when_sent(self, tool):
         mapping = _run_mapping(tool, [_found("elem_1", "id=kind", option_label="Set to 75%"), _found("elem_2", "id=x")])
         assert mapping["elem_1"]["option_label"] == "Set to 75%" and "option_label" not in mapping["elem_2"]
+
+    def test_the_shown_text_passes_through_only_when_sent(self, tool):
+        mapping = _run_mapping(tool, [_found("elem_1", "id=r2", shown_text="11012", shown_tail="2"), _found("elem_2", "id=x")])
+        assert (mapping["elem_1"]["shown_text"], mapping["elem_1"]["shown_tail"]) == ("11012", "2")
+        assert not {"shown_text", "shown_tail"} & set(mapping["elem_2"])
 
     def test_came_back_never_carried_on_a_not_found_entry(self, tool):
         result = _not_found("elem_1")

@@ -47,7 +47,7 @@ reported and never hollow.
   Get Attribute / Get Property count only a title, aria-label or alt literal,
   and only when they read that same attribute (`Get Attribute  [title="A Light
   in the Attic"]  title` is flagged; `Get Attribute  text="X"  href` is not).
-- VERIFY_WITHOUT_ASSERTION: the query says verify / check / confirm / ensure /
+- VERIFY_WITHOUT_ASSERTION: the query expects something (`expectations`) or says verify / check / confirm / ensure /
   validate / assert / make sure, and the test asserts nothing. A `check` that
   ticks a box ("check checkbox 1": its clause names a checkbox, box or radio and
   holds no that / if / whether / is / are) or means "check out" is an action.
@@ -116,6 +116,37 @@ _ACTION_Q = re.compile(
     r"\b(click|clicks|type|types|enter|enters|fill|fills|select|selects|search|searches|"
     r"press|presses|tap|taps|submit|submits|log ?in|login|sign ?in|hover|hovers|scroll|upload|drag|choose|"
     r"add|remove|delete|sort|filter|count)\b", re.IGNORECASE)
+
+# A written test case asks for a check without a verify word: behind "Expected:" or "Expected result:", and in the "Then"
+# of a Given / When / Then with the "And" after it. `expectations` is the one place that reads them.
+_EXPECTED_Q = re.compile(
+    r"\bexpected(?:\s+(?:results?|outcomes?|outputs?|behaviou?rs?)(?:\s+\d{1,3})?)?[*_]*\s*(?::|\s[-–—]\s)"
+    r"|(?:^[^\w\n]*expected\s+(?:results?|outcomes?|outputs?|behaviou?rs?)[*_ \t\r]*$)", re.IGNORECASE | re.MULTILINE)
+_LINE_START = r"^(?:[^\w\n]|\d)*"  # "  2. "; never over a line break: a page of empty lines would take minutes
+_GIVEN_WHEN = re.compile(_LINE_START + r"(?:given|when)\b", re.IGNORECASE | re.MULTILINE)
+_PART = re.compile(rf"(?:(?:{_LINE_START})|[,;.]\s+|(?<!and )(?=\bthen\b))(given|when|then|and|but)\b[,:]?", re.IGNORECASE | re.MULTILINE)
+# "Then I click Save": an action behind a "Then" is a step, as long as it says nothing about the page.
+_TAKES_A_STEP = re.compile(
+    r"(?:(?:i|we|you|he|she|they|the (?:user|customer|tester))\s+)?(?:(?:also|finally|again|now)\s+)?(?:" + _ACTION_Q.pattern
+    + r"|(?:open|go|navigate|visit|wait|close|log ?out|sign ?out|set|change|pick|switch|refresh|reload|accept|dismiss|clear|leave"
+    r"|move|use|tick|untick|check|mark|expand|download|edit|update|put|repeat|continue|return)s?\b)", re.IGNORECASE)
+_SAYS_WHAT_IS = re.compile(r"\b(?:is|are|was|were|has|shows|says|appears?|fails?|opens|contains|must|should)\b", re.IGNORECASE)
+# "The total must be 56", "The page should open": what must BE, never what the user has to do ("you must log in").
+_MUST_Q = re.compile(
+    r"\b(?:must|(should)|ha(?:s|ve) to)\s+(?:(?:not|still|now|only|also|already|no longer)\s+)*"
+    r"(be(?!\s+(?:filled|entered|typed|clicked|pressed|logged)\b)|have|show|say|come|stay|remain|open|contain|read|appear|equal|match"
+    r"|see|display|disappear|become|close|redirect|list|change|fail)\b",
+    re.IGNORECASE)
+# "You have to close the banner", "the user must be on page 2": with a person as its subject (not in "the page of the user") it
+# counts only when it says what he sees, what the page does with him, or how he "should" end up ("should be on the dashboard").
+_A_PERSON = re.compile(
+    r"(\b(?:of|to|by|for)\s+(?:(?:the|an?)\s+(?:\w+\s+)?(?=user|customer|tester))?)?\b(?:you|i|we|he|she|user|customer|tester)"
+    r"(?:['’]ll|\s+(?:will|may|first|then|also|now|still|only))*\s+$", re.IGNORECASE)
+_HE_SEES = re.compile(
+    r"(?:see|appear|disappear|be\s+(?:able\s+to|shown|displayed|visible|listed|redirected|taken|sent|brought|asked|told|warned|informed"
+    r"|notified))\b", re.IGNORECASE)
+_ENDS_UP = ("be", "have", "stay", "remain")
+_FIRST_LINE = re.compile(r"\s*([^\r\n]{0,500})")  # a bound: one line may hold thousands of "then"
 
 # Reader keywords, matched as a prefix of the normalised keyword name ("get text"
 # also covers "get texts", "get attribute" covers "get attribute names").
@@ -268,6 +299,43 @@ _VALUE_WAIT_HEAD = ("Run Keyword And Ignore Error", "Wait Until Keyword Succeeds
 _SECONDS = re.compile(r"\d+(?:\.\d+)?s")
 
 
+# The line robot_code_normalizer.wait_for_sent_requests writes above a click, and the script it names, once at the end of the
+# file: a person reads the test, not the script. The first call on a page only starts to follow what the page sends (every
+# fetch / XMLHttpRequest that is no GET or HEAD: those store nothing); from then on it waits until each has been answered
+# or is 5 s old. Leaving the page earlier cancels them, or shows the next page without them.
+# It also waits until the page has loaded or is 5 s old: before its script listens, "Add to cart" sends the bare form, and
+# the cart opens empty.
+REQUEST_WAIT = ("Run Keyword And Ignore Error", "Wait For Function", "${ALL_REQUESTS_ANSWERED}", "timeout=5s")
+TICK_KEYWORDS = ("Check Checkbox", "Uncheck Checkbox")
+REQUEST_WAIT_SCRIPT = """
+
+*** Variables ***
+# Used above: waits until the page has loaded and got its answers, so that no click comes too early or gets lost.
+${ALL_REQUESTS_ANSWERED}    () => {
+...    if (!window.nlrfSent) {
+...    const sent = window.nlrfSent = new Map(), asks = (method) => ['GET', 'HEAD'].includes(String(method || 'GET').toUpperCase());
+...    const { open } = XMLHttpRequest.prototype, call = window.fetch;
+...    XMLHttpRequest.prototype.open = function (method) {
+...    if (!asks(method)) { this.addEventListener('loadstart', () => sent.set(this, Date.now())); this.addEventListener('loadend', () => sent.delete(this)) }
+...    return open.apply(this, arguments) };
+...    window.fetch = function (to, how) {
+...    const answer = call.apply(this, arguments);
+...    if (asks((how || {}).method || (to || {}).method)) return answer;
+...    sent.set(answer, Date.now());
+...    return answer.finally(() => sent.delete(answer)) } }
+...    return (document.readyState == 'complete' || performance.now() > 5000) && ![...window.nlrfSent.values()].some((at) => Date.now() - at < 5000) }"""
+
+
+# The scripts of the two lines robot_code_normalizer.bring_drag_into_view writes above a drag: an element whose middle is not
+# what the window shows there comes into it. The target to the middle of the window, the item only as far as it must.
+TARGET_IN_VIEW = ("(e) => { const b = e.getBoundingClientRect(), at = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2); "
+                  "if (self != top || !e.contains(at)) e.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }) }")
+ITEM_IN_VIEW = TARGET_IN_VIEW.replace("'center'", "'nearest'")
+# The script of the line robot_code_normalizer.leave_number_boxes writes below a typed number.
+LEAVE_NUMBER_BOX = "(e) => { if (e.type == 'number') e.blur() }"
+OWN_SCRIPTS = (TARGET_IN_VIEW, ITEM_IN_VIEW, LEAVE_NUMBER_BOX)
+
+
 def held_check(check: tuple[str, ...]) -> tuple[str, ...]:
     """The cells of a check that must hold twice, one second apart and on a page that has loaded or is 5 s old: one
     picture that never comes must not hold a right test for a minute."""
@@ -275,9 +343,20 @@ def held_check(check: tuple[str, ...]) -> tuple[str, ...]:
             "document.readyState == 'complete' || performance.now() > 5000", "AND", *check)
 
 
+TRY_TICK = ("Wait Until Keyword Succeeds", "10s", "2s")
+
+
+def is_tried_tick(cells: list[str] | tuple[str, ...]) -> bool:
+    """True for a forced tick as robot_code_normalizer.try_ticks_again writes it. Every reader reads the tick inside: the cells
+    behind TRY_TICK."""
+    return tuple(cells[:3]) == TRY_TICK and len(cells) == 6 and cells[3] in TICK_KEYWORDS and cells[5] == "force=True"
+
+
 def is_value_wait(cells: tuple[str, ...]) -> bool:
-    """True for exactly the waits `add_value_waits` and `check_unread_texts` write. Not for the change-wait pair's
-    (`!=    ${x_before}[1]`)."""
+    """True for exactly the waits `add_value_waits`, `check_unread_texts` and `wait_for_sent_requests` write, and the lines of
+    `bring_drag_into_view` and `leave_number_boxes`. Not for the change-wait pair's (`!=    ${x_before}[1]`)."""
+    if cells == REQUEST_WAIT or (len(cells) == 3 and cells[0] == "Evaluate JavaScript" and cells[2] in OWN_SCRIPTS):
+        return True
     if len(cells) < 8 or cells[:2] != _VALUE_WAIT_HEAD or not _SECONDS.fullmatch(cells[2]) or cells[3] != "250ms":
         return False
     check = cells[4:8]
@@ -469,6 +548,8 @@ def _parse(code: str, unread: list[str] | None = None) -> tuple[dict[str, str], 
     for body, cells in statements:
         if tuple(cells) in ROW_CLICK_LINES or is_value_wait(tuple(cells)) or cells[-1] in (UNREAD_TEXT_MESSAGE, UNFOUND_MESSAGE):
             continue  # the framework's own lines: never the test's step
+        if is_tried_tick(cells):
+            cells = cells[len(TRY_TICK):]
         assigned: list[str] = []
         i = 0
         while i < len(cells) - 1 and _ASSIGN.match(cells[i]):
@@ -534,6 +615,27 @@ def norm_locator(locator: str) -> str:
     return locator
 
 
+def _split_calls(stmt: _Statement) -> list[_Statement]:
+    """The keywords a `Run Keywords` runs, split as Robot does: at each `AND`; without one every cell is a keyword of its own.
+    [] for any other line."""
+    if stmt.keyword != "run keywords":
+        return []
+    cuts = [-1, *(i for i, cell in enumerate(stmt.args) if cell == "AND"), len(stmt.args)]
+    calls = [stmt.args[start + 1:end] for start, end in zip(cuts, cuts[1:])] if len(cuts) > 2 else [(cell,) for cell in stmt.args]
+    return [_Statement((), _keyword_key(call[0]), call[1:], stmt.body) for call in calls if call]
+
+
+def _with_calls(stmts: list[_Statement]) -> list[_Statement]:
+    """The lines, with what a `Run Keywords` runs in its place. A `Run Keyword …` in it may catch the failure, or never run
+    its keyword: it is no line, and the `Run Keywords` stays, so that a rule that follows every line gives up there."""
+    lines: list[_Statement] = []
+    for stmt in stmts:
+        calls = _split_calls(stmt)
+        plain = [call for call in calls if not call.keyword.startswith("run keyword")]
+        lines += plain if calls and plain == calls else [stmt, *plain]
+    return lines
+
+
 def _is_assertion(stmt: _Statement) -> bool:
     if stmt.keyword in _RUN_STATE_KEYWORDS:
         return False
@@ -541,7 +643,9 @@ def _is_assertion(stmt: _Statement) -> bool:
         return True
     if stmt.keyword == "if":  # a one-line IF: the keyword of each branch, as in the block form
         starts = [1, *(i + (2 if arg == "ELSE IF" else 1) for i, arg in enumerate(stmt.args) if arg in ("ELSE", "ELSE IF"))]
-        return any(_is_assertion(_Statement((), _keyword_key(stmt.args[i]), stmt.args[i + 1:])) for i in starts if i < len(stmt.args))
+        ends = [i for i, arg in enumerate(stmt.args) if arg in ("ELSE", "ELSE IF")] + [len(stmt.args)]
+        branches = [_Statement((), _keyword_key(stmt.args[i]), stmt.args[i + 1:end]) for i, end in zip(starts, ends) if i < end]
+        return any(_is_assertion(line) for line in _with_calls(branches))
     return stmt.keyword.startswith("get ") and any(
         a.strip().lower() in _OPERATORS for a in stmt.args[:4])
 
@@ -801,9 +905,32 @@ def _clauses_after(matches: list[re.Match[str]], text: str) -> list[str]:
     return clauses
 
 
+def expectations(request: str) -> list[str]:
+    """What a written test case expects, one line each: the words behind an "Expected:", those from a "must be" on, and
+    those of each "Then" and the "And" after it. A "Then" only where a line begins with Given or When: elsewhere "then" is the next step ("then click Save")."""
+    said = [m.end() for m in _EXPECTED_Q.finditer(request)] + [
+        m.start() for m in _MUST_Q.finditer(request)
+        if (m[1] and m[2].lower() in _ENDS_UP) or _HE_SEES.match(request, m.start(2))
+        or not (who := _A_PERSON.search(request, max(0, m.start() - 40), m.start())) or who[1]]
+    thens = []
+    if _GIVEN_WHEN.search(request):
+        expects = False
+        for m in _PART.finditer(request):
+            word = m.group(1).lower()
+            expects = word == "then" or (expects and word in ("and", "but"))
+            if expects:
+                thens.append(m.end())
+
+    def lines(starts: list[int]) -> list[str]:
+        return [line for start in starts if re.search(r"\w", line := _FIRST_LINE.match(request, start).group(1))]
+    # "Expected: Login fails": what stands behind an "Expected:" is no step, whatever its first word.
+    return lines(said) + [line for line in lines(thens)
+                          if not (step := _TAKES_A_STEP.match(line)) or _SAYS_WHAT_IS.search(line, step.end())]
+
+
 def _verify_clauses(query: str) -> list[str]:
-    """What the query asks to verify: the words after each verify word."""
-    return _clauses_after(_verify_words(query), query)
+    """What the query asks to verify: the words after each verify word, and what it expects."""
+    return _clauses_after(_verify_words(query), query) + [line.lower() for line in expectations(query)]
 
 
 def _asks_for_a_whole_collection(query: str) -> bool:
@@ -886,19 +1013,22 @@ def _count_is_checked(query: str, variables: dict[str, str], stmts: list[_Statem
     return False
 
 
-def check_pass_quality(robot_code: str, user_query: str | None) -> list[Finding]:
+def check_pass_quality(robot_code: str, user_query: str | None, inside_calls: bool = True) -> list[Finding]:
     """Every pass-quality shape found in one generated test, one Finding per shape.
 
     Pure: two strings in, findings out, ordered as SHAPE_ORDER. An empty or None
-    query runs only the query-free rules.
+    query runs only the query-free rules. `inside_calls=False` does not look into `Run Keywords`.
     """
     query = (user_query or "").strip()
     request = _request_words(query)   # the words that can be instructions; `query` keeps the rest
     unread: list[str] = []
     variables, stmts = _parse(robot_code, unread)
+    if inside_calls:
+        stmts = _with_calls(stmts)
     found: dict[str, str] = {}
     is_read = bool(query) and bool(_READ_Q.search(request))
-    is_verify = bool(query) and bool(_verify_words(request))
+    expected = expectations(request)
+    is_verify = bool(_verify_words(request) or expected)
 
     if (is_read and not any(s.keyword.startswith(_READERS) for s in stmts)
             and not _count_is_checked(request, variables, stmts, page_count_notes(robot_code))):
@@ -922,7 +1052,7 @@ def check_pass_quality(robot_code: str, user_query: str | None) -> list[Finding]
                 found.setdefault(READ_LOCATOR_IS_THE_ANSWER, literals[0][:40])
             if _NUMERIC_ID.search(locator):
                 found.setdefault(FRAGILE_NUMERIC_ID, locator[:80])
-    asks_more = not query or bool(_READ_Q.search(request) or _VERIFY_Q.search(request)
+    asks_more = not query or bool(expected or _READ_Q.search(request) or _VERIFY_Q.search(request)
                                   or _ACTION_Q.search(request))
     if asks_more and all(s.keyword in _SETUP_ONLY for s in stmts):
         found[EMPTY_TEST] = ""
@@ -930,8 +1060,10 @@ def check_pass_quality(robot_code: str, user_query: str | None) -> list[Finding]
 
 
 def hollow_shapes(robot_code: str, user_query: str | None) -> set[str]:
-    """The hollow shapes (never FRAGILE_NUMERIC_ID) of one test."""
-    return {f.shape for f in check_pass_quality(robot_code, user_query) if f.hollow}
+    """The hollow shapes (never FRAGILE_NUMERIC_ID) of one test. A check or a read that stands only inside `Run Keywords` is no
+    evidence: the rewrites that cure a check that cannot fail (an element never found, a hidden message, an empty list) do not
+    look in there."""
+    return {f.shape for inside in (True, False) for f in check_pass_quality(robot_code, user_query, inside) if f.hollow}
 
 
 # The user-facing sentences of the History drawer's "Suggestion" block, one per

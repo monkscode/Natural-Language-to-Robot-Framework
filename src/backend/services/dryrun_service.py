@@ -50,16 +50,30 @@ from src.backend.core.config import settings
 from src.backend.core.workflow_metrics import calculate_crewai_cost
 from src.backend.crew_ai.robot_code_normalizer import (
     add_value_waits,
+    bring_drag_into_view,
+    check_dialog_message,
+    check_download_name,
+    check_lost_numbers,
+    check_texts_as_shown,
     check_unread_texts,
     click_to_download,
     drop_empty_names,
+    drop_made_up_numbers,
     drop_one_element_reads,
     ensure_browser_timeout,
+    fit_plan_expressions,
+    follow_gone_entries,
+    follow_jumps,
+    guard_collected_lists,
     insert_change_waits,
+    leave_number_boxes,
     link_secret_fields,
+    look_for_messages,
     make_upload_file,
     normalize_robot_code,
     read_box_states,
+    read_chosen_options,
+    read_download_answer,
     read_short_numbers,
     refuse_unfound_checks,
     remove_change_waits,
@@ -80,19 +94,31 @@ from src.backend.crew_ai.robot_code_normalizer import (
     rewrite_typed_value_reads,
     rewrite_visibility_checks_to_wait,
     strip_redundant_css_prefix,
+    try_ticks_again,
     type_planned_texts,
+    use_drag_target,
+    wait_for_sent_requests,
 )
 from src.backend.crew_ai.element_identification import (
     awaited_values,
     box_locators,
     checked_without_words,
+    chosen_numbers,
+    dialog_messages,
+    download_names,
+    drag_targets,
     example_upload,
+    gone_entries,
+    jumps,
+    messages_to_see,
+    numbers_of_the_request,
     text_fields,
+    texts_as_shown,
     typed_texts,
     waits_until_gone,
     words_to_demand,
 )
-from src.backend.crew_ai.plan_check import only_adds, plan_misses, summary, unset_names
+from src.backend.crew_ai.plan_check import numbers_to_check, plan_misses, summary, unset_names, what_it_changed
 from src.backend.crew_ai.provider_retry import CUT_ANSWER
 from src.backend.core.artifact_store import get_artifact_store, make_shared_dir
 from src.backend.core.provider_errors import friendly_provider_error, friendly_setup_error
@@ -245,8 +271,8 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
       Strategy 3 — raw JSON {"code": "..."} → code, else raw output as-is
       a code that is not a string ({"code": null}) raises ValueError, then: escaped-newline/tab fix (only when the code holds no real newline; edge whitespace ignored) → normalize_robot_code → strip_redundant_css_prefix →
             Settings-block trim → closing-fence cut → trailing-empty-line strip → trailing-JSON-artifact strip →
-            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → click_to_download → make_upload_file → read_box_states → rewrite_select_text_reads →
-            rewrite_typed_value_reads → rewrite_text_checks_whole_word → read_loop_texts → rewrite_check_expressions → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → drop_one_element_reads → rewrite_should_be_true_messages → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → refuse_unfound_checks → check_unread_texts → add_value_waits → rewrite_secret_fills → ensure_browser_timeout.
+            rewrite_visibility_checks_to_wait → rewrite_keyword_names → link_secret_fields → type_planned_texts → use_drag_target → click_to_download → check_download_name → read_download_answer → make_upload_file → read_box_states → rewrite_select_text_reads → read_chosen_options →
+            rewrite_typed_value_reads → check_lost_numbers → rewrite_text_checks_whole_word → read_loop_texts → rewrite_check_expressions → drop_made_up_numbers → read_short_numbers → drop_empty_names → rewrite_empty_loop_checks → guard_collected_lists → drop_one_element_reads → rewrite_should_be_true_messages → fit_plan_expressions → follow_gone_entries → follow_jumps → rewrite_row_click_loops → rewrite_opening → rewrite_dialog_lines → check_dialog_message → refuse_unfound_checks → check_unread_texts → leave_number_boxes → look_for_messages → add_value_waits → check_texts_as_shown → bring_drag_into_view → wait_for_sent_requests → try_ticks_again → rewrite_secret_fills → ensure_browser_timeout.
 
     `secret_fields` (`RunCrewResult.secret_fields`, #166): the plan's typing steps on found fields; () links
     nothing, so the code comes out exactly as before.
@@ -263,31 +289,34 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
 
     # Two reads that cannot see what the test just did to the element (see
     # robot_code_normalizer): `Get Text` on a <select> the test just set returns
-    # every option, so its Should Contain cannot fail (q08); `Get Attribute …
+    # every option, so its Should Contain cannot fail (q08), and so is a quantity the page holds in a drop-down; `Get Attribute …
     # value` after typing, or after a click that let a script fill the field, returns the initial value (N1).
+    # Then the number behind a checked name gets its own check ("Clark Evans, 18"), in the form the next rule reads.
     # Then a text check on a Get Text read becomes a whole-word, any-letter-case
     # Should Match Regexp — after the select rewrite, which must see the
     # select's Should Contain first. In a loop of tries, which that rule cannot follow, the text is found whatever
     # kind of space the page writes.
     # Then a check's expression or pattern that Robot hands Python as something else is repaired (before the
     # rules below, which read expressions).
-    # Then the prompt's number line learns that 12k is no 12.
+    # Then a calculation with a number of the writer's own for a page that has none loses it, and the prompt's number line learns that 12k is no 12.
     # Then a declared name without a value that a check reads loses its row, so the check fails instead of passing on nothing.
     # Then the empty-loop guard: a positive check inside a FOR over a Get Elements
     # list gets one Should Not Be Empty line. It runs after those so that, on generation,
-    # the rewrites above see the code exactly as they did before it existed.
+    # the rewrites above see the code exactly as they did before it existed. A list that a loop collects gets the same line.
     # Then a read of one element right above the loop that looks for the same text in all of them goes: on a list it can
     # only stop the test.
     # Same place as the visibility rewrite, for the same reason: every repair
     # round passes through here too. After the empty-loop guard, a `Should Be True` on a bare
     # `$name` gets a `msg=` cell that shows the value it checked (Robot shows none for `$name`).
+    # Then an expression of the plan reads the form the page has, an entry that must be gone is known by its words, and a jump on the page by the last piece of its address.
     # Then a FOR whose IF clicks the matching row and breaks gets a flag, so the test fails when no
     # row was clicked (#222); after the message rule so every rule above sees the code as before.
     # Then the first page step of a test without a page becomes New Browser headless, New Context 1920x1080, New Page.
     # Then a test keeps one answer for each dialog, a check that an element which was never found is gone stops the test, and a text the plan checks without naming its words must not be empty;
-    # a message must hold the words the page showed.
-    # Then a count, a list or an awaited text that a check compares gets a never-failing wait above its read; last, so it
-    # copies the comparison as the rules above left it.
+    # a message must hold the words the page showed, and one the plan names must be seen, not only stand in the page. A number box
+    # is left before that look: some pages show their message only then.
+    # Then a count, a list, an awaited text or one behind an action that a check compares gets a never-failing wait above its read; last, so it
+    # copies the comparison as the rules above left it. Then a planned text is asked for as the page shows it. Then a drag gets both its ends into the window. Then a click waits for what the click before it sent.
     # All of them are optional and skip-only, so one that raises costs only its own rewrite,
     # never the generation.
     # The very last: a typed `{{NAME}}` org secret becomes `Fill Secret … %NLRF_SECRET_NAME`
@@ -297,32 +326,52 @@ def extract_and_normalize_robot_code(task_output, secret_fields=(), plan_steps=(
     # Then the field the plan typed a secret into is typed as that secret,
     # whatever the LLM wrote there (#166), so every later rewrite sees the secret form.
     # Then a field typed from a name nothing sets gets the plan's own text, a file the plan does not name is made by the
-    # test, and a box the plan names is read as it stands now. A `Download` of an element becomes a click.
+    # test, and a box the plan names is read as it stands now. A `Download` of an element becomes a click,
+    # its file is compared with the name the request asks for, and the size is read from the file.
+    # A drag gets the address of the element to drop on, a dialog's message is compared with the plan's words, and a
+    # forced tick is tried again until it takes.
     for name, rewrite in (("rewrite_keyword_names", rewrite_keyword_names),
                           ("link_secret_fields", lambda code: link_secret_fields(code, secret_fields)),
                           ("type_planned_texts",
                            lambda code: type_planned_texts(code, typed_texts(plan_steps), unset_names)),
+                          ("use_drag_target", lambda code: use_drag_target(code, drag_targets(plan_steps))),
                           ("click_to_download", lambda code: click_to_download(
                               code, [step["locator"] for step in plan_steps if step.get("found") and step.get("locator")])),
+                          ("check_download_name", lambda code: check_download_name(code, download_names(plan_steps))),
+                          ("read_download_answer", read_download_answer),
                           ("make_upload_file", lambda code: make_upload_file(code, example_upload(plan_steps))),
                           ("read_box_states", lambda code: read_box_states(code, box_locators(plan_steps))),
                           ("rewrite_select_text_reads", rewrite_select_text_reads),
+                          ("read_chosen_options", lambda code: read_chosen_options(code, chosen_numbers(plan_steps))),
                           ("rewrite_typed_value_reads", lambda code: rewrite_typed_value_reads(code, text_fields(plan_steps))),
+                          ("check_lost_numbers", lambda code: check_lost_numbers(code, numbers_to_check(code, plan_steps))),
                           ("rewrite_text_checks_whole_word", rewrite_text_checks_whole_word),
                           ("read_loop_texts", read_loop_texts),
                           ("rewrite_check_expressions", rewrite_check_expressions),
+                          ("drop_made_up_numbers", lambda code: drop_made_up_numbers(code, numbers_of_the_request(plan_steps))),
                           ("read_short_numbers", read_short_numbers),
                           ("drop_empty_names", drop_empty_names),
                           ("rewrite_empty_loop_checks", rewrite_empty_loop_checks),
+                          ("guard_collected_lists", guard_collected_lists),
                           ("drop_one_element_reads", drop_one_element_reads),
                           ("rewrite_should_be_true_messages", rewrite_should_be_true_messages),
+                          ("fit_plan_expressions", fit_plan_expressions),
+                          ("follow_gone_entries", lambda code: follow_gone_entries(code, gone_entries(plan_steps))),
+                          ("follow_jumps", lambda code: follow_jumps(code, jumps(plan_steps))),
                           ("rewrite_row_click_loops", rewrite_row_click_loops),
                           ("rewrite_opening", rewrite_opening),
                           ("rewrite_dialog_lines", rewrite_dialog_lines),
+                          ("check_dialog_message", lambda code: check_dialog_message(code, dialog_messages(plan_steps))),
                           ("refuse_unfound_checks", lambda code: refuse_unfound_checks(code, waits_until_gone(plan_steps))),
                           ("check_unread_texts", lambda code: check_unread_texts(
                               code, checked_without_words(plan_steps), words_to_demand(plan_steps))),
+                          ("leave_number_boxes", lambda code: leave_number_boxes(code, messages_to_see(plan_steps))),
+                          ("look_for_messages", lambda code: look_for_messages(code, messages_to_see(plan_steps))),
                           ("add_value_waits", lambda code: add_value_waits(code, awaited_values(plan_steps))),
+                          ("check_texts_as_shown", lambda code: check_texts_as_shown(code, texts_as_shown(plan_steps))),
+                          ("bring_drag_into_view", bring_drag_into_view),
+                          ("wait_for_sent_requests", wait_for_sent_requests),
+                          ("try_ticks_again", try_ticks_again),
                           ("rewrite_secret_fills", rewrite_secret_fills)):
         try:
             robot_code = rewrite(robot_code)
@@ -712,7 +761,7 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
     lacks (`plan_check.plan_misses`) goes to ONE repair, together with the dryrun's errors if there are any, and inside
     the same MAX_DRYRUN_FIXES budget: it adds nothing to the most model calls a generation can cost. A test that passed
     the dryrun is only replaced by one that passes too, lacks less, still holds its every line and takes no action of the
-    plan once more than the plan does (`plan_check.only_adds`).
+    plan once more than the plan does (`plan_check.what_it_changed`).
     What is still missing at the end is delivered, with one WARNING. `user_query`: the request; when it asks for a check
     and the test makes none at all, that is one more thing the test lacks.
 
@@ -912,10 +961,11 @@ def validate_and_repair(run_id, robot_code, model_provider, model_name, progress
                     break
                 # The finished test is asked first (there the chain has mended what the model copied wrongly), then the
                 # model's own answer: a check it adds can make the chain change a line above (a select's `Get Text`).
-                if good is not None and not (only_adds(_handed(good[0]), _handed(new_code), plan_steps)
-                                             or only_adds(_handed(good[0]), _written_code(task_output), plan_steps)):
+                if (good is not None and (changed := what_it_changed(_handed(good[0]), _handed(new_code), plan_steps))
+                        and what_it_changed(_handed(good[0]), _written_code(task_output), plan_steps)):
                     logger.info("🔬 Plan check: run_id=%s the repair changed more than what was missing — the test that passed "
-                                "before it is delivered (signal: plan-check-repair-refused)", run_id)
+                                "before it is delivered (signal: plan-check-repair-refused). First difference, a line that %s",
+                                run_id, redact_secrets(changed)[:200])
                     break
                 code = new_code
     except Exception as e:

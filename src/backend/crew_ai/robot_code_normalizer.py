@@ -35,14 +35,15 @@ Runs AFTER the Code Assembler returns. Complements the prompt guidance in
 `library_context/browser_context.py` as a belt-and-suspenders guarantee, since
 the LLM occasionally ignores prompt rules.
 
-The same cleanup step also applies twenty-four smaller deterministic rules defined
+The same cleanup step also applies thirty-five smaller deterministic rules defined
 here: `ensure_browser_timeout`, `strip_redundant_css_prefix`,
 `rewrite_visibility_checks_to_wait`, `rewrite_keyword_names`, `rewrite_select_text_reads`,
 `rewrite_typed_value_reads`, `rewrite_text_checks_whole_word`, `read_loop_texts`, `rewrite_check_expressions`, `read_short_numbers`,
 `drop_empty_names`,
-`rewrite_empty_loop_checks`, `drop_one_element_reads`,
-`rewrite_should_be_true_messages`, `rewrite_row_click_loops`, `rewrite_opening`, `rewrite_dialog_lines`, and with the plan
-`type_planned_texts`, `click_to_download`, `refuse_unfound_checks`, `make_upload_file`, `read_box_states`, `check_unread_texts` and `add_value_waits`.
+`rewrite_empty_loop_checks`, `guard_collected_lists`, `drop_one_element_reads`,
+`rewrite_should_be_true_messages`, `fit_plan_expressions`, `rewrite_row_click_loops`, `rewrite_opening`, `rewrite_dialog_lines`, and with the plan
+`type_planned_texts`, `click_to_download`, `read_download_answer`, `refuse_unfound_checks`, `make_upload_file`, `read_box_states`, `check_unread_texts`, `add_value_waits`, `check_texts_as_shown`, `wait_for_sent_requests`,
+`use_drag_target`, `bring_drag_into_view`, `leave_number_boxes`, `follow_gone_entries`, `follow_jumps`, `check_lost_numbers`, `drop_made_up_numbers`, `check_download_name`, `check_dialog_message` and `try_ticks_again`.
 The org-secret rules have their own section: `link_secret_fields` (right after the keyword names, #166),
 `rewrite_secret_fills` (last, #131), `restore_secret_placeholders` (for the repair LLM) and
 `typed_secret_names` (the workflow's secret-not-typed signal).
@@ -53,7 +54,8 @@ browser-service marked as changed by an earlier action, and
 `remove_change_waits` is its exact inverse. `insert_change_waits` runs after
 generation and after every dryrun repair; `remove_change_waits` hands the repair
 LLM and the learning system the test without the pair. `remove_row_click_guard`
-does the same for the three lines `rewrite_row_click_loops` writes and for the waits of `add_value_waits` and `check_unread_texts`.
+does the same for the three lines `rewrite_row_click_loops` writes and for the waits of `add_value_waits`, `check_unread_texts`
+and `wait_for_sent_requests`.
 `demanded_words` tells the user's page which words of a message `check_unread_texts` took from the page.
 `remove_tab_switches` hands learning the test without the lines that move it to another tab.
 `note_page_counts` runs last of all, on the finished test: a comment above each
@@ -81,7 +83,7 @@ import re
 import sys
 import tokenize
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from keyword import iskeyword
@@ -89,17 +91,25 @@ from keyword import iskeyword
 from src.backend.core.pass_quality import (
     _COUNTERS,
     _OPERATORS,
+    ITEM_IN_VIEW,
+    LEAVE_NUMBER_BOX,
     PAGE_COUNT_NOTE,
+    REQUEST_WAIT,
+    REQUEST_WAIT_SCRIPT,
     ROW_CLICK_CHECK,
     ROW_CLICK_FLAG,
     ROW_CLICK_FLAG_OFF,
     ROW_CLICK_FLAG_ON,
     ROW_CLICK_LINES,
+    TARGET_IN_VIEW,
+    TICK_KEYWORDS,
+    TRY_TICK,
     UNFOUND_MESSAGE,
     UNREAD_TEXT_MESSAGE,
     _whole_numbers,
     check_pass_quality,
     held_check,
+    is_tried_tick,
     is_value_wait,
     norm_locator,
 )
@@ -917,13 +927,15 @@ def _parse_step(line_no: int, line: str, eol: str) -> _Step | None:
         first += 1
     if first == len(cells):
         return None
+    if not first and is_tried_tick([parts[i].strip() for i in cells]):
+        first = len(TRY_TICK)  # the step is the tick inside
     head = parts[cells[first]].strip()
     if re.match(r"[$@&%]\{", head):
         return None  # a nested or item assignment target: Robot assigns it, so its name is not a keyword
     setting = head.startswith("[") and head.endswith("]")
     return _Step(
         line_no=line_no, parts=parts, eol=eol, assigns=assigns,
-        scalar_assign=first == 1 and parts[cells[0]].lstrip().startswith("${"),
+        scalar_assign=len(assigns) == 1 and parts[cells[0]].lstrip().startswith("${"),
         keyword_idx=None if setting else cells[first],
         keyword=head.lower() if setting else _canon_keyword(head),
         prefix="" if setting else _keyword_prefix(head),
@@ -1515,6 +1527,39 @@ def rewrite_select_text_reads(robot_code: str) -> str:
     )
 
 
+# Behind the address of a drop-down: its chosen option. One with several choices stays the whole list: `Get Text` stops at two.
+CHOSEN_OPTION = " >> css=:scope[multiple], :scope:not([multiple]) option:checked"
+
+
+def read_chosen_options(robot_code: str, numbers) -> str:
+    """Read the chosen option of a drop-down whose number the plan checks (`numbers`, element_identification.chosen_numbers):
+
+        ${quantity}=    Get Text    ${quantity_locator} >> css=:scope[multiple], :scope:not([multiple]) option:checked
+
+    `Get Text` on the drop-down gives "1 2 3 … 15", so "the quantity is 1" passed with 5 in the box. Not `Get Selected
+    Options`, which gives a list: `Should Contain` then wants the whole option, and "Qty: 1" is no "1".
+    Changed: a read whose first check wants that number. Left alone: a check that a number is not there, templated tests,
+    user keywords, files with a TRY or an own `Get Text`, and that the reader refuses. Idempotent."""
+    suite = _parse_suite(robot_code) if robot_code and numbers else None
+    if suite is None:
+        return robot_code
+    wanted = {(_change_wait_key(locator), number) for locator, number in numbers}
+    rewrites = {}
+    for test in suite.tests:
+        steps, paths = test.steps, None if _is_templated(test) else _block_paths(test.steps)
+        if paths is None:
+            continue
+        resolved = _follow(test, suite.variables)
+        for i, step in enumerate(steps):
+            check = _text_check(steps, resolved, paths, i)
+            if (check and check[2] and _needs_a_text(check[0], check[2])
+                    and any(_change_wait_key(resolved[i][0]) == key and _holds_for(check[0], check[2], number) for key, number in wanted)):
+                at = step.arg_idx[0]
+                rewrites[step.line_no] = "".join([*step.parts[:at + 1], CHOSEN_OPTION, *step.parts[at + 1:]]) + step.eol
+    return _apply_rewrites(robot_code, suite, rewrites, _TEXT_CHECK_GUARD, "Chosen option", "read(s)",
+                           "read the chosen option (signal: chosen-option)")
+
+
 # Keywords that write a field's value AND fail on an element that is not a field
 # (measured, Browser 19.14.2: each raises "Element is not an <input>, <textarea>,
 # <select> or [contenteditable]" on a <div value>, <li value> or custom element).
@@ -1625,7 +1670,7 @@ def rewrite_typed_value_reads(robot_code: str, fields=()) -> str:
     *** Variables *** entry through another variable, hold a scoped `Set …
     Variable`, `Import Variables`, `Import Resource`, `Set Selector Prefix` or
     `VAR` anywhere, hold a `$` that starts no variable (but `$name` on a `Should Be True` line), an escaped `\\${`, any
-    `%` or any backslash but a `\\#`'s and `_ANY_SPACE`'s, or name Fill Secret or Type Secret in any cell (a
+    `%` or any backslash but a `\\#`'s, `_ANY_SPACE`'s and `_PART_GAP`'s, or name Fill Secret or Type Secret in any cell (a
     step, a wrapper's argument, a keyword definition or a setting; matched as
     Robot matches keyword names, case-folded, so any prefix counts: a library
     name or alias, a BDD word): Browser takes a secret as `$name`, `%NAME` or
@@ -1647,7 +1692,7 @@ def rewrite_typed_value_reads(robot_code: str, fields=()) -> str:
     # `\#` is only the text `#` (normalize_robot_code writes it); a backslash before it stays a backslash here.
     unconditioned = _CONDITION_LINE_RE.sub(lambda line: re.sub(r"\$(?=[A-Za-z_])", "", line[0]), robot_code)
     if (_BARE_OR_ESCAPED_DOLLAR_RE.search(unconditioned) or "%" in robot_code
-            or "\\" in robot_code.replace("\\#", "#").replace(_ANY_SPACE[:-1], " ")):
+            or "\\" in robot_code.replace("\\#", "#").replace(_ANY_SPACE[:-1], " ").replace(_PART_GAP, " ").replace(_NOT_BEHIND_A_WORD, "")):
         return robot_code  # a secret form ($name, %NAME) or a Robot escape that builds one: the read would log it
     if _names_secret_keyword(robot_code) or _SECRET_PLACEHOLDER_RE.search(robot_code):
         # Fill Secret / Type Secret, whatever its arguments — or a `{{NAME}}` placeholder that the secret rewrite
@@ -1690,26 +1735,140 @@ _MAYBE_SPACE = _ANY_SPACE[:-1] + "*"
 _AMOUNT_RE = re.compile(r"([$\u00a2-\u00a5\u0e3f\u20a0-\u20c0])\s*([0-9]+(?:[.,][0-9]+)*?)(?:[.,]00)?(?![.,]?[0-9])")
 _NO_CENTS = "(?:[.,]00?)?(?![.,]?[0-9])"  # "$1698.0" is a float a page printed
 
+# A whole number of five digits or more: pages write 299792458 as "299 792 458". Not a date, a code, a phone number.
+_LONG_NUMBER_RE = re.compile(r"(?<![\w.,/:#+-])([1-9][0-9]{4,})(?![\w/:-]|[.,][0-9])")
+_ONE_SPACE = _ANY_SPACE[:-1]
+_NOT_BEHIND_A_GROUP, _NOT_BEFORE_A_GROUP = f"(?<![0-9]{_ONE_SPACE})", f"(?!{_ONE_SPACE}[0-9][0-9][0-9])"
+
+
+# A word with a hyphen between letters ("thank-you", "e-mail"): a page may write a space there. Not a code (A-12, AB-CD), a file
+# name, an address or a part of one. The other way round is left alone: "Smith Jones" is not Smith-Jones.
+_JOINED_WORD_RE = re.compile(r"(?<![^\s\"'“‘«(])[^\W\d_]+(?:-[^\W\d_]+)+(?=[\s\"'”’»),;:!?]|\.(?!\w)|$)")
+_HYPHEN = f"(?:-|{_ANY_SPACE})"
+
 
 def _is_word_char(char: str) -> bool:
     return char.isalnum() or char == "_"
 
 
-def _whole_word_pattern(literal: str) -> str:
-    """`(?i)` + a not-a-word-before guard + the literal with its metacharacters as one-character classes and its spaces
-    as `_ANY_SPACE` + a not-a-word-after guard; each guard only on a side where the literal itself ends in a word
-    character. An amount (_AMOUNT_RE) may have a space behind its sign and `.00` behind its number, and no other decimals."""
+def _spelled(literal: str) -> str:
+    """The literal with its metacharacters as one-character classes and its spaces as `_ANY_SPACE`. An amount
+    (_AMOUNT_RE) may have a space behind its sign and `.00` behind its number, and no other decimals. A long whole number
+    (_LONG_NUMBER_RE) may have one space between its groups of three, and no fourth group beside them. A hyphen inside a
+    word (_JOINED_WORD_RE) may be a space."""
     def spelled(text: str) -> str:
-        return "".join(_ANY_SPACE if c.isspace() else f"[{c}]" if c in _CLASS_ESCAPED else c for c in text)
+        loose = {i for word in _JOINED_WORD_RE.finditer(text) if not word[0].isupper()
+                 for i in range(*word.span()) if text[i] == "-"}
+        return "".join(_ANY_SPACE if c.isspace() else _HYPHEN if i in loose else f"[{c}]" if c in _CLASS_ESCAPED else c
+                       for i, c in enumerate(text))
+
+    def worded(text: str) -> str:
+        parts = _LONG_NUMBER_RE.split(text)  # every second one is such a number
+        parts[1::2] = [f"(?:{number}|{_NOT_BEHIND_A_GROUP}{f'{int(number):,}'.replace(',', _ONE_SPACE)}{_NOT_BEFORE_A_GROUP})"
+                       for number in parts[1::2]]
+        parts[::2] = map(spelled, parts[::2])
+        return "".join(parts)
 
     body, at = "", 0
     for amount in _AMOUNT_RE.finditer(literal):
-        body += spelled(literal[at:amount.start()] + amount[1]) + _MAYBE_SPACE + spelled(amount[2]) + _NO_CENTS
+        body += worded(literal[at:amount.start()] + amount[1]) + _MAYBE_SPACE + spelled(amount[2]) + _NO_CENTS
         at = amount.end()
-    body += spelled(literal[at:])
+    return body + worded(literal[at:])
+
+
+def _whole_word_pattern(literal: str, body: str = "") -> str:
+    """`(?i)` + a not-a-word-before guard + the literal (_spelled, or `body` in its place) + a not-a-word-after guard; each
+    guard only on a side where the literal itself ends in a word character."""
     head = f"(?<!{_WORD_CLASS})" if _is_word_char(literal[0]) else ""
     tail = f"(?!{_WORD_CLASS})" if _is_word_char(literal[-1]) else ""
-    return "(?i)" + head + body + tail
+    return "(?i)" + head + (body or _spelled(literal)) + tail
+
+
+# What may stand between two parts of a planned text on the page, and which of its words may be missing there. Not "in",
+# "on", "at", "to", "from", "with", "is": without them the parts can say something else ("on" of "lights on and off").
+_PART_MARKS = ",;:|•·"
+_PART_GAP = rf"[\\s{_PART_MARKS}]+"
+_PART_WORDS = ("the", "by", "of", "and")
+_OWN_GAP = re.escape(_PART_GAP.replace("\\\\", "\\"))
+_OWN_GAP_RE = re.compile(rf"{_OWN_GAP}(?:\(\?:(?:{'|'.join(_PART_WORDS)}){_OWN_GAP}\)\?)*")
+_APART_RE = re.compile(r"[\n\t;|•·]")
+_LINE_START_RE = re.compile(r"(?:^|[\n\t;|•·])[^\S\n\t]*$")
+# "Status" is not the label of "Last status: Active", nor "Price" of "Old price: 20".
+_NOT_BEHIND_A_WORD = r"(?<!\\w[^\\S\\n])"
+_LINE_END_RE = re.compile(rf"[^\S\n\t]*(?:$|[\n\t.!?(){_PART_MARKS}])")
+_LONGEST_SHOWN = 2000
+# "5" is not the 5 of "1.5", "-5", "5,000" or "5.50".
+_NUMBER_STARTS, _NUMBER_ENDS = "(?<![.,−-])", "(?![.,]?[0-9])"
+
+
+def _is_sure_cut(left: str, gap: str, right: str) -> bool:
+    """Does the page itself set the two parts apart, and do they belong together? A label and what stands behind its colon do
+    ("Total: 5"). Two texts on two lines do when neither is a single word or a bare number, which could be the value or the
+    label of a third one ("Paid / No / Errors / 3"); a code with a letter and a digit is no such word."""
+    if left[-1].isdigit() and right[0].isdigit():
+        return False
+    named = [any(c.isalpha() for c in part) for part in (left, right)]
+    if re.match(r"\s*:", gap):
+        return named[0]
+    return _APART_RE.search(gap) is not None and all(named) and all(
+        " " in part or any(c.isdigit() for c in part) for part in (left, right))
+
+
+def _has_base(number: str, base: str) -> bool:
+    """Is it a number that can be written with this base, 1101 with a small 2, D with a small 16? Letters only with 16: "CO" is
+    not CO2, "B" not B12."""
+    if not re.fullmatch("[0-9]+" if base != "16" else "[0-9A-Fa-f]+", number) or not re.fullmatch("[2-9]|[12][0-9]|3[0-6]", base):
+        return False
+    return all(int(digit, 16) < int(base) for digit in number)
+
+
+def shown_as(value: str, text: str, tail: str = "") -> tuple[str, ...] | None:
+    """(the pattern, the parts of `value` it asks for, in order) when the page's `text` holds the planned value in another
+    form; None when it holds the value as it is, or when nothing sure can be said: then the check stays as it is.
+
+    In parts: "The Hound of the Baskervilles by Arthur Conan Doyle" on a page with the title above the author. All words in
+    their order; at a cut the page has a colon, a line break or a mark (_is_sure_cut), no other word, none in front of it on its line, and at most words of
+    _PART_WORDS are missing. The pattern still matches the whole value. No cut
+      - where a word stands between: "Order 5 is not shipped", "5 items were removed from the cart";
+      - beside a bare number or a single word, but at a colon: in "Users / 2 / Items / 5" nothing says "2 items";
+      - at a line break when a part is only a piece of its line: "Qty 2 left" above "Items per page".
+    With a base (`tail`, _has_base): 1101 with a small 2 behind it reads "11012".
+    shortcut: _PART_WORDS are English; upgrade when a plan in another language needs one.
+    """
+    value = " ".join(value.split())
+    if not value or len(text) > _LONGEST_SHOWN or _NOT_IN_TEXT_CHECK_RE.search(value):
+        return None
+    if re.search(_whole_word_pattern(value).replace("\\\\", "\\"), text):
+        return None
+    first, last = _NUMBER_STARTS if value[0].isdigit() else "", _NUMBER_ENDS if value[-1].isdigit() else ""
+    if tail:
+        form = _whole_word_pattern(value, f"{first}{_spelled(value)}(?:{tail})?{last}"), value
+        return form if _has_base(value.replace(" ", ""), tail) else None
+    words = [(m.end() - len(m[0].lstrip(_PART_MARKS)), m.start() + len(m[0].rstrip(_PART_MARKS))) for m in re.finditer(r"\S+", value)]
+    kept = [(a, b) for a, b in words if a == 0 or b == len(value) or a < b and value[a:b] not in _PART_WORDS]
+    if len(kept) < 2 or kept[0][0] > 0 or kept[-1][1] < len(value):
+        return None  # it begins or ends with a mark
+    first = _NOT_BEHIND_A_WORD + first
+    joins = []  # between two words: as the value writes it, and as a cut
+    for (_, end), (start, stop) in pairwise(kept):
+        small = [value[a:b] for a, b in words if end <= a < b <= start]
+        # "by by": were each free to be missing, a page full of them would fit in endless ways, in the test too.
+        doubled = len({*small, value[start:stop].split("-")[0].casefold()}) <= len(small)
+        joins.append((_spelled(value[end:start]), _PART_GAP + "".join(
+            f"{word}{_PART_GAP}" if doubled else f"(?:{word}{_PART_GAP})?" for word in small)))
+    # Atomic, each gap with its word: a space is both, and trying the two at every word doubled the time with each.
+    either = first + _spelled(value[:kept[0][1]]) + "".join(
+        f"(?>(?:{whole}|(?P<g{i}>{cut})){_spelled(value[a:b])})" for i, ((whole, cut), (a, b)) in enumerate(zip(joins, kept[1:]))) + last
+    for match in re.finditer(_whole_word_pattern(value, either).replace("\\\\", "\\"), text):
+        cuts = [i for i in range(len(joins)) if match[f"g{i}"] is not None]
+        parts = [value[a:b] for a, b in zip([0, *(kept[i + 1][0] for i in cuts)], [*(kept[i][1] for i in cuts), len(value)])]
+        gaps = [match[f"g{i}"] for i in cuts]
+        if (cuts and all(map(_is_sure_cut, parts, gaps, parts[1:]))
+                and (_LINE_START_RE.search(text[:match.start()]) or not re.search(r"[\n\t]", gaps[0]))
+                and (_LINE_END_RE.match(text[match.end():]) or not re.search(r"[\n\t]", gaps[-1]))):
+            body = first + _spelled(parts[0]) + "".join(joins[i][1] + _spelled(part) for i, part in zip(cuts, parts[1:])) + last
+            return _whole_word_pattern(value, body), *parts
+    return None
 
 
 def _not_shown_message(variable: str, literal: str) -> str:
@@ -1823,7 +1982,7 @@ def rewrite_text_checks_whole_word(robot_code: str) -> str:
     end where LITERAL ends in a word character: `(?<![0-9a-z_])` before, `(?![0-9a-z_])` after. Each of
     `. * + ? ( ) | $` in LITERAL is written as a one-character class (`[.]`), a space as `_ANY_SPACE` (any space
     of one line, never a line break), every other character as is. `$1698` also finds "$ 1698.00", never "$1698.50"
-    (_AMOUNT_RE).
+    (_AMOUNT_RE), `12345` also "12 345" (_LONG_NUMBER_RE).
     Example: `Should Contain    ${status}    Active    ignore_case=True` becomes `Should Match
     Regexp    ${status}    (?i)(?<![0-9a-z_])Active(?![0-9a-z_])    msg='${status}' does not contain 'Active'
     (whole words, any letter case)    values=False` — the failure message keeps Should Contain's shape.
@@ -2608,6 +2767,99 @@ def rewrite_empty_loop_checks(robot_code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Collected lists: a loop collects the prices, then `$prices == sorted($prices)`
+# passes for no price at all. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+_STAYS_EMPTY = frozenset({"sorted", "list", "tuple", "set", "reversed", "zip", "enumerate", "len", "range"})
+
+
+def _is_empty_without(node: ast.expr, names: set[str]) -> bool:
+    """Is this nothing (or 0) when the list called one of `names` holds nothing?"""
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.Call):
+        return isinstance(node.func, ast.Name) and node.func.id in _STAYS_EMPTY and bool(node.args) and _is_empty_without(node.args[0], names)
+    if isinstance(node, (ast.GeneratorExp, ast.ListComp)):
+        return _is_empty_without(node.generators[0].iter, names)
+    if isinstance(node, ast.BinOp):  # range(len($prices) - 1)
+        return _is_empty_without(node.left, names)
+    return isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice) and _is_empty_without(node.value, names)
+
+
+def _holds_for_nothing(node: ast.expr, names: set[str]) -> bool:
+    """Does the check compare the list with itself, or ask something of all its rows? Not when it asks that a row is not
+    something: there an empty list may be the right answer."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return any(_holds_for_nothing(part, names) for part in node.values)
+    if isinstance(node, ast.Compare):
+        return (len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
+                and _is_empty_without(node.left, names) and _is_empty_without(node.comparators[0], names))
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "all" and len(node.args) == 1
+            and isinstance(node.args[0], (ast.GeneratorExp, ast.ListComp)) and _is_empty_without(node.args[0], names)
+            and not any(isinstance(n, (ast.Not, ast.NotIn, ast.NotEq)) for n in ast.walk(node.args[0].elt)))
+
+
+def _collected_list_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number of each such check -> the guard line + "\n" + it."""
+    rewrites = {}
+    for test in suite.tests:
+        steps = test.steps
+        paths = None if _is_templated(test) else _block_paths(steps)
+        if paths is None:
+            continue
+        for made, create in enumerate(steps):
+            if (create.keyword != "create list" or create.args or create.continued or len(create.assigns) != 1
+                    or (name := create.assigns[0]) in suite.variables or sum(name in s.assigns for s in steps) != 1):
+                continue
+            used = [(i, s) for i, s in enumerate(steps) if s.args and (cell := _LIST_ASSIGNMENT_RE.fullmatch(s.args[0]))
+                    and _canon_variable(cell.group(1)) == name]
+            fills = [i for i, s in used if s.keyword == "append to list"]
+            if not fills or any(paths[i] == paths[made] for i in fills) or any(s.keyword == "should not be empty" for _, s in used):
+                continue
+            if any(s.keyword in _CONDITIONS and not (s.args and _BLANK_ROW_SKIP_RE.fullmatch(s.args[0])) for s in steps[made:fills[-1]]):
+                continue  # the loop picks its rows ("those below 0"): none may be the right answer
+            for i in range(fills[-1] + 1, len(steps)):
+                step = steps[i]
+                if (step.keyword != "should be true" or step.prefix not in _BUILTIN_PREFIXES or not step.args or step.assigns
+                        or step.continued or paths[i] != paths[made]):
+                    continue
+                tree, _ = _parse_numbers(step.args[0], set())
+                names = {form for ref in _BRACED_NAME_RE.findall(step.args[0]) if _canon_variable(ref) == name for form in [f"_{ref}__"]}
+                names |= {f"_{ref}" for ref in _EXPRESSION_VAR_RE.findall(step.args[0]) if _canon_variable(ref) == name}
+                if tree is not None and _holds_for_nothing(tree, names):
+                    eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+                    cell = "${" + _ASSIGNED_NAME_RE.match(create.parts[_content_cells(create.parts)[0]]).group(1) + "}"
+                    rewrites[step.line_no] = (f"{step.parts[1]}Should Not Be Empty    {cell}    msg={_EMPTY_LOOP_MESSAGE}{eol}\n"
+                                              + suite.lines[step.line_no])
+                    break  # the checks below it are only reached with a row
+    return rewrites
+
+
+def guard_collected_lists(robot_code: str) -> str:
+    """Put `Should Not Be Empty    ${prices}    msg=…` above a check that a list without a row passes too.
+
+        @{prices}=    Create List
+        FOR … `Append To List    ${prices}    ${number}` … END
+        Should Not Be Empty    ${prices}    msg=No matching element was found, so nothing was checked
+        Should Be True    $prices == sorted($prices)
+
+    The same hole as the empty loop above, one step later: `Get Elements` returns [] without failing, and [] is sorted.
+    For a list that starts empty and is filled in loops only, and a `Should Be True` in the block it was made in that
+    compares the list with itself (`$x == sorted($x)`, `len(set($x)) == len($x)`) or asks something of `all(…)` its rows.
+    Left alone: a check that fails on an empty list by itself (a count, a sum, `'a' in $x`), one for which an empty list may
+    be right (`$x == []`, `not any(…)`, `all(… not in …)`, a loop that picks its rows by a condition other than the blank-row
+    skip), templated tests, user keywords, files with a TRY or an own keyword of these names. shortcut: `Lists Should Be Equal` with a sorted copy is not read (in no stored test). Idempotent."""
+    if "appendtolist" not in _squash(robot_code or ""):
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(robot_code, suite, _collected_list_rewrites(suite), ("Should Not Be Empty", "Create List", "Append To List", "Should Be True"),
+                           "Collected list", "check(s)", "a Should Not Be Empty guard first (signal: empty-list-guard)")
+
+
+# ---------------------------------------------------------------------------
 # One-element reads: `Get Text    ${products}    contains    X` above the loop
 # that looks for X in all of them. Runs on the shared suite reader above.
 # ---------------------------------------------------------------------------
@@ -2619,7 +2871,9 @@ _ANY_ROW_LOOP_RE = re.compile("\n".join((
     r"FOR\t\$\{(?P<row>\w+)\}\tIN\t@\{(?P=rows)\}",
     r"\$\{(?P<text>\w+)\} ?=?\tGet Text\t\$\{(?P=row)\}",
     r"(?:Continue For Loop If\tlen\(\$(?P=text)\.strip\(\)\) == 0\n)?"
-    r"(?:\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\tShould Contain\t\$\{(?P=text)\}\t[^\t\n]+(?:\tignore_case=True)?\n"
+    r"(?:\$\{(?P<status>\w+)\} ?=?\tRun Keyword And Return Status\t(?:Should Contain\t\$\{(?P=text)\}\t[^\t\n]+(?:\tignore_case=True)?"
+    # what check_texts_as_shown makes of it: the message still says the whole text
+    r"|Should Match Regexp\t\$\{(?P=text)\}\t[^\t\n]+\tmsg='\$\{(?P=text)\}' does not contain '(?P<planned>[^\t\n]+)' \(whole words, any letter case\)\tvalues=False)\n"
     r"IF\t\$\{(?P=status)\}"
     # `"Combination Pliers".lower() in $text.lower()`
     r"""|IF\t(?P<quote>["'])(?P<said>(?:(?!(?P=quote))[^\\{}\t\n])+)(?P=quote)(?:\.(?P<said_case>lower|upper|casefold)\(\))?"""
@@ -2665,6 +2919,8 @@ def _any_row_check(suite: _Suite, test: _Test, i: int, resolved: list[list[str |
             return None
         if loop["said"]:
             return (loop["said"],) * 2 if _can_be_in_a_row(loop["said"], loop["said_case"], loop["row_case"]) else None
+        if loop["planned"]:
+            return (loop["planned"],) * 2
         at = next(n for n in range(i, i + count) if test.steps[n].keyword == "run keyword and return status")
         cell = test.steps[at].args[2]
         return None if _names_an_argument(cell) else (cell, resolved and resolved[at][2])
@@ -3464,6 +3720,183 @@ def read_short_numbers(robot_code: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# A plan's own expression meets a text it was not written for. The plan is made
+# before anybody saw the page: "1752 kg including Rover of 26 kg" has two
+# numbers, "12/25/2026" is no "%B %d, %Y". Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+# "Label: number", with words enough behind the number that no range, size or date goes on there ("5 to 10 EUR",
+# "10 x 20", "12 May 2026"), or a remark in brackets that is no part of a number ("+1 (555) 123-4567"), and no second label.
+_LABELLED_NUMBER = (r"(?=[^:]*[^\\W\\d_])[^:]*(?:(?<![0-9]):|:(?=\\s))\\s*[^\\w:−-]{0,3}([0-9]+(?:[.,][0-9]+)*)" + _NO_SHORT_NUMBER
+                    + r"\\s*(?:(?:[^\\W\\d_]+[^\\w:]+){3}|(?:[^\\W\\d_]+\\s*)?[(](?!\\s*[0-9]+\\s*[)]\\s*[0-9]))[^:]*")
+# `c for c in $x if c.isdigit() or c == '.'`, as Python writes it back.
+_DIGITS_KEPT_RE = re.compile(
+    r"[(\[](\w+) for \1 in \w+ if (?:\1\.is(?:digit|decimal|numeric)\(\)(?: or \1 (?:==|in) '[.,]{1,2}')?|\1 in '0123456789[.,]*')[)\]]")
+_NO_DIGITS_RE = re.compile(r"\[\^(?:0-9|\\{1,2}d)\\{0,2}[.,]*\]\+?")
+# shortcut: English names only, as the planner's own examples are; upgrade when it names variables in another language.
+_MONEY_NAME_RE = re.compile(r"price|total|cost|amount|sum(?!mary)|fee(?!d)|balance", re.IGNORECASE)
+# The one amount of money of each text is the same number in the same currency. `nan` is never equal: a text without one clear
+# amount says no, and so does one that counts more than one piece ("$8.00 x 2" is no total of $8.00) or has the amount alone in
+# brackets: "($8.00)" is how a bill writes -$8.00.
+_SAME_AMOUNT = (f"len({{(*sorted(set(re.findall('{_CURRENCY}', t))), float((not re.search('[(][^0-9A-Za-z]?[A-Z]{{0,2}}(?:{_CURRENCY})[^0-9A-Za-z]?[0-9.,]+[^0-9A-Za-z]?[)]|[xX*] ?(?!1(?![0-9]))[0-9]|(?<![0-9])(?!1 ?[xX*])[0-9]+ ?[xX*] ?[^0-9 ]', t) and {_ONE_AMOUNT.replace('$NAME', 't')}"
+                " or [0, 'nan'])[1].replace(',', ''))) for t in (PAIR)}) == 1")
+# The dates a page writes. No year of two digits: 26/12/25 has three readings.
+_DATE_FORMATS = ("%m/%d/%Y", "%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%m-%d-%Y",
+                 "%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y")
+
+
+def _tree_of(expression: str) -> tuple[ast.expr | None, Callable[[ast.AST], str]]:
+    """(the expression's tree, None when it is no Python; what the test writes for a node of it)."""
+    source = expression.encode()  # ast counts in bytes
+    try:
+        tree = ast.parse(_BRACED_NAME_RE.sub(r"_\1__", expression).replace("$", "_"), mode="eval").body
+    except (SyntaxError, ValueError):
+        tree = None
+    return tree, lambda node: source[node.col_offset:node.end_col_offset].decode()
+
+
+def _whole_number(value: int | float) -> str:
+    """The pattern for this number as a page writes it (50, 50.00, 1,050), and not a part of 250, 50.5, 50,000 or 50k."""
+    text = str(value)
+    if isinstance(value, float):
+        body = text.replace(".", "[.]") + "0?" + _NUMBER_ENDS
+    else:
+        body = (f"(?:{text}|{value:,})" if value >= 1000 else text) + _NO_CENTS
+    return _whole_word_pattern(text, _NUMBER_STARTS + _NOT_BEHIND_A_GROUP + body + _NOT_BEFORE_A_GROUP + _NO_SHORT_NUMBER)
+
+
+def _fit_texts(expression: str, texts: set[str]) -> str:
+    """The first three rules of fit_plan_expressions on one expression; `texts`: the variables that hold a page text."""
+    tree, text_of = _tree_of(expression)
+    if tree is None:
+        return expression
+
+    def is_read(node: ast.AST) -> bool:
+        return isinstance(node, ast.Name) and text_of(node).startswith("$") and _canon_variable(text_of(node)[1:]) in texts
+
+    def is_money_in_money(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.In) and all(
+            is_read(side) and _MONEY_NAME_RE.search(text_of(side)) for side in (node.left, node.comparators[0])))
+
+    def same_amount(node: ast.Compare) -> str:
+        return _SAME_AMOUNT.replace("PAIR", f"{text_of(node.left)}, {text_of(node.comparators[0])}")
+
+    source, edits, done = expression.encode(), [], set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            # `$a in $b or $b in $a` gets one comparison of the amounts, behind both
+            alike = [value for value in node.values if is_money_in_money(value)]
+            pairs = {frozenset((text_of(value.left), text_of(value.comparators[0]))): value for value in alike}
+            done.update(map(id, alike))
+            for value in pairs.values():
+                edits.append((node.end_col_offset, node.end_col_offset, f" or {same_amount(value)}"))
+        elif is_money_in_money(node) and id(node) not in done:
+            edits.append((node.col_offset, node.end_col_offset, f"({text_of(node)} or {same_amount(node)})"))
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            number, read = node.left, node.comparators[0]
+            if (is_read(read) and isinstance(number, ast.Constant) and type(number.value) in (int, float)
+                    and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", str(number.value))):
+                found = "is not None" if isinstance(node.ops[0], ast.In) else "is None"
+                edits.append((node.col_offset, node.end_col_offset,
+                              f"(re.search(r'{_whole_number(number.value)}', {text_of(read)}) {found})"))
+        else:
+            read = None
+            if isinstance(node, (ast.GeneratorExp, ast.ListComp)) and _DIGITS_KEPT_RE.fullmatch(ast.unparse(node)):
+                read = node.generators[0].iter
+            elif (isinstance(node, ast.Call) and ast.unparse(node.func) == "re.sub" and len(node.args) == 3 and not node.keywords
+                    and isinstance(node.args[0], ast.Constant) and _NO_DIGITS_RE.fullmatch(str(node.args[0].value))
+                    and isinstance(node.args[1], ast.Constant) and node.args[1].value == ""):
+                read = node.args[2]
+            if read is not None and is_read(read):
+                name = text_of(read)
+                edits.append((read.col_offset, read.end_col_offset, f"(re.fullmatch(r'{_LABELLED_NUMBER}', {name}) or [0, {name}])[1]"))
+    for start, end, new in sorted(edits, reverse=True):
+        source = source[:start] + new.encode() + source[end:]
+    return source.decode()
+
+
+def _fit_dates(expression: str) -> str:
+    """The last rule of fit_plan_expressions: the whole expression once for each format that every date in it has."""
+    tree, text_of = _tree_of(expression)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and node.func.attr == "strptime" and len(node.args) == 2 and not node.keywords and "$" in text_of(node.args[0])
+             ] if tree is not None else []
+    # a date nobody computes or compares with (`bool(…)`, `… is not None`): its form is what the test checks
+    used = {id(part) for node in (ast.walk(tree) if calls else ()) if isinstance(node, (ast.BinOp, ast.Attribute))
+            or isinstance(node, ast.Compare) and not any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
+            for part in ast.iter_child_nodes(node)}
+    if any(id(call) not in used for call in calls):
+        return expression
+    wanted = {call.args[1].value if isinstance(call.args[1], ast.Constant) else None for call in calls}
+    planned = wanted.pop() if len(wanted) == 1 else None
+    if not isinstance(planned, str) or not set(re.findall("%(.?)", planned)) <= set("BbdmYy") or re.search(r"\bnlrf_\w+", expression):
+        return expression
+    own = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    own |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+    if any(isinstance(node, ast.Name) and node.id in own for call in calls for node in ast.walk(call.args[0])):
+        return expression  # a date of its own loop cannot be read in front of it
+    source = expression.encode()
+    for at in sorted((call.args[1] for call in calls), key=lambda node: node.col_offset, reverse=True):
+        source = source[:at.col_offset] + b"nlrf_form" + source[at.end_col_offset:]
+    dates = ", ".join(dict.fromkeys(text_of(call.args[0]) for call in calls))
+    first = text_of(calls[0].args[1])
+    forms = ", ".join([first, *(repr(form) for form in _DATE_FORMATS if form != planned)])
+    return (f"(lambda nlrf_all: nlrf_all[0] if nlrf_all and nlrf_all.count(nlrf_all[0]) == len(nlrf_all) else {{}}[("
+            f"'day and month can be read two ways: ' if nlrf_all else 'no date in a known form: ') + ' and '.join([{dates}])])"
+            f"([{source.decode()} for nlrf_form in (lambda nlrf_fits: nlrf_fits[:1] if {first} in nlrf_fits else nlrf_fits)"
+            f"([nlrf_form for nlrf_form in ({forms}) if all(_strptime.TimeRE().compile(nlrf_form).fullmatch(nlrf_date)"
+            f" for nlrf_date in [{dates}])])])")
+
+
+def _plan_expression_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number -> rewritten line, for every expression one of the four rules fits to the page's text."""
+    rewrites = {}
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        texts = _text_variables(suite, test)
+        for step in test.steps:
+            if (step.setting or step.continued or not step.args or _is_continued_below(suite.lines, step.line_no)
+                    or _squash(step.keyword) not in _EXPRESSION_KEYWORDS or step.prefix not in _BUILTIN_PREFIXES):
+                continue
+            cell = _fit_dates(_fit_texts(step.args[0], texts))
+            if cell != step.args[0]:
+                modules = next((arg for arg in step.args if arg.startswith("modules=")), "")
+                parts = list(step.parts)
+                parts[step.arg_idx[0]] = _bind_inner_names(cell, modules)
+                note = f"{step.parts[1]}# The check: {step.args[0]}"  # the line below is long: what it says, for the user
+                above = "" if suite.lines[step.line_no - 1].rstrip("\r") == note else note + ("\r" if suite.lines[step.line_no].endswith("\r") else "") + "\n"
+                rewrites[step.line_no] = above + "".join(parts) + step.eol
+    return rewrites
+
+
+def fit_plan_expressions(robot_code: str) -> str:
+    """An expression the planner wrote without having seen the page also reads the form the page has (31 Dec 2026).
+
+    - The digits joined out of a page text (`''.join(c for c in $x if c.isdigit() or c == '.')`) are those of the number
+      right behind the label when the text is "Label: number, words, another number": "Lander Module: 1752 kg including Rover
+      of 26 kg" was 175226. Any other text is joined as before.
+    - A number looked for in a page text (`50 in $result`, a TypeError) is looked for as a whole number: not in 250 or 50.5.
+    - `$total_price in $unit_price`, two page texts whose names say money: also true when each holds exactly one amount and
+      the two are the same number ("$8.00 x 1", "Total: $8.00").
+    - `strptime($x, '%B %d, %Y')` on a date the page writes otherwise takes the format whose form the text has; all dates of
+      the expression share it. The plan's own format wins where it fits. Where day and month can be read two ways and the
+      answer is not the same in both, the check stops with an error that says so.
+    The first three only for a variable that is a plain `Get Text` / `Get Title` / `Get Url` wherever the test sets it.
+    After rewrite_should_be_true_messages: a failure shows the plan's own condition and the texts.
+    Left alone: a sign in front of the number, a range, a size, a date with a time or a year of two digits, `$name in $text`,
+    a check inside `Run Keyword …` or a user keyword, templated tests, files with a TRY. Idempotent.
+    """
+    if not re.search(r"strptime|\bin\s+\$|re\.sub\(", robot_code or ""):
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    return _apply_rewrites(robot_code, suite, _plan_expression_rewrites(suite), _CHECK_EXPRESSION_GUARD,
+                           "Plan expression", "expression(s)", "read the form the page has (signal: plan-expression)")
+
+
+# ---------------------------------------------------------------------------
 # Value waits: `Get Element Count` answers at once, `Get Elements` as soon as
 # one element is there, `Get Text` as soon as its element is there. A line that
 # waits and can never fail goes above the read, with the test's own comparison.
@@ -3509,6 +3942,12 @@ def _block_paths(steps: list[_Step]) -> list[tuple[int, ...]] | None:
                 marker == "IF" and len(step.args) == 1):
             path.append(i)
     return None if path else paths
+
+
+def _lists_all_pages(step: _Step) -> bool:
+    """`Get Page Ids` for every window: bare, or with its own default `ALL` written out."""
+    return (step.keyword == "get page ids" and step.prefix in _BROWSER_PREFIXES and len(step.args) <= 3
+            and all(re.fullmatch(r"(?:(?:page|context|browser)=)?(?:all|any)", arg.lower()) for arg in step.args))
 
 
 def _count_condition(step: _Step, name: str, is_list: bool) -> str | None:
@@ -3628,7 +4067,7 @@ def _counts_asked(steps: list[_Step], lines: list[str], paths: list[tuple[int, .
         source = None
         if counting and len(step.args) == 1:
             source = (i, step.keyword == "get elements")
-        elif step.keyword == "get page ids" and step.prefix in _BROWSER_PREFIXES and not step.args:
+        elif _lists_all_pages(step):
             source = (i, True)
         elif step.keyword == "get length" and len(step.args) == 1:
             ref = re.fullmatch(r"[$@]\{([^{}]+)\}", step.args[0])
@@ -3675,12 +4114,20 @@ def _rows_wait_cells(suite: _Suite, test: _Test, i: int, resolved: list[list[str
 _OWN_SPACE_RE = re.compile(re.escape(_ANY_SPACE[:-1].replace("\\\\", "\\")) + r"[+*](?=[^\s\\\[\](){}.*+?|^$]|\[[^\\^\s]\])")
 
 
+# A long number as _whole_word_pattern writes it.
+_OWN_NUMBER_RE = re.compile(r"\(\?:[0-9]+\|" + re.escape(_NOT_BEHIND_A_GROUP.replace("\\\\", "\\")) + r"[0-9]+(?:"
+                            + re.escape(_ONE_SPACE.replace("\\\\", "\\")) + r"[0-9]{3})+"
+                            + re.escape(_NOT_BEFORE_A_GROUP.replace("\\\\", "\\")) + r"\)")
+
+
 def _is_quick_pattern(pattern: str) -> bool:
     """True for a pattern that cannot run long by its form: single characters, escapes and classes with at most one
     `*`, `+` or `?`, no group, no `|`, no `{…}`; beside them only what _whole_word_pattern writes."""
-    pattern = _OWN_SPACE_RE.sub(" ", pattern)
-    for ours in ("(?i)", f"(?<!{_WORD_CLASS})", f"(?!{_WORD_CLASS})", _NO_CENTS):
+    pattern = pattern.replace(_HYPHEN.replace("\\\\", "\\"), "-")
+    pattern = _OWN_SPACE_RE.sub(" ", _OWN_GAP_RE.sub(" ", _OWN_NUMBER_RE.sub("1", pattern)))
+    for ours in ("(?i)", f"(?<!{_WORD_CLASS})", f"(?!{_WORD_CLASS})", _NO_CENTS, _NUMBER_STARTS, _NUMBER_ENDS, _NOT_BEHIND_A_WORD.replace("\\\\", "\\")):
         pattern = pattern.replace(ours, " ")
+    pattern = re.sub(r"\(\?:[0-9]{1,2}\)\?", " ", pattern)  # a base number (shown_as)
     bare = re.sub(r"\\\D|\[\^?(?:\\.|[^\\\]])++\]", "x", pattern)
     return not re.search(r"[()|{}\[\\]", bare) and len(re.findall(r"[*+?]", bare)) <= 1
 
@@ -3705,6 +4152,47 @@ def _needs_a_text(operator: str, expected: str) -> bool:
     return expected != "" if operator in ("==", "contains", "*=") else operator == "!=" and expected == ""
 
 
+# Options of a check that its copy in `Get Text    <element>    <operator>    <text>` has not: a right page would take the whole wait.
+_NOT_IN_THE_WAIT = ("strip_spaces=", "collapse_spaces=", "ignore_case=", "flags=")
+
+_IN_ANY_CASE = {"==": "==", "contains": "in", "not contains": "not in"}
+
+
+def _is_on(option: str) -> bool | None:
+    """Is `ignore_case=…` and the like switched on, as Robot reads its value? None when only the run knows."""
+    value = option.partition("=")[2].lower()
+    if value in ("false", "no", "off", "0", "none", "", "${false}", "${none}", "${empty}", "${0}"):
+        return False
+    return None if _ANY_VARIABLE_RE.search(value) and value not in ("${true}", "${1}") else True
+
+
+def _any_case_check(operator: str, text: str) -> tuple[str, str]:
+    """The last two cells of a `Get Text` that asks what a check with `ignore_case=True` asks, in Robot's own way: both sides
+    case-folded, a part or the whole. No pattern: "$" also stands before a line break, and (?i) does not know that ß is ss."""
+    return "validate", f"{text.casefold()!r} {_IN_ANY_CASE[operator]} value.casefold()".replace("\\", "\\\\")
+
+
+def _text_check(steps: list[_Step], resolved: list[list[str | None]], paths: list[tuple[int, ...]],
+                i: int) -> tuple[str, str, str | None, tuple[str, ...]] | None:
+    """What the test asks of the `Get Text` at `i`: (operator, the expected cell, the expected text, the check's options), of
+    the line itself or of the first check of its variable in the same block. None when nothing this knows compares it."""
+    step = steps[i]
+    if step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or step.continued or not step.args:
+        return None
+    if len(step.args) >= 3:
+        return step.args[1], step.args[2], resolved[i][2], ()
+    if len(step.args) == 1 and step.scalar_assign:
+        for j in range(i + 1, len(steps)):
+            check, name = steps[j], step.assigns[0]
+            target = _SCALAR_CELL_RE.fullmatch(check.args[0]) if check.args else None
+            if (target and _canon_variable(target.group(1)) == name and check.keyword in _TEXT_CHECKS
+                    and len(check.args) >= 2 and not check.continued and paths[j] == paths[i]):
+                return _TEXT_CHECKS[check.keyword], check.args[1], resolved[j][1], tuple(check.args[2:])
+            if name in check.assigns:
+                break
+    return None
+
+
 def _awaited_text_waits(
     test: _Test, resolved: list[list[str | None]], awaited, paths: list[tuple[int, ...]],
 ) -> dict[int, tuple[str, ...]]:
@@ -3714,39 +4202,34 @@ def _awaited_text_waits(
     The check stands in the read's own block: one below the loop would hold up every try. A read nobody asked to wait for
     ("refused") waits for a text that must come, never until one is gone: an error message that the page takes away after 4
     seconds was there. Nor does it wait for a check that forgives spaces: the wait forgives none, a right page would take 30
-    seconds."""
+    seconds. One that only forgives the letter case (`ignore_case=`) is waited for by a condition that does too, and for the same
+    text: a part of a word stays one (_any_case_check)."""
     steps = test.steps
     in_body = {name for step in steps for name in step.assigns}
-    reads = []  # (index, element, operator, the expected cell, the expected text, the check's options)
-    for i, step in enumerate(steps):
-        if step.keyword != "get text" or step.prefix not in _BROWSER_PREFIXES or step.continued or not step.args:
-            continue
-        found = None
-        if len(step.args) >= 3:
-            found = (step.args[1], step.args[2], resolved[i][2], ())
-        elif len(step.args) == 1 and step.scalar_assign:
-            for j in range(i + 1, len(steps)):
-                check, name = steps[j], step.assigns[0]
-                target = _SCALAR_CELL_RE.fullmatch(check.args[0]) if check.args else None
-                if (target and _canon_variable(target.group(1)) == name and check.keyword in _TEXT_CHECKS
-                        and len(check.args) >= 2 and not check.continued and paths[j] == paths[i]):
-                    found = (_TEXT_CHECKS[check.keyword], check.args[1], resolved[j][1], check.args[2:])
-                if found or name in check.assigns:
-                    break
+    reads = []  # (index, element, operator, the wait's operator and cell, the expected text, the check's options)
+    for i in range(len(steps)):
+        found = _text_check(steps, resolved, paths, i)
         if found and found[2] is not None and not any(_mentions_variable(found[1], name) for name in in_body):
-            reads.append((i, _change_wait_key(resolved[i][0]), *found))
+            operator, cell, text, options = found
+            asked, options = (operator, cell), tuple(option for option in options if _is_on(option) is not False)
+            case = [_is_on(option) for option in options if option.startswith("ignore_case=")]
+            # Not known: the stricter one of the two, which never ends too early.
+            if case and (case[0] or operator == "not contains") and operator in _IN_ANY_CASE and text and not re.search(r"[\\{}]", text):
+                asked = _any_case_check(operator, text)
+                options = tuple(option for option in options if not option.startswith("ignore_case="))
+            reads.append((i, _change_wait_key(resolved[i][0]), operator, asked, text, options))
     waits = {}
     for locator, value, timeout, *refused in awaited:
         same = [read for read in reads if read[1] is not None and read[1] == _change_wait_key(locator)]
         fit = [read for read in same if _holds_for(read[2], read[4], value)] or (same if len(same) == 1 else [])
         if refused:
             fit = [read for read in fit if _needs_a_text(read[2], read[4])
-                   and not any(option.startswith(("strip_spaces=", "collapse_spaces=")) for option in read[5])]
+                   and not any(option.startswith(_NOT_IN_THE_WAIT) for option in read[5])]
         # One read per step, in order. Without a free one a wait the request asked for takes its read, with its own limit.
         fit = [read for read in fit if read[0] not in waits] or (fit if not refused else [])
         if fit and value:
-            i, _, operator, cell, *_ = fit[0]
-            waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], operator, cell)
+            i = fit[0][0]
+            waits[i] = (_IGNORE_ERROR, _WAIT_KEYWORD, timeout, _WAIT_INTERVAL, "Get Text", steps[i].args[0], *fit[0][3])
     return waits
 
 
@@ -3762,11 +4245,11 @@ def _value_wait_rewrites(suite: _Suite, awaited) -> dict[int, str]:
         resolved = _follow(test, suite.variables)
         asked, kept = _counts_asked(steps, suite.lines, paths)
         waits: dict[int, list[tuple[str, ...]]] = {
-            i: [_count_wait_cells(steps[i].args[0], conditions, limits.get(_change_wait_key(resolved[i][0]), _WAIT_TIMEOUT))
-                if steps[i].args else _pages_wait_cells(conditions)]
+            i: [_pages_wait_cells(conditions) if _lists_all_pages(steps[i]) else
+                _count_wait_cells(steps[i].args[0], conditions, limits.get(_change_wait_key(resolved[i][0]), _WAIT_TIMEOUT))]
             for i, conditions in asked.items()}
         for i in kept:
-            if not steps[i].args:
+            if _lists_all_pages(steps[i]):
                 continue  # the windows open before the click: there at once
             waits[i] = [(_IGNORE_ERROR, _WAIT_KEYWORD, _KEPT_COUNT_TIMEOUT, _WAIT_INTERVAL, _COUNT_KEYWORD, steps[i].args[0], ">", "0")]
         for i, step in enumerate(steps):
@@ -3778,7 +4261,10 @@ def _value_wait_rewrites(suite: _Suite, awaited) -> dict[int, str]:
             above = [(step.parts[step.keyword_idx].strip(), *step.args) for step in steps[max(0, i - 2):i]
                      if _is_value_wait_step(step)]
             step = steps[i]
-            new = [step.parts[1] + "    ".join(cells) + step.eol for cells in wanted if cells not in above]
+            # check_texts_as_shown writes the wait of a loop anew: `:has-text("…"):has-text("…")`
+            rows = {cells[:5] for cells in above if any("):has-text(" in cell for cell in cells)}
+            new = [step.parts[1] + "    ".join(cells) + step.eol for cells in wanted
+                   if cells not in above and not (":scope:has-text(" in cells[5] and cells[:5] in rows)]
             # The file's last line has no "\r" of its own: in a CRLF file the line above it takes one.
             if new and not step.eol and suite.lines[step.line_no - 1].endswith("\r"):
                 new = [line + "\r" for line in new]
@@ -3821,6 +4307,155 @@ def add_value_waits(robot_code: str, awaited=()) -> str:
         return robot_code
     return _apply_rewrites(robot_code, suite, _value_wait_rewrites(suite, tuple(awaited)), _VALUE_WAIT_GUARD,
                            "Value wait", "read(s)", "wait for the compared value first (signal: value-wait)")
+
+
+def look_for_messages(robot_code: str, messages) -> str:
+    """Put one line above the read of a message whose words the plan checks (`messages`, element_identification.messages_to_see):
+
+        Wait For Elements State    ${error_message}    visible
+        ${error_text}=    Get Text    ${error_message}
+
+    `Get Text` reads a hidden element too. "Invalid credentials" stood hidden in the page before the click, so the test passed
+    whatever the login did. Only outside of a block, and not when the test looks at the element since its last action already.
+    Left alone besides: templated tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
+    suite = _parse_suite(robot_code) if robot_code and messages else None
+    if suite is None:
+        return robot_code
+    wanted = {(_change_wait_key(locator), words) for locator, words in messages}
+    rewrites = {}
+    for test in suite.tests:
+        steps, paths = test.steps, None if _is_templated(test) else _block_paths(test.steps)
+        if paths is None:
+            continue
+        resolved = _follow(test, suite.variables)
+        looked: set[str | None] = set()
+        for i, step in enumerate(steps):
+            key = _change_wait_key(resolved[i][0]) if step.args else None
+            if step.keyword == "wait for elements state" and step.args[1:2] in ([], ["visible"]):
+                looked.add(key)
+            elif not (_ONLY_LOOKS_RE.fullmatch(step.keyword) or _is_value_wait_step(step)):
+                looked.clear()
+            check = _text_check(steps, resolved, paths, i)
+            if (check and check[2] and key not in looked and not paths[i] and _needs_a_text(check[0], check[2])
+                    and any(key == locator and _holds_for(check[0], check[2], words) for locator, words in wanted)):
+                looked.add(key)
+                eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+                rewrites[step.line_no] = f"{step.parts[1]}Wait For Elements State    {step.args[0]}    visible{eol}\n{suite.lines[step.line_no]}"
+    return _apply_rewrites(robot_code, suite, rewrites, ("Wait For Elements State", *_TEXT_CHECK_GUARD), "Message", "read(s)",
+                           "see the message first (signal: message-seen)")
+
+
+# ---------------------------------------------------------------------------
+# Sent requests: `Click    ${add_to_cart}`, `Click    ${cart}` opens the cart before the shop has stored the product.
+# Runs on the shared suite reader above; pass_quality.is_value_wait knows the line.
+# ---------------------------------------------------------------------------
+
+_LEAVES_THE_PAGE = frozenset({"click", "go to", "reload", "go back"})
+_ONLY_LOOKS_RE = re.compile(r"get .+|should .+|wait for elements state|log|evaluate")
+
+
+def _request_wait_rewrites(suite: _Suite) -> dict[int, str]:
+    """line number of each click whose next action can leave the page, and of that action -> the wait line + "\n" + it."""
+    rewrites = {}
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        clicked = None  # the last click, while only reads and checks follow: the marker of a block ends that too
+        for i, step in enumerate(test.steps):
+            plain = (step.prefix in _BROWSER_PREFIXES and not step.assigns and not step.continued
+                     and not _is_continued_below(suite.lines, step.line_no))
+            if clicked is not None and plain and step.keyword in _LEAVES_THE_PAGE:
+                for at in (clicked, i):
+                    act = test.steps[at]
+                    if at == 0 or not _is_request_wait(test.steps[at - 1]):
+                        # The file's last line has no "\r" of its own: in a CRLF file the line above it takes one.
+                        eol = "\r" if suite.lines[act.line_no - 1].endswith("\r") else ""
+                        rewrites[act.line_no] = act.parts[1] + "    ".join(REQUEST_WAIT) + eol + "\n" + suite.lines[act.line_no]
+            if plain and step.keyword == "click":
+                clicked = i
+            elif not (_ONLY_LOOKS_RE.fullmatch(step.keyword) or _is_value_wait_step(step)):
+                clicked = None
+    return rewrites
+
+
+def _is_request_wait(step: _Step) -> bool:
+    return step.keyword_idx is not None and (step.parts[step.keyword_idx].strip(), *step.args) == REQUEST_WAIT
+
+
+def wait_for_sent_requests(robot_code: str) -> str:
+    """Put one never-failing line above a click and above the next step that can leave its page (`_LEAVES_THE_PAGE`), when
+    only reads and checks of the same block stand between them, and the script they name at the end of the file:
+
+        Run Keyword And Ignore Error    Wait For Function    ${ALL_REQUESTS_ANSWERED}    timeout=5s
+        Click    ${add_to_cart}
+        Run Keyword And Ignore Error    Wait For Function    ${ALL_REQUESTS_ANSWERED}    timeout=5s
+        Click    ${cart}
+
+    Robot clicks 0.2 s after a click, a person seconds later: the shop had not stored the product yet and the cart was
+    empty, in every second run (30 Dec 2026). The first line starts to follow what the page sends, the second waits until
+    it is answered; `Wait For Load State    networkidle` cannot, it is true for good once the page was quiet.
+    A page that sends nothing, or only asks (GET, HEAD), costs no wait; one that never stops sending costs 5 s a click.
+
+    shortcut: what the click sends later than at once (a timer), from a frame or by a `fetch` the page kept before the
+    first line, is not seen: the click then comes as early as without the line. Upgrade when a real page shows it.
+
+    Left alone: a `Sleep`, another action, page or block between the two, a continued line, templated tests, user keywords,
+    and whole files with a Robot timeout, a TRY or an own keyword of these names. Dropped with the value waits for
+    learning and the repair LLM (`remove_row_click_guard`). Idempotent.
+    """
+    squashed = _squash(robot_code or "")
+    if "click" not in squashed or "language:" in squashed:
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None or _sets_a_robot_timeout(suite):
+        return robot_code
+    done = _apply_rewrites(robot_code, suite, _request_wait_rewrites(suite),
+                           ("Click", "Go To", "Reload", "Go Back", "Wait For Function", _IGNORE_ERROR),
+                           "Request wait", "step(s)", "wait for what the page still sends (signal: request-wait)")
+    script = _request_wait_script(done)
+    return done if done == robot_code or script in done else done + script
+
+
+def _request_wait_script(robot_code: str) -> str:
+    return REQUEST_WAIT_SCRIPT.replace("\n", "\r\n") if "\r\n" in robot_code else REQUEST_WAIT_SCRIPT
+
+
+def try_ticks_again(robot_code: str) -> str:
+    """Try a forced tick again until it takes, for up to 10 seconds:
+
+        Wait Until Keyword Succeeds    10s    2s    Check Checkbox    ${box}    force=True
+
+    `force=True` waits for nothing: with something on top of the box for a second after the page opened, the one click is
+    lost and the test stops ("did not change its state"). The keyword reads the box first and clicks only when it differs,
+    so a tick that took is not undone; the same for `Uncheck Checkbox` and a radio button. One line, never a second look after
+    the tick took: a to-do list that moves the ticked row away has another box, or none, at that address by then. Learning and
+    the repair LLM get the plain tick (`remove_row_click_guard`), every reader reads the tick inside (`pass_quality.is_tried_tick`).
+
+    shortcut: a page that answers each click by turning its own state round, and later than 2 s, gets two clicks and may end
+    unticked; upgrade when a real page does it. Without the line such a page stops the test at the first click.
+
+    Left alone: a box that was not found, a tick without `force=True`, a continued line, templated tests, user keywords,
+    and whole files with a Robot timeout, a TRY or an own keyword of these names. Idempotent.
+    """
+    squashed = _squash(robot_code or "")
+    if "checkcheckbox" not in squashed or "force=true" not in squashed or "language:" in squashed:
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None or _sets_a_robot_timeout(suite):
+        return robot_code
+    ticks = {name.lower(): name for name in TICK_KEYWORDS}
+    rewrites = {}
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        for step, resolved in zip(test.steps, _follow(test, suite.variables)):
+            if (step.keyword not in ticks or step.prefix not in _BROWSER_PREFIXES or step.assigns or step.continued
+                    or [arg.lower() for arg in step.args[1:]] != ["force=true"] or _UNFOUND in (resolved[0] or step.args[0])
+                    or _is_continued_below(suite.lines, step.line_no) or step.parts[step.keyword_idx - 2].strip() == TRY_TICK[-1]):
+                continue
+            rewrites[step.line_no] = _replace_call(step, [*TRY_TICK, ticks[step.keyword], step.args[0], "force=True"])
+    return _apply_rewrites(robot_code, suite, rewrites, (*TICK_KEYWORDS, _WAIT_KEYWORD), "Tick", "line(s)",
+                           "a tick that is tried again until it takes (signal: tick-again)")
 
 
 # ---------------------------------------------------------------------------
@@ -3992,6 +4627,104 @@ def demanded_words(robot_code: str, words) -> list[dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
+# Planned texts the page shows in another form (shown_as). Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+def _as_shown_rewrites(suite: _Suite, shown) -> dict[int, str]:
+    """line number -> the line that asks for a planned text as the page shows it: a check of its element, the loop that looks
+    for it in the element's rows, and the never-failing wait above either."""
+    rewrites: dict[int, str] = {}
+    forms = [(_change_wait_key(locator), value, pattern, parts) for locator, value, pattern, *parts in shown]
+
+    def put(step: _Step, first: int, cells: list[str], keyword: str = "") -> None:
+        """`cells` take the place of the arguments from `first` on."""
+        at = step.arg_idx[first]
+        parts = [*step.parts[:at], step.parts[at - 1].join(cells), *step.parts[step.arg_idx[-1] + 1:]]
+        rewrites[step.line_no] = _rebuild(replace(step, parts=parts), keyword) if keyword else "".join(parts) + step.eol
+
+    def put_waits(above: list[tuple[_Step, list[str | None]]], value: str, pattern: str, parts: list[str]) -> None:
+        """The waits add_value_waits copied from the check: `Get Text    <element>    contains    <the text>`, `matches    <its
+        pattern>`, the text in any letter case (_any_case_check), or in `:has-text(…)`."""
+        copied = {cell.casefold() for cell in (value, _whole_word_pattern(value), _any_case_check("contains", value)[1])}
+        spelled = re.compile(rf""":has-text\((["']){re.escape(value)}\1\)""", re.IGNORECASE)
+        for step, known in above:
+            cells = [spelled.sub(lambda whole: "".join(f":has-text({whole[1]}{part}{whole[1]})" for part in parts), cell) for cell in step.args]
+            if step.args[-4:-3] == ["Get Text"] and (known[-1] or "").casefold() in copied:
+                cells[-2:] = ["matches", pattern]
+            if _is_value_wait_step(step) and cells != step.args:
+                put(step, 0, cells)
+
+    for test in suite.tests:
+        steps = test.steps
+        if _is_templated(test) or _block_paths(steps) is None:
+            continue
+        resolved = _follow(test, suite.variables)
+        followed = list(zip(steps, resolved))
+        unsure = _set_in_the_body(steps) - _set_for_sure(steps)
+        read: dict[str, tuple[int, str | None]] = {}  # a variable -> the read that filled it, its element
+        for i, (step, known) in enumerate(followed):
+            if step.setting or step.continued or _is_continued_below(suite.lines, step.line_no):
+                for name in step.assigns:
+                    read.pop(name, None)
+                continue
+            if step.keyword == "get elements" and (text := _any_row_check(suite, test, i, resolved)):
+                row = next(row for row in steps[i:] if row.keyword in ("run keyword and return status", "end"))
+                for key, value, pattern, parts in forms:
+                    if (key == _change_wait_key(known[0]) and value.casefold() == (text[1] or "").casefold()
+                            and row.args and not any(_mentions_variable(text[0], name) for name in unsure)):
+                        if _canon_keyword(row.args[0]) == "should contain":
+                            put(row, 0, [_SHOULD_MATCH_REGEXP, row.args[1], pattern, _not_shown_message(row.args[1], value), "values=False"])
+                        # A repaired test still has our check, and gets its wait anew.
+                        put_waits(followed[max(0, i - 2):i], value, pattern, parts)
+            elif (step.keyword in ("should contain", _SHOULD_MATCH_REGEXP.lower()) and step.prefix in _BUILTIN_PREFIXES and not step.assigns
+                    and len(known) > 1 and known[1] and (name := _SCALAR_CELL_RE.fullmatch(step.args[0]))
+                    and not any(_mentions_variable(step.args[1], each) for each in unsure)):
+                at, element = read.get(_canon_variable(name[1]), (0, None))
+                for key, value, pattern, parts in forms:
+                    if key is None or key != element:
+                        continue
+                    if step.keyword != "should contain" and known[1].casefold() == _whole_word_pattern(value).casefold():
+                        put(step, 1, [pattern, *step.args[2:]])
+                        put_waits(followed[max(0, at - 2):at], value, pattern, parts)
+                    elif step.keyword == "should contain" and known[1].casefold() == value.casefold() and step.args[2:] in ([], ["ignore_case=True"]):
+                        put(step, 1, [pattern, _not_shown_message(step.args[0], value), "values=False"], _SHOULD_MATCH_REGEXP)
+                        put_waits(followed[max(0, at - 2):at], value, pattern, parts)
+            for name in step.assigns:
+                read.pop(name, None)
+            if step.keyword == "get text" and step.scalar_assign and len(step.assigns) == len(step.args) == 1:
+                read[step.assigns[0]] = i, _change_wait_key(known[0])
+    return rewrites
+
+
+def check_texts_as_shown(robot_code: str, shown=()) -> str:
+    """Ask for a planned text in the form the page showed it while the test was written.
+
+    The user's sentence is not always the page's text: "The Hound of the Baskervilles by Arthur Conan Doyle" stands there as
+    a title above an author, 1101 with a small 2 behind it. `shown` (element_identification.texts_as_shown) holds such texts
+    as `(locator, value, pattern, *parts)`: what may differ, and when nothing may, is decided in `shown_as`.
+
+        Should Match Regexp    ${book}    (?i)…Baskervilles[\\\\s,;:|•·]+(?:by[\\\\s,;:|•·]+)?Arthur…    msg=…    values=False
+
+    One pattern, so all parts stand in one element, in a loop over rows in one row, in the value's order; the wait above the
+    loop asks for each part (`:has-text("…"):has-text("…")`). It still matches the whole value: nothing that passed fails.
+    Changed: a `Should Contain`, or what rewrite_text_checks_whole_word made of it, on a `Get Text` of that very locator, and
+    the loop of _any_row_check over it. Left alone: every other line, a loop that asks it of every row, a value the test body
+    sets in a block, templated tests, user keywords, files that catch errors or that the reader refuses. After
+    add_value_waits, which copies the check. Idempotent, and a repaired test goes the same way.
+    """
+    if not robot_code or not shown or "language:" in robot_code.casefold():
+        return robot_code
+    suite = _parse_suite(robot_code)
+    if suite is None:
+        return robot_code
+    rewrites = _as_shown_rewrites(suite, shown)
+    if rewrites and _pass_checker_would_differ(robot_code, suite, rewrites, "Shown text", "line(s)", "shown-text-refused"):
+        return robot_code
+    return _apply_rewrites(robot_code, suite, rewrites, (*_TEXT_CHECK_GUARD, "Get Elements", "Run Keyword And Return Status"),
+                           "Shown text", "line(s)", "ask for the text as the page shows it (signal: shown-text)")
+
+
+# ---------------------------------------------------------------------------
 # Dialog lines: Browser's `Handle Future Dialogs` adds a listener for the rest of
 # the page's life. With two of them the next dialog is answered twice, which ends
 # the Playwright process and every later test of the suite. Runs on the shared
@@ -4087,6 +4820,110 @@ def _dialog_rewrites(suite: _Suite, test: _Test) -> dict[int, str | None] | None
             step.parts[1] + "    ".join([f"{_DIALOG_PROMISE}=", "Promise To", "Wait For Alert", *step.args]) + step.eol)
         rewrites[click.line_no] = f"{line.removesuffix(chr(13))}{step.eol}\n{click.parts[1]}Wait For    {_DIALOG_PROMISE}{click.eol}"
     return rewrites
+
+
+def _answers_of(test: _Test, lines: list[str], *keywords: str) -> list[_Step]:
+    """The steps whose result is what one of the `keywords` gives: that keyword itself, and the `Wait For` of its promise."""
+    promises = {name for step in test.steps for name in step.assigns if step.keyword.removeprefix("promise to ") in keywords
+                or (step.keyword == "promise to" and step.args and _canon_keyword(step.args[0]) in keywords)}
+
+    def gives_it(step: _Step) -> bool:
+        waited = _SCALAR_CELL_RE.fullmatch(step.args[0]) if step.keyword == "wait for" and len(step.args) == 1 else None
+        return step.keyword in keywords or (waited is not None and _canon_variable(waited[1]) in promises)
+
+    return [step for step in test.steps if gives_it(step) and step.prefix in _BROWSER_PREFIXES and len(step.assigns) < 2
+            and not step.continued and not _is_continued_below(lines, step.line_no)]
+
+
+def _with_check_below(suite: _Suite, step: _Step, call: list[str], fresh: str, check: Callable[[str], list[str]]) -> str:
+    """The step's line with `call` as its cells, its result in the name it has or in `fresh`, and `check` of that name below."""
+    eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+    if step.assigns:
+        variable = step.parts[2].strip().rstrip("= ")
+    else:
+        variable, call = fresh, [f"{fresh}=", *call]
+    return f"{_replace_call(step, call).removesuffix(chr(13))}{eol}\n{step.parts[1]}{'    '.join(check(variable))}{step.eol}"
+
+
+# The keywords of _NAME_OF_THE_KEYWORD_RUN that let a check in them fail the test.
+_LETS_IT_FAIL = frozenset({"run keyword", "run keyword and continue on failure", "run keyword if", "run keyword unless", "if"})
+
+
+def _is_compared(test: _Test, variables: dict[str, str | None], text: str, answer: str | None = None, check: str = "") -> bool:
+    """Does a `Should ...` of the test compare this text, its own or a variable's? What stands in the message of a check is
+    none, and a line that sets a variable compares nothing. `answer`: only a check that reads this variable too. `check`: only
+    this keyword, one that asks whether both are equal, or any that wants another name."""
+    wanted = text.casefold()
+    fits = re.compile(rf"should (?:not |be equal|{check.lower().removeprefix('should ')})" if check else "should ")
+    names = {name for name, value in variables.items() if wanted in (value or "").casefold()}
+    for step, values in zip(test.steps, _follow(test, variables)):
+        keyword, at = step.keyword, 0
+        if keyword in _LETS_IT_FAIL:
+            keyword, at = _keyword_run(step), _NAME_OF_THE_KEYWORD_RUN[keyword] + 1
+        if step.assigns or not fits.match(keyword):
+            continue
+        end = at + (1 if keyword.endswith(("true", "empty")) else 2)
+        cells = [(raw, value or raw) for raw, value in zip(step.args[at:end], values[at:end]) if not raw.startswith("msg=")]
+        if (any(wanted in value.casefold() or any(_mentions_variable(raw, name) for name in names) for raw, value in cells)
+                and (answer is None or any(_mentions_variable(raw, answer) for raw, _ in cells))):
+            return True
+    return False
+
+
+def check_dialog_message(robot_code: str, messages) -> str:
+    """The words the plan checks in a dialog's message are compared as whole words, in any letter case:
+
+        ${p}=    Promise To    Wait For Alert    action=accept    text=edit
+        Click    ${edit}
+        Wait For    ${p}
+    becomes
+        ${p}=    Promise To    Wait For Alert    action=accept
+        Click    ${edit}
+        ${nlrf_message}=    Wait For    ${p}
+        Should Match Regexp    ${nlrf_message}    <edit as a whole word>    msg=...
+
+    `text=` wants the whole message: "edit" fails where the page says "clicked: edit". `Handle Future Dialogs` drops the
+    message: that line, a `Click` right below it and nothing but reads after that become the same four lines.
+    `messages`: element_identification.dialog_messages. Left alone: several messages, a test with no answer or several of
+    them, one that compares the message already, templated tests, user keywords, files with a TRY or an own keyword of
+    these names. The plan check then says what is missing. Idempotent.
+    """
+    messages = set(messages or ())
+    suite = _parse_suite(robot_code) if len(messages) == 1 and "language:" not in robot_code.casefold() else None
+    if suite is None or len(suite.tests) != 1 or _is_templated(suite.tests[0]):
+        return robot_code
+    test, message, rewrites = suite.tests[0], messages.pop(), {}
+    if _is_compared(test, suite.variables, message):
+        return robot_code
+
+    def compared(variable: str) -> list[str]:
+        return [_SHOULD_MATCH_REGEXP, variable, _whole_word_pattern(message), _not_shown_message(variable, message), "values=False"]
+
+    steps = test.steps
+    waits, answers = [step for step in steps if _waits_for_alert(step)], _answers_of(test, suite.lines, "wait for alert")
+    handlers = [i for i, step in enumerate(steps) if step.keyword == _HANDLE_DIALOGS]
+    if len(waits) == len(answers) == 1 and not waits[0].continued and not _is_continued_below(suite.lines, waits[0].line_no):
+        wait, answer = waits[0], answers[0]
+        call = [wait.parts[wait.keyword_idx].strip(), *(arg for arg in wait.args if not arg.casefold().startswith("text="))]
+        if wait is not answer:
+            rewrites[wait.line_no] = _replace_call(wait, call)
+            call = [answer.parts[answer.keyword_idx].strip(), *answer.args]
+        rewrites[answer.line_no] = _with_check_below(suite, answer, call, "${nlrf_message}", compared)
+    elif not waits and len(handlers) == 1 and handlers[0] + 1 < len(steps):
+        handler, click, *after = steps[handlers[0]:]
+        paths = _block_paths(steps)
+        if (paths is not None and not paths[handlers[0]] and not paths[handlers[0] + 1]
+                and click.keyword in _DIALOG_CLICKS and not click.assigns and not handler.assigns
+                and not any(step.continued or step.prefix not in _BROWSER_PREFIXES or _is_continued_below(suite.lines, step.line_no)
+                            for step in (handler, click))
+                and all(_READS_OR_TYPES.fullmatch(step.keyword) or step.keyword == "close browser" for step in after)):
+            eol = "\r" if suite.lines[click.line_no - 1].endswith("\r") else ""
+            rewrites[handler.line_no] = _replace_call(handler, [f"{_DIALOG_PROMISE}=", "Promise To", "Wait For Alert", *handler.args])
+            rewrites[click.line_no] = f"{eol}\n".join((
+                suite.lines[click.line_no].removesuffix("\r"), f"{click.parts[1]}${{nlrf_message}}=    Wait For    {_DIALOG_PROMISE}",
+                click.parts[1] + "    ".join(compared("${nlrf_message}")))) + click.eol
+    return _apply_rewrites(robot_code, suite, rewrites, (*_DIALOG_GUARD, _SHOULD_MATCH_REGEXP), "Dialog message", "line(s)",
+                           "a check of the message's words (signal: dialog-message)")
 
 
 def rewrite_dialog_lines(robot_code: str) -> str:
@@ -4698,15 +5535,18 @@ def remove_change_waits(robot_code: str) -> str:
 def _remove_row_click_guard(robot_code: str) -> str:
     if not robot_code:
         return robot_code
+    robot_code = robot_code.replace(_request_wait_script(robot_code), "")
     lines = robot_code.split("\n")
     drop = set()
     for line_no, raw in enumerate(lines):
         parts = _CELL_SPLIT_RE.split(raw[:-1] if raw.endswith("\r") else raw)
         cells = tuple(parts[i].strip() for i in _content_cells(parts))
+        if not parts[0] and is_tried_tick(cells):
+            lines[line_no] = raw = raw.replace(raw.lstrip()[:raw.lstrip().index(cells[3])], "", 1)
         if not parts[0] and (cells in ROW_CLICK_LINES or is_value_wait(cells)) and not _is_continued_below(lines, line_no):
             drop.add(line_no)
     if not drop:
-        return robot_code
+        return "\n".join(lines)
     kept = [line for line_no, line in enumerate(lines) if line_no not in drop]
     if len(lines) - 1 in drop and not lines[-1].endswith("\r") and kept[-1].endswith("\r"):
         kept[-1] = kept[-1][:-1]  # the rewrite gave the END above a last-line check its "\r": take it back
@@ -4715,7 +5555,7 @@ def _remove_row_click_guard(robot_code: str) -> str:
 
 def remove_row_click_guard(robot_code: str) -> str:
     """Drop exactly the three lines `rewrite_row_click_loops` writes and the lines of `add_value_waits`
-    (`pass_quality.is_value_wait`); every other byte stays.
+    (`pass_quality.is_value_wait`), and give a tick that is tried again back as the plain tick; every other byte stays.
 
     A line is dropped when it is indented and its cells (up to a comment cell, as the pass checker reads them) equal
     `pass_quality.ROW_CLICK_FLAG_OFF`, `ROW_CLICK_FLAG_ON` or `ROW_CLICK_CHECK`, and no `...` line continues it. A
@@ -5033,6 +5873,360 @@ def click_to_download(robot_code: str, locators) -> str:
                            "Download by an element", "line(s)", "a click whose download the test waits for (signal: click-to-download)")
 
 
+def check_download_name(robot_code: str, names) -> str:
+    """Put `Should Be Equal    ${file.suggestedFilename}    <name>    ignore_case=True` below the line that has the download's
+    answer, when the request asks for the name of the file and no line of the test compares the two: a `Download` of an element
+    with "webdrivermanager.png" as its value became a click, and any file passed. `Should Start With`, `Should End With` or
+    `Should Contain` only where the request asks for that part of the name: "report.csv.exe" holds "report.csv" too.
+
+    `names`: element_identification.download_names, each with its keyword. Left alone: several names, a test with no answer or
+    several of them, templated tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
+    names = set(names or ())
+    suite = _parse_suite(robot_code) if len(names) == 1 and "language:" not in robot_code.casefold() else None
+    if suite is None or len(suite.tests) != 1 or _is_templated(suite.tests[0]):
+        return robot_code
+    test, (name, check) = suite.tests[0], names.pop()
+    answers = _answers_of(test, suite.lines, "wait for download", "download")
+    if len(answers) != 1:
+        return robot_code
+    answer = answers[0]
+    if answer.assigns and _is_compared(test, suite.variables, name, answer.assigns[0], "" if check == "Should Contain" else check):
+        return robot_code
+    line = _with_check_below(suite, answer, [answer.parts[answer.keyword_idx].strip(), *answer.args], "${nlrf_file}",
+                             lambda variable: [check, variable[:-1] + ".suggestedFilename}", name, "ignore_case=True"])
+    return _apply_rewrites(robot_code, suite, {answer.line_no: line},
+                           ("Download", "Promise To Wait For Download", "Wait For", check),
+                           "Download name", "line(s)", "a check of the file's name (signal: download-name)")
+
+
+def use_drag_target(robot_code: str, targets) -> str:
+    """`Drag And Drop    ${item}    <placeholder>` -> the address browser-service found for the element to drop on.
+
+    `targets`: `(address of the dragged element, address to drop on as a Robot cell)` per drag of the plan
+    (element_identification.drag_targets). Only for a second cell that is a placeholder: any other is the writer's own.
+    Left alone: an element dragged to two places, templated tests, user keywords, files with a TRY or an own
+    `Drag And Drop`. Idempotent."""
+    places: dict[str, set[str]] = {}
+    for dragged, cell in targets or ():
+        places.setdefault(_field_key(dragged), set()).add(cell)
+    suite = _parse_suite(robot_code) if places and _UNFOUND in robot_code else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        for step, resolved in () if _is_templated(test) else zip(test.steps, _follow(test, suite.variables)):
+            if (step.keyword == "drag and drop" and step.prefix in _BROWSER_PREFIXES and not step.continued and len(step.args) > 1
+                    and resolved[0] and _UNFOUND in (resolved[1] or step.args[1])
+                    and len(place := places.get(_field_key(resolved[0]), ())) == 1):
+                rewrites[step.line_no] = _rebuild(step, "Drag And Drop", replace_second_arg=min(place))
+    return _apply_rewrites(robot_code, suite, rewrites, ("Drag And Drop",), "Drag target", "line(s)",
+                           "the address of the element to drop on (signal: drag-target)")
+
+
+# ---------------------------------------------------------------------------
+# `Drag And Drop` moves the mouse from one place of the window to another and scrolls nothing: a target below the window is
+# never reached. Runs on the shared suite reader above; pass_quality.is_value_wait knows the lines.
+# ---------------------------------------------------------------------------
+
+def bring_drag_into_view(robot_code: str) -> str:
+    """Put two lines above each `Drag And Drop    ${item}    ${target}`: the target comes into the window when its middle is
+    not there, then the item when that took it out.
+
+    Not `Scroll To Element`: it stops the test on a target that never stands still, and moves a page whose target can be
+    dropped on as it is. When both do not fit in one window the item is brought back, and the drag ends outside as before.
+    Left alone: a drag by coordinates or relative to its start, one through `Run Keyword …`, a placeholder, templated tests,
+    user keywords, files with a TRY or an own keyword of these names. Idempotent."""
+    suite = _parse_suite(robot_code) if "draganddrop" in _squash(robot_code or "") else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        for i, step in enumerate(() if _is_templated(test) else test.steps):
+            if (step.keyword != "drag and drop" or step.prefix not in _BROWSER_PREFIXES or step.continued or len(step.args) < 2
+                    or any(arg.startswith(("selector_from=", "selector_to=")) for arg in step.args)
+                    or (i > 1 and _is_value_wait_step(test.steps[i - 1]) and test.steps[i - 1].args[1:] == [ITEM_IN_VIEW])
+                    or any(_UNFOUND in (cell or raw) for cell, raw in zip(_follow(test, suite.variables)[i][:2], step.args))):
+                continue
+            line = suite.lines[step.line_no]
+            eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+            rewrites[step.line_no] = "\n".join([
+                *(f"{step.parts[1]}Evaluate JavaScript    {cell}    {script}{eol}"
+                  for cell, script in ((step.args[1], TARGET_IN_VIEW), (step.args[0], ITEM_IN_VIEW))), line])
+    return _apply_rewrites(robot_code, suite, rewrites, ("Drag And Drop", "Evaluate JavaScript"), "Drag in view", "line(s)",
+                           "bring both ends of the drag into the window first (signal: drag-in-view)")
+
+
+# ---------------------------------------------------------------------------
+# What the plan names and the test asks for in another way: the number behind a name, the address behind a jump.
+# Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+def _is_plain_line(suite: _Suite, step: _Step) -> bool:
+    return not step.setting and not step.continued and not _is_continued_below(suite.lines, step.line_no)
+
+
+def check_lost_numbers(robot_code: str, numbers) -> str:
+    """`Should Contain    ${row}    Clark Evans` for "contains Clark Evans, 18" -> a second check of the same text below it, for 18.
+
+    `numbers`: `(address, value, number)` of plan_check.numbers_to_check. Only when the test reads that element once, into a
+    name it sets once, and compares it with the value once, none of them in a loop or a condition.
+    Left alone: any other form of the check, templated tests, user keywords, files with a TRY. Idempotent: the number then
+    stands in the test."""
+    suite = _parse_suite(robot_code) if numbers else None
+    if suite is None or len(suite.tests) != 1 or _is_templated(suite.tests[0]) or not (paths := _block_paths(suite.tests[0].steps)):
+        return robot_code
+    test, rewrites = suite.tests[0], {}
+    resolved = _follow(test, suite.variables)
+    for locator, value, number in numbers:
+        reads = [i for i, step in enumerate(test.steps) if step.keyword == "get text" and resolved[i] and resolved[i][0]
+                 and _field_key(resolved[i][0]) == _field_key(locator)]
+        read = test.steps[reads[0]] if len(reads) == 1 else None
+        if (read is None or paths[reads[0]] or read.prefix not in _BROWSER_PREFIXES or not read.scalar_assign or len(read.args) != 1
+                or sum(read.assigns[0] in step.assigns for step in test.steps) != 1 or not _is_plain_line(suite, read)):
+            continue
+        checks = [i for i, step in enumerate(test.steps) if step.keyword == "should contain" and len(step.args) > 1
+                  and _is_variable(step.args[0], read.assigns[0])
+                  and " ".join((resolved[i][1] or "").split()).casefold() == " ".join(value.split()).casefold()]
+        check = test.steps[checks[0]] if len(checks) == 1 and checks[0] > reads[0] and not paths[checks[0]] else None
+        if check is None or check.assigns or check.prefix not in _BUILTIN_PREFIXES or not _is_plain_line(suite, check):
+            continue
+        eol = "\r" if suite.lines[check.line_no - 1].endswith("\r") else ""
+        line = suite.lines[check.line_no].removesuffix("\r")
+        rewrites[check.line_no] = f"{line}{eol}\n{check.parts[1]}Should Contain    {check.args[0]}    {number}{check.eol}"
+    return _apply_rewrites(robot_code, suite, rewrites, ("Get Text", "Should Contain"), "Lost number", "check(s)",
+                           "a check of the number behind the words too (signal: lost-number)")
+
+
+_ENDS_WITH = ("$=", "should end with", "ends")
+_JUMP_CHECKS = {"should contain": "Should Contain", "should end with": "Should End With", "should be equal": "Should End With",
+                "should be equal as strings": "Should End With"}
+
+
+def follow_jumps(robot_code: str, jumps) -> str:
+    """`Should Contain    ${current_url}    https://x.test/3/library/functions.html#zip` -> `functions.html#zip`.
+
+    The plan made that address itself from the page the test opened and the `#part` a link jumps to, and the site sends the
+    page on to another folder. `jumps`: `(the whole address, its last piece)` of element_identification.jumps. "Is equal"
+    becomes "ends with". Only for a `Get Url` that compares, or a name that one `Get Url` set.
+    Left alone: every other check, templated tests, user keywords, files with a TRY. Idempotent."""
+    wanted = dict(jumps or ())
+    suite = _parse_suite(robot_code) if wanted else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        set_by = Counter(name for step in test.steps for name in step.assigns)
+        urls = {step.assigns[0] for step in test.steps if step.keyword == "get url" and step.prefix in _BROWSER_PREFIXES
+                and step.scalar_assign and not step.args and set_by[step.assigns[0]] == 1}
+        for step, args in zip(test.steps, _follow(test, suite.variables)):
+            if len(args) < 2 or not _is_plain_line(suite, step):
+                continue
+            parts, (first, second) = list(step.parts), step.arg_idx[:2]
+            if step.keyword == "get url" and step.prefix in _BROWSER_PREFIXES and (short := wanted.get(args[1])):
+                operator = step.args[0].lower()
+                if operator not in (*_ENDS_WITH, "contains", "*=", "==", "equal", "equals", "should be"):
+                    continue
+                parts[second] = short
+                if operator not in (*_ENDS_WITH, "contains", "*="):
+                    parts[first] = "$="
+                rewrites[step.line_no] = "".join(parts) + step.eol
+            elif (step.keyword in _JUMP_CHECKS and step.prefix in _BUILTIN_PREFIXES and not step.assigns
+                    and all(arg.startswith(("msg=", "values=", "ignore_case=")) for arg in step.args[2:])):
+                at = 1 if any(_is_variable(step.args[0], name) for name in urls) else 0
+                if (short := wanted.get(args[at])) and any(_is_variable(step.args[1 - at], name) for name in urls):
+                    if at == 0 and not step.keyword.startswith("should be equal"):
+                        continue
+                    parts[first], parts[second] = step.args[1 - at], short
+                    rewrites[step.line_no] = _rebuild(replace(step, parts=parts), _JUMP_CHECKS[step.keyword])
+    return _apply_rewrites(robot_code, suite, rewrites, ("Get Url", "Should Contain", "Should End With", "Should Be Equal"),
+                           "Jump on the page", "address check(s)", "the last piece of the address (signal: jump-address)")
+
+
+# ---------------------------------------------------------------------------
+# A calculation with a number of the writer's own for a page that has none. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+_NO_NUMBER = "float('the page does not show this number')"
+
+
+def _stops_without_a_number(expression: str, asked_for: Collection[float] = ()) -> str | None:
+    """The expression `<A> if re.search(…) else <number>`, with the same search in `<A>`, with words in the number's place that
+    no `float` reads; None for any other. 0 and 1 are no made-up numbers: an empty cart shows no number, and one piece is
+    often not counted; nor are those of `asked_for`."""
+    tree, text_of = _tree_of(expression)
+    if not isinstance(tree, ast.IfExp) or not isinstance(tree.orelse, ast.Constant) or type(tree.orelse.value) not in (int, float):
+        return None
+    asked = ast.dump(tree.test)
+    if (tree.orelse.value in (0, 1, *asked_for) or not isinstance(tree.test, ast.Call) or not ast.unparse(tree.test.func).startswith("re.")
+            or not any(ast.dump(node) == asked for node in ast.walk(tree.body))):
+        return None
+    return expression.rstrip().removesuffix(text_of(tree.orelse)) + _NO_NUMBER
+
+
+def drop_made_up_numbers(robot_code: str, asked_for: Collection[float] = ()) -> str:
+    """`${mars}=    Evaluate    float(re.search(…, $text).group(1)) if re.search(…, $text) else 24.6` -> `else float('the page
+    does not show this number')`, which stops the test there with these words.
+
+    On a page without the numbers the test took the writer's own 24.6 and 24.0, `${mars} > ${earth}` held, and it passed.
+    `asked_for`: the numbers the request gives for such a page (element_identification.numbers_of_the_request): they stay. Left
+    alone: any other form of the calculation (_stops_without_a_number), one in a loop or a condition (the cheapest of many
+    cards, 9999 for one without a price), templated tests, user keywords, files with a TRY.
+    Idempotent."""
+    suite = _parse_suite(robot_code) if " else " in (robot_code or "") else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        paths = None if _is_templated(test) else _block_paths(test.steps)
+        for step, path in zip(test.steps, paths or ()):
+            if (not path and step.keyword == "evaluate" and step.prefix in _BUILTIN_PREFIXES and step.args and _is_plain_line(suite, step)
+                    and (stops := _stops_without_a_number(step.args[0], asked_for))):
+                parts = list(step.parts)
+                parts[step.arg_idx[0]] = stops
+                rewrites[step.line_no] = "".join(parts) + step.eol
+    return _apply_rewrites(robot_code, suite, rewrites, ("Evaluate",), "Made-up number", "calculation(s)",
+                           "stop on a page without the number (signal: made-up-number)")
+
+
+_READS_AN_ELEMENT = ("get text", "get attribute", "get property")
+_STANDS_BETWEEN = ("sleep", "log", "take screenshot", "wait for load state")
+
+
+def leave_number_boxes(robot_code: str, messages=()) -> str:
+    """Put `Evaluate JavaScript    ${box}    <leave it when it is a number box>` below a `Fill Text    ${box}    20` when the
+    next step reads another element: a page hears that the number changed when the box is left. A look for one of the `messages`
+    (element_identification.messages_to_see) is the first half of such a read: look_for_messages wrote it, and a repaired test
+    still has it, or the writer did.
+
+    browser-service does not tell a number box from another input, so the line itself asks the page; in every other field it
+    does nothing. Left alone: anything typed but a plain number, a next step that reads the box itself, clicks, types, presses
+    a key or waits for another element (a list of suggestions closes when the box is left), a read in another block, templated
+    tests, user keywords, files with a TRY or an own keyword of these names. Idempotent."""
+    suite = _parse_suite(robot_code) if re.search(r"(?:fill|type)[ _]?text", robot_code or "", re.IGNORECASE) else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    looked_for = {_change_wait_key(locator) for locator, _ in messages} - {None}
+    for test in suite.tests:
+        steps = test.steps
+        resolved = _follow(test, suite.variables)
+        for i, step in enumerate(() if _is_templated(test) else steps):
+            if (step.keyword not in _TEXT_TYPING or step.prefix not in _BROWSER_PREFIXES or not _is_plain_line(suite, step)
+                    or len(step.args) < 2 or not re.fullmatch(r"-?[0-9]+(?:[.,][0-9]+)?", resolved[i][1] or "")):
+                continue
+            then = next((j for j in range(i + 1, len(steps)) if steps[j].keyword not in _STANDS_BETWEEN
+                         and not (_is_value_wait_step(steps[j]) and steps[j].args[-1] != LEAVE_NUMBER_BOX)), None)
+            if (then is None or not resolved[then]
+                    or None in (box := _change_wait_key(resolved[i][0]), read := _change_wait_key(resolved[then][0])) or box == read
+                    or not (steps[then].keyword in _READS_AN_ELEMENT
+                            or steps[then].keyword == "wait for elements state" and steps[then].args[1:2] in ([], ["visible"]) and read in looked_for)):
+                continue
+            eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
+            line = suite.lines[step.line_no].removesuffix("\r")
+            rewrites[step.line_no] = f"{line}{eol}\n{step.parts[1]}Evaluate JavaScript    {step.args[0]}    {LEAVE_NUMBER_BOX}{step.eol}"
+    return _apply_rewrites(robot_code, suite, rewrites, ("Fill Text", "Type Text", "Evaluate JavaScript"), "Number box", "typing line(s)",
+                           "leave a number box before another element is read (signal: number-box-left)")
+
+
+# ---------------------------------------------------------------------------
+# "Check that Call mum is gone", and the address says "the second entry": the
+# next entry moves up and is still seen. Runs on the shared suite reader above.
+# ---------------------------------------------------------------------------
+
+_STATE_KEYWORD = "Wait For Elements State"
+_ONLY_LOOKS = ("get ", "should ", "wait for ", "log", "sleep", "set ")
+
+
+def follow_gone_entries(robot_code: str, entries) -> str:
+    """`Wait For Elements State    <the second entry>    hidden` -> the entry with its words, wherever it stands in the list.
+
+    `entries`: `(the address by place, the address by the entry's words)` per such step of the plan
+    (element_identification.gone_entries). Above the click that takes the entry away goes a line that wants it visible:
+    words that stand in no entry would be "gone" from the start, and the check could never fail.
+    Left alone, both or none: another click, key or typing between that click and the check, a check in a loop or under a
+    condition, `detached`, templated tests, user keywords, files with a TRY. Idempotent."""
+    wanted = {_field_key(old): f"css={new}" if new[:1] in (".", "#") else new for old, new in entries or ()}
+    suite = _parse_suite(robot_code) if wanted else None
+    if suite is None:
+        return robot_code
+    rewrites: dict[int, str] = {}
+    for test in suite.tests:
+        paths = None if _is_templated(test) or not test.followable else _block_paths(test.steps)
+        for i, args in enumerate(_follow(test, suite.variables) if paths else ()):
+            step = test.steps[i]
+            if (step.keyword != "wait for elements state" or step.prefix not in _BROWSER_PREFIXES or step.continued or paths[i]
+                    or len(args) < 2 or not args[0] or (args[1] or "").lower() != "hidden" or not (new := wanted.get(_field_key(args[0])))
+                    or _is_continued_below(suite.lines, step.line_no)):
+                continue
+            at = next((j for j in range(i - 1, -1, -1) if not _keyword_run(test.steps[j]).startswith(_ONLY_LOOKS)
+                       and not _is_value_wait_step(test.steps[j])), None)
+            click = test.steps[at] if at is not None else None
+            if (click is None or click.keyword != "click" or click.prefix not in _BROWSER_PREFIXES or click.setting
+                    or click.line_no in rewrites):
+                continue
+            parts = list(step.parts)
+            parts[step.arg_idx[0]] = new
+            rewrites[step.line_no] = "".join(parts) + step.eol
+            line = suite.lines[click.line_no]
+            eol = "\r" if line.endswith("\r") else ""
+            rewrites[click.line_no] = f"{click.parts[1]}{_STATE_KEYWORD}    {new}    visible{eol}\n{line}"
+    return _apply_rewrites(robot_code, suite, rewrites, (_STATE_KEYWORD, "Click"), "Gone entry", "line(s)",
+                           "the entry with its words, wherever it stands (signal: gone-entry)")
+
+
+# What the answer of a download has, by the name a writer may give it (Browser's DownloadInfo; `state` is always spelled so).
+_DOWNLOAD_ANSWER = {"saveas": "saveAs", "suggestedfilename": "suggestedFilename"}
+_ANSWER_CELL_RE = re.compile(r"\$\{(\w+)\.(\w+)\}")
+_ANSWER_NAME_RE = re.compile(r"(?<!\\)\$(\w+)\.(\w+)\b(?!\()")
+
+
+def read_download_answer(robot_code: str) -> str:
+    """`${file.size}` of a download's answer -> `${{os.path.getsize($file.saveAs)}}`, the size of the saved file.
+
+    The answer has no size: Robot stops with "AttributeError: size" and a right test is red. `${file.save_as}` and
+    `${file.suggested_filename}` get the answer's own spelling. `$file.size` is read in expressions only.
+    Only for a name that every line of the test sets from `Download` or from the `Wait For` of a `Promise To Wait For
+    Download`. Any other invented name stays: Robot names it. Left alone: templated tests, user keywords, files with a TRY
+    or an own keyword of these names. Idempotent."""
+    suite = _parse_suite(robot_code) if robot_code and "download" in robot_code.casefold() else None
+    if suite is None:
+        return robot_code
+    rewrites = {}
+    for test in suite.tests:
+        if _is_templated(test):
+            continue
+        promises = {name for step in test.steps if step.keyword == "promise to wait for download" for name in step.assigns}
+        made, other = set(), set(suite.variables)
+        for step in test.steps:
+            waited = _SCALAR_CELL_RE.fullmatch(step.args[0]) if step.keyword == "wait for" and len(step.args) == 1 else None
+            is_answer = step.prefix in _BROWSER_PREFIXES and (
+                step.keyword == "download" or (waited is not None and _canon_variable(waited.group(1)) in promises))
+            (made if is_answer else other).update(step.assigns)
+
+        def own(match: re.Match[str], size: str, answers: set[str] = made - other) -> str:
+            name, asked = match.groups()
+            if _canon_variable(name) not in answers:
+                return match.group()
+            if _squash(asked) == "size":
+                return size.replace("NAME", name)
+            text, at = match.group(), match.start(2) - match.start()
+            return text[:at] + _DOWNLOAD_ANSWER.get(_squash(asked), asked) + text[at + len(asked):]
+
+        for step in test.steps:
+            parts = list(step.parts)
+            for at in step.arg_idx:
+                parts[at] = _ANSWER_CELL_RE.sub(lambda m: own(m, "${{os.path.getsize($NAME.saveAs)}}"), parts[at])
+            if step.arg_idx and _squash(step.keyword) in _EXPRESSION_KEYWORDS:
+                at = step.arg_idx[0]
+                parts[at] = _ANSWER_NAME_RE.sub(lambda m: own(m, "os.path.getsize($NAME.saveAs)"), parts[at])
+            if parts != step.parts:
+                rewrites[step.line_no] = "".join(parts) + step.eol
+    return _apply_rewrites(robot_code, suite, rewrites, ("Download", "Promise To Wait For Download", "Wait For"),
+                           "Download answer", "line(s)", "what the saved file has (signal: download-answer)")
+
+
 # Keywords that wait for their element and fail without it. The four taken out answer for one that is not there.
 _FAIL_WITHOUT_ELEMENT = {*_LOCATOR_KEYWORDS, "get selected options", "get checkbox state"} - {
     "get elements", "get element count", "get element states", "wait for elements state"}
@@ -5117,7 +6311,7 @@ def refuse_unfound_checks(robot_code: str, only_waits: bool = False) -> str:
         if paths is None or _is_templated(test):
             continue
         unfound = {name for name, value in suite.variables.items() if _UNFOUND in (value or "")}
-        guarded: list[tuple[str, tuple[int, ...]]] = []
+        guarded: list[tuple[str, tuple[int, ...], int]] = []
         for i, step in enumerate(steps):
             cell = next((arg for arg in step.args if _UNFOUND in arg or any(_mentions_variable(arg, name) for name in unfound)), None)
             if cell is None or step.setting:
@@ -5127,13 +6321,16 @@ def refuse_unfound_checks(robot_code: str, only_waits: bool = False) -> str:
             if step.keyword == "set variable":
                 unfound.update(step.assigns)
             elif step.keyword == "should not contain" and step.args[1:2] == [_UNFOUND]:
-                guarded.append((cell, paths[i]))
-            elif (_passes_without_element(steps, i, only_waits)
-                    and not any(cell == other and paths[i][:len(path)] == path for other, path in guarded)):
+                guarded.append((cell, paths[i], i))
+            elif _passes_without_element(steps, i, only_waits) and not any(
+                    cell == other and paths[i][:len(path)] == path
+                    # a new value ends the line that was written for the old one
+                    and not any(_mentions_variable(cell, name) for earlier in steps[at:i] for name in earlier.assigns)
+                    for other, path, at in guarded):
                 eol = "\r" if suite.lines[step.line_no - 1].endswith("\r") else ""
                 line = "    ".join(["Should Not Contain", cell, _UNFOUND, UNFOUND_MESSAGE])
                 rewrites[step.line_no] = f"{step.parts[1]}{line}{eol}\n{suite.lines[step.line_no]}"
-                guarded.append((cell, paths[i]))
+                guarded.append((cell, paths[i], i))
     return _apply_rewrites(robot_code, suite, rewrites, ("Should Not Contain",), "Unfound element", "check(s)",
                            "stop the test: the element was never found (signal: unfound-check)")
 

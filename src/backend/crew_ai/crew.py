@@ -5,6 +5,7 @@ from src.backend.crew_ai.tasks import RobotTasks, PlanOutput, _extract_json_by_k
 from src.backend.crew_ai.element_identification import identify_elements, extract_plan_url
 from src.backend.crew_ai.llm_output_cleaner import LLMOutputCleaner
 from src.backend.crew_ai.callbacks import get_crew_callbacks
+from src.backend.core.url_utils import trim_address
 from src.backend.core.workflow_metrics import WorkflowMetrics, count_tokens
 from src.backend.crew_ai.llm_provider_routing import resolve_model_string
 from datetime import datetime
@@ -136,7 +137,7 @@ def extract_url_from_query(query: str) -> str | None:
     """
     match = _FULL_URL_RE.search(query)
     if match:
-        url = match.group(0).rstrip('.,;!?')  # Remove trailing punctuation
+        url = trim_address(match.group(0))
         logger.info(f"Extracted full URL from query: {url}")
         return url
 

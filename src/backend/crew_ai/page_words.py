@@ -11,11 +11,13 @@ that will be the same tomorrow. Both are allowlists. What they do not know stays
 shortcut: English only, as the plan check is; upgrade when plans in another language come.
 
 Referenced by: src/backend/crew_ai/element_identification.py (which step asks, the words for the plan, the user's line)
-Depends on: nothing beyond the standard library
+Depends on: src/backend/core/pass_quality.py (what a written test case expects)
 """
 
 import re
 from collections.abc import Iterable
+
+from src.backend.core.pass_quality import expectations
 
 # What a message may be called. Not "status", "latest", "chat", "email", "commit": such a message is content, new every day.
 _KIND = (r"(?:success(?:ful)?|error|failure|warning|validation|confirmation|thank[ -]you|thanks|welcome|info|information|flash|alert"
@@ -24,9 +26,11 @@ _NOUN = r"(?:message|notification|notice|toast|alert|confirmation)"
 # What may follow: the end, the next step, or where it stands. Never a claim of its own ("is shown", "says", "contains").
 _NEXT = r"(?=\s*(?:$|[.,;!]|(?:and|then|after|once|when)\b|(?:text|box|banner)\s*(?:$|[.,;!])))"
 _PLACE = r"(?=\s+(?:on|in|at|above|below)\b)"
+_WHICH = r"(?:the|an?|its|your|my)\s+"
+_MESSAGE = rf"((?:{_KIND}[ -]+)+{_NOUN}(?:{_NEXT}|{_PLACE})|{_NOUN}{_NEXT})"
 _CHECK_RE = re.compile(
-    r"\b(?:verify|verifies|checks?|confirm|ensure|validate|assert|make sure of)\s+(?:for\s+)?(?:the|an?|its|your|my)\s+"
-    rf"((?:{_KIND}[ -]+)+{_NOUN}(?:{_NEXT}|{_PLACE})|{_NOUN}{_NEXT})", re.IGNORECASE)
+    rf"\b(?:verify|verifies|checks?|confirm|ensure|validate|assert|make sure of)\s+(?:for\s+)?{_WHICH}{_MESSAGE}", re.IGNORECASE)
+_EXPECTED_RE = re.compile(rf"(?:{_WHICH})?{_MESSAGE}", re.IGNORECASE)
 
 
 def plain(text: str) -> str:
@@ -36,7 +40,8 @@ def plain(text: str) -> str:
 
 def message_checks(text: str | None) -> set[str]:
     """The messages a request or a step's sentence asks to check without saying anything about them: {"success message"}."""
-    return {plain(match) for match in _CHECK_RE.findall(" ".join((text or "").split()))}
+    expected = [match[1] for line in expectations(text or "") if (match := _EXPECTED_RE.match(line))]
+    return {plain(message) for message in _CHECK_RE.findall(" ".join((text or "").split())) + expected}
 
 
 _TYPED = "{typed}"  # browser-service's mark for a text the plan typed: it never sends the text itself

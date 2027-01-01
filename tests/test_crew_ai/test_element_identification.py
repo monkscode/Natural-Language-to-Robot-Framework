@@ -974,8 +974,7 @@ class TestFollowingSteps:
         assert _thens(FILL, _key(value, "search box")) == [[told] if told else None]
 
     @pytest.mark.parametrize("steps, thens", [
-        # a step on another element in between, a new one or one seen before
-        ([FILL, READ, _key("Enter", "search box")], [None, None]),
+        # an element seen before was read in between
         ([READ, FILL, READ, _key("Enter", "search box")], [None, None]),
         # a navigation in between: the key belongs to the new page, where no element stands yet
         ([FILL, _step("Go To", value="https://example.com/b"), _step("Keyboard Key", value="Enter"), READ], [None, None]),
@@ -1305,6 +1304,8 @@ class TestExpectedText:
         ("5", "Verify the count is less than or equal to 5"), ("Order #", "Verify the text starts with Order #"),
         ("== Danke", "Verify the text"), ("== Danke", "Verify the text is Danke"), ("contains Danke", "Verify the text contains Danke"),
         (r"Order \d+", r"Verify the text matches Order \d+"),
+        ("clicked", "Check that the button says it was not clicked"), ("clicked", "Check that the button says it was never clicked"),
+        ("saved", "Check that the row says it was saved or skipped"),
         # part of a longer text
         ("5", "Verify the count is 15"), ("5", "Verify the count is 50"), ("5", "Verify the price is 5.50"),
         ("5", "Verify the discount is 5%"), ("5", "Verify the count is -5"),
@@ -1338,6 +1339,8 @@ class TestExpectedText:
         ("Danke", "Verify that 'Danke' is shown on the page"), ("Danke", "Verify the toast with the text Danke is visible"),
         ("Not found", "Verify that Not found is shown"), ("Blue", "Verify Blue is currently selected in the dropdown"),
         ("Blue", "Verify Blue is displayed as the selected option"),
+        # what an element says of itself
+        ("clicked", "Check that the button says it was clicked"), ("saved", "Verify the row says that it has been 'saved'"),
         # the text also stands earlier in the sentence
         ("Products", "Verify the Products heading displays the text 'Products'"),
         ("Products", "Verify the products page shows the Products heading"),
@@ -3286,6 +3289,13 @@ def test_a_text_of_the_page_with_a_stored_value_is_dropped(key, typed, caplog):
     # a part of a word, another letter case (the stated limits of every swap), and no value at all
     for text in ("Signed in as alice2", "Signed in as Alice", "Saved"):
         assert _swap("alice", _found(**{key: text}), typed=typed)[key] == text
+
+
+def test_the_hover_above_a_click_names_a_stored_value_like_the_click():
+    # hover_first is an address, no text of the page: dropped, the test clicks a cross that nobody sees
+    cross = "xpath=//li[contains(., '%s')]//button"
+    out = _swap("alice", _found(cross % "alice", hover_first=cross % "alice" + " >> xpath=ancestor::*[1]"), typed=("elem_9",))
+    assert out["hover_first"] == out["best_locator"] + " >> xpath=ancestor::*[1]" and "alice" not in str(out)
 
 
 def test_a_label_with_a_stored_value_never_reaches_the_plan(signed_in):
